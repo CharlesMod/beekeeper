@@ -35,7 +35,21 @@ type Window struct {
 	Top    string // the fixed kit
 	Middle string // changes rarely and in one step
 	Turns  []Turn
+	// Results is how a tool's result is laid: ResultsInUser or ResultsAsTool
+	// (Settings.Results).
+	Results string
 }
+
+// How a tool's result is laid, a setting for each model. Which is better on
+// a given model is to be measured.
+const (
+	// ResultsInUser, the default: the results of an answer's acts are laid
+	// in one user message after it, in the harness's words, what a hand read
+	// marked as data. Some small models answer nothing after a tool-role turn.
+	ResultsInUser = "user"
+	// ResultsAsTool: each result is a native tool-role message.
+	ResultsAsTool = "tool"
+)
 
 // Messages lays the window as chat messages.
 func (w *Window) Messages() []engine.Message {
@@ -50,7 +64,17 @@ func (w *Window) Messages() []engine.Message {
 			last = i
 		}
 	}
+	var results []string // results waiting to be laid in one user message
+	lay := func() {
+		if len(results) > 0 {
+			out = append(out, engine.Message{Role: "user", Content: "[beeKeeper] What your acts returned, in the order you called them:\n\n" + strings.Join(results, "\n\n")})
+			results = nil
+		}
+	}
 	for i, t := range w.Turns {
+		if t.Role != "tool" {
+			lay()
+		}
 		switch t.Role {
 		case "user":
 			c := t.Text
@@ -68,9 +92,14 @@ func (w *Window) Messages() []engine.Message {
 			if t.Cleared {
 				c = t.Stub
 			}
-			out = append(out, engine.Message{Role: "tool", Content: c, ToolCallID: t.CallID, Name: t.Act})
+			if w.Results == ResultsAsTool {
+				out = append(out, engine.Message{Role: "tool", Content: c, ToolCallID: t.CallID, Name: t.Act})
+			} else {
+				results = append(results, fmt.Sprintf("[beeKeeper] %s (%s):\n%s", t.Act, t.CallID, c))
+			}
 		}
 	}
+	lay()
 	return out
 }
 
@@ -183,12 +212,19 @@ type Settings struct {
 	MaxSteps     int     // steps in one window before it starts afresh
 	MaxRounds    int     // tool rounds in one conversation turn
 	SectionBytes int     // the bound on each section of a summary
+	// Results is how a tool's result is laid for this model: ResultsInUser
+	// (the default) or ResultsAsTool. Which is better is to be measured.
+	Results string
+	// ClaimNotes: in a reply to a person, a sentence that claims an act
+	// (by its words, a guess) and has no receipt behind it gets a note
+	// added after the reply. It never holds the reply back. On by default.
+	ClaimNotes bool
 }
 
 // Defaults are first guesses, to be replaced by measurement.
 func Defaults() Settings {
 	return Settings{ReplyTokens: 768, High: 0.75, Low: 0.5, TailShare: 0.3, ClipBytes: 6000, PreviewBytes: 1600,
-		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400}
+		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true}
 }
 
 // Outline is a short picture of a window, for a person to read.
@@ -199,9 +235,8 @@ func (w *Window) Outline(m *Meter, tools []engine.Tool) string {
 	if w.Middle != "" {
 		fmt.Fprintf(&b, "  middle: %d tokens: %s\n", m.Tokens([]engine.Message{{Content: w.Middle}}, nil), firstLine(w.Middle))
 	}
-	for i, t := range w.Turns {
-		x := msgs[i+1]
-		fmt.Fprintf(&b, "  #%-3d %-9s %5d tok  %s\n", t.Seq, t.Role, m.Tokens([]engine.Message{x}, nil), firstLine(oneLine(x)))
+	for i, x := range msgs[1:] {
+		fmt.Fprintf(&b, "  #%-3d %-9s %5d tok  %s\n", i+1, x.Role, m.Tokens([]engine.Message{x}, nil), firstLine(oneLine(x)))
 	}
 	fmt.Fprintf(&b, "  total: %d tokens\n", m.Tokens(msgs, tools))
 	return b.String()

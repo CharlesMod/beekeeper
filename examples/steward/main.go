@@ -119,6 +119,8 @@ func main() {
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "tomatos"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "tomatos"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{'bed': 'tomatoes',}`}}},
+		// The next item asks for idle work: the store ends it when it accepts a proposal.
+		standin.Step{Calls: []standin.Call{{Name: "propose", Args: `{"says": "the herbs bed is watered", "check": "bed_wet", "params": "bed=herbs", "kind": "idle"}`}}},
 	)
 	var laid []engine.Message
 	seen := 0
@@ -128,18 +130,12 @@ func main() {
 		if seen < 3 {
 			return
 		}
-		// What the model is shown of its last act: the tool's turn, and the
-		// harness's own lines in the new bottom band (the board aside).
-		for i := len(q.Messages) - 1; i >= 0; i-- {
-			if m := q.Messages[i]; m.Role == "tool" {
-				fmt.Println("   the model is shown, as the act's result:")
-				fmt.Println(indent("  " + strings.ReplaceAll(m.Content, "\n", "\n  ")))
-				break
-			}
-		}
+		// The window is always two messages: the stable prefix and one last
+		// message. What the model is shown of its last act is in that last
+		// message, under the board, in the harness's lines.
+		fmt.Printf("   the window: %d messages; the last one, under the board:\n", len(q.Messages))
 		last := q.Messages[len(q.Messages)-1].Content
 		if i := strings.Index(last, "[beeKeeper] Done on this item"); i >= 0 {
-			fmt.Println("   and, under the board:")
 			fmt.Println(indent("  " + strings.ReplaceAll(strings.TrimSpace(last[i:]), "\n", "\n  ")))
 		}
 	}
@@ -174,10 +170,10 @@ func main() {
 		fmt.Println("   ", r)
 	}
 
-	ends, err := st.Work(ctx, 1)
+	ends, err := st.Work(ctx, 2)
 	must(err)
 	for _, e := range ends {
-		fmt.Printf("\n=== the item ended: %s is %s, after %d steps (code's word, not the model's)\n", e.Item.Goal, e.Status, e.Steps)
+		fmt.Printf("\n=== the item %s ended after %d steps; the store says: %s (code's word, not the model's)\n", e.Item.ID, e.Steps, e.Status)
 	}
 	fmt.Println("\n=== the board after ===")
 	fmt.Println(indent(store.Board().Text()))
@@ -192,7 +188,8 @@ func main() {
 		tr += r.Numbers.Prompt
 		tc += r.Numbers.Cached
 	}
-	fmt.Printf("    in all: read %d tokens, %d of them (%d%%) from the cache\n", tr, tc, 100*tc/max(tr, 1))
+	fmt.Printf("    in all: %d calls read %d tokens, %d of them (%d%%) from the cache; %d tokens re-read per call\n",
+		len(calls), tr, tc, 100*tc/max(tr, 1), (tr-tc)/max(len(calls), 1))
 	must(mem.Close())
 	must(store.Close())
 	fmt.Println("records:", dir)

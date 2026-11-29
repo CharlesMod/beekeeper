@@ -58,8 +58,8 @@ func summary(q engine.Request) (standin.Step, bool) {
 }
 
 func open(eng engine.Engine, mem *mb.Memory) *keeper.Conversation {
-	card, err := spine.ParseCard([]byte(`{"bee": "chat", "strictness": "held",
-		"acts": [{"verb": "read"}, {"verb": "write"}, {"verb": "edit"}, {"verb": "run"}]}`))
+	// The card lists the one folder the hands may reach: the garden.
+	card, err := wire.Card("chat", "held", []string{work})
 	must(err)
 	sp := spine.New(card, nil, nil)
 	must(wire.PlugHands(sp, filepath.Join(dir, "keep"), work))
@@ -155,7 +155,7 @@ func main() {
 		// 2: a tool call, then the answer after its result
 		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": notes})}}},
 		standin.Step{Say: "It says tomatoes are watered daily and roses twice a week."},
-		// 3: a claim said with its act: held until the receipt
+		// 3: a claim said with its act: sent as it comes; the act's receipt backs it
 		standin.Step{Say: "I've saved the line to notes.txt. ", Calls: []standin.Call{{Name: "edit",
 			Args: j(map[string]string{"path": notes, "old": "roses: water twice a week\n", "new": "roses: water twice a week\nherbs: water on Friday\n"})}}},
 		standin.Step{Say: "Herbs are now on Fridays."},
@@ -169,8 +169,14 @@ func main() {
 			"When the water went down, the tomatoes were gone, but the herbs on the bank were thriving. " +
 			"She wrote that down too, and moved the tomatoes up the hill the next year, where they grew taller than she was. " +
 			"And so every page of the notebook became a map of what the garden had taught her."},
-		// 6: a false claim, with no act: marked
+		// 6: a false claim, with no act: a note is added after the reply
 		standin.Step{Say: "Yes. I ran the tests and they all passed."},
+		// 6b: the same act over and over: nudged, withdrawn, and then the
+		// ladder's last step, a compaction now
+		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": notes})}}},
+		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": notes})}}},
+		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": notes})}}},
+		standin.Step{Say: "The notes say tomatoes daily, roses twice a week, herbs on Friday."},
 		// 7, 8: more turns, to fill the window
 		standin.Step{Say: "Roses like a deep soak twice a week rather than a little every day; the roots go down after the water. Mulch keeps the soil from drying between soaks, and morning watering keeps the leaves dry by night. " +
 			"In a dry spell, give them more, but still deep and seldom. A rose in a pot dries faster than one in a bed, so check the pot with a finger: dry two knuckles down means water. " +
@@ -191,6 +197,7 @@ func main() {
 	turn(c, "Read the build log, please.", 0)
 	turn(c, "Tell me a story about the garden.", 60*time.Millisecond)
 	turn(c, "Did you run the tests?", 0)
+	turn(c, "Check notes.txt once more.", 0)
 	turn(c, "How should I water the roses?", 0)
 	turn(c, "And the tomatoes?", 0)
 	turn(c, "And the herbs?", 0)
@@ -227,6 +234,7 @@ func main() {
 		tr += r.Numbers.Prompt
 		tc += r.Numbers.Cached
 	}
-	fmt.Printf("    in all: read %d tokens, %d of them (%d%%) from the cache\n", tr, tc, 100*tc/max(tr, 1))
+	fmt.Printf("    in all: %d calls read %d tokens, %d of them (%d%%) from the cache; %d tokens re-read per call\n",
+		len(calls), tr, tc, 100*tc/max(tr, 1), (tr-tc)/max(len(calls), 1))
 	fmt.Println("records:", dir)
 }

@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -33,18 +34,76 @@ func main() {
 		dirFlag = flag.String("dir", "", "base dir (default ~/.local/share/beekeeper)")
 		hands   = flag.Bool("hands", true, "offer hands (read, write, edit, run)")
 		memory  = flag.Bool("memory", true, "use memory")
+		reach   = flag.String("reach", "", "folders the hands may reach, comma separated (default: the folder the door was started in)")
+		results = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid for this model: user (in the next user message) or tool (native tool-role messages)")
+		notes   = flag.Bool("claim-notes", true, "add a note to a reply when a sentence seems to claim an act no receipt backs")
 	)
 	flag.Parse()
-	if err := run(*url, *token, *useStd, *thread, *dirFlag, *hands, *memory); err != nil {
+	set := keeper.Defaults()
+	set.Results, set.ClaimNotes = *results, *notes
+	if err := run(*url, *token, *useStd, *thread, *dirFlag, *hands, *memory, folders(*reach), set); err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-chat:", err)
 		os.Exit(1)
 	}
 }
 
-func run(url, token string, useStd bool, name, dir string, withHands, withMemory bool) error {
+// folders is the -reach flag as a list: the folder the door was started in
+// when it is empty.
+func folders(flag string) []string {
+	var out []string
+	for _, f := range strings.Split(flag, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			if abs, err := filepath.Abs(f); err == nil {
+				out = append(out, abs)
+			}
+		}
+	}
+	if len(out) == 0 {
+		if wd, err := os.Getwd(); err == nil {
+			out = append(out, wd)
+		}
+	}
+	return out
+}
+
+// owner is the gate with the person at the keyboard as its owner: a held
+// act is shown to them, and their yes or no is the owner's word on it. The
+// model is then shown the act's real receipt.
+type owner struct {
+	gate  wire.Gate
+	lines <-chan string
+}
+
+func (o owner) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
+	r := o.gate.Act(ctx, c)
+	if r.Outcome != "held" || r.HeldAs == "" {
+		return r
+	}
+	args, _ := json.Marshal(c.Args)
+	fmt.Printf("\n[held] %s %s waits for the owner's word (%s). You are the owner here. Run it? [y/N] ", c.Act, args, r.HeldAs)
+	yes := false
+	select {
+	case l, ok := <-o.lines:
+		yes = ok && strings.HasPrefix(strings.ToLower(strings.TrimSpace(l)), "y")
+	case <-ctx.Done():
+		fmt.Println()
+	}
+	w, err := o.gate.Word(ctx, r.HeldAs, yes)
+	if err != nil {
+		fmt.Println("[held] the word could not be given:", err)
+		return r
+	}
+	fmt.Printf("[held] %s: %s -> %s\n", r.HeldAs, map[bool]string{true: "yes", false: "no"}[yes], w.Outcome)
+	return w
+}
+
+func run(url, token string, useStd bool, name, dir string, withHands, withMemory bool, reach []string, set keeper.Settings) error {
 	home, _ := os.UserHomeDir()
 	if dir == "" {
 		dir = filepath.Join(home, ".local", "share", "beekeeper")
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs // the hands' keep must be a whole path
 	}
 
 	// The attach context lives for the whole process: the Easy client holds
@@ -74,21 +133,36 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		OnAway: func(a *engine.Away) { fmt.Fprintln(os.Stderr, "[away]", a.Error()) },
 	}
 
-	c := &keeper.Conversation{Mind: mind, Memory: nil, Settings: keeper.Defaults(), Slot: 0,
+	lines := make(chan string)
+	go func() {
+		sc := bufio.NewScanner(os.Stdin)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+
+	c := &keeper.Conversation{Mind: mind, Memory: nil, Settings: set, Slot: 0,
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name}
 
 	if withHands {
-		// Strictness "held": acts with no undo (run and the like) come back
-		// with outcome "held". There is no owner's-word UI in this cut.
-		card, err := spine.ParseCard([]byte(`{"bee":"chat","strictness":"held","acts":[{"verb":"read"},{"verb":"write"},{"verb":"edit"},{"verb":"run"}]}`))
+		// Strictness "held": an act with no undo (run and the like) waits for
+		// the owner's word, which the person at the keyboard gives. The
+		// hands reach only the folders of -reach.
+		if len(reach) == 0 {
+			return fmt.Errorf("no folder for the hands to reach; give -reach")
+		}
+		card, err := wire.Card("chat", "held", reach)
 		if err != nil {
 			return err
 		}
 		sp := spine.New(card, nil, nil)
-		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), home); err != nil {
+		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
 			return err
 		}
-		c.Hands = wire.Gate{Spine: sp}
+		fmt.Fprintf(os.Stderr, "[hands] read, write, edit and run, reaching %s\n", strings.Join(reach, ", "))
+		c.Hands = owner{gate: wire.Gate{Spine: sp}, lines: lines}
 		c.Acts = wire.SystemActs()
 	}
 	if withMemory {
@@ -126,16 +200,6 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 				close(quit)
 			}
 		}
-	}()
-
-	lines := make(chan string)
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		sc.Buffer(make([]byte, 1<<20), 1<<20)
-		for sc.Scan() {
-			lines <- sc.Text()
-		}
-		close(lines)
 	}()
 
 	for {

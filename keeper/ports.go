@@ -69,11 +69,12 @@ type Hands interface {
 
 // Item is what the agenda hands the steward to work.
 type Item struct {
-	ID   string // the agenda's id for it
-	Tier string // event, owed, idle
-	Kind string // objective, propose, boundary, ...
-	Goal string // the goal it is for, if any
-	Says string // what it is, in words
+	ID    string // the agenda's id for it
+	Tier  string // event, owed, idle
+	Kind  string // objective, idle, propose, review, rest, order, breach
+	Goal  string // the goal it is for, if any
+	Order string // the person's order it answers, if any
+	Says  string // what it is, in words
 }
 
 // Goal status words keeper reads. Done is never the model's word: an item
@@ -103,6 +104,16 @@ type Proposal struct {
 	Parent string            `json:"parent,omitempty"`
 }
 
+// Review is the steward's answer to a boundary review, in the store's
+// terms: the current objectives kept and dropped, and new ones added, each
+// judged by the store as a proposal; or no change.
+type Review struct {
+	Keep     []string   `json:"keep,omitempty"`
+	Drop     []string   `json:"drop,omitempty"`
+	Add      []Proposal `json:"add,omitempty"`
+	NoChange bool       `json:"no_change,omitempty"`
+}
+
 // Agenda is what the steward needs of the goal store (centralComplex).
 type Agenda interface {
 	// Next is the next item, taken at a step boundary.
@@ -120,6 +131,12 @@ type Agenda interface {
 	// Propose hands the store a proposal; it accepts it as a goal id or
 	// refuses it.
 	Propose(p Proposal) (goal string, refused *Refusal, err error)
+	// Review hands the store a boundary review. Refused whole, the review
+	// stays open; taken, it ends, and added says what became of each add.
+	Review(r Review) (added []string, refused *Refusal, err error)
+	// ItemEnd says whether an item is over, and why. Code decides it; the
+	// steward never does.
+	ItemEnd(item string) (over bool, why string)
 	// Pass says the mind ended one pass on the item it holds.
 	Pass() error
 }

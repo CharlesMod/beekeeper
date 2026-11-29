@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,7 +32,9 @@ type thread struct {
 
 type server struct {
 	mind    *keeper.Mind
-	hands   keeper.Hands
+	gate    *wire.Gate
+	set     keeper.Settings
+	holds   map[string]string // hold id -> the thread whose act it is
 	acts    []keeper.Act
 	memory  keeper.Memory
 	dir     string
@@ -49,18 +52,45 @@ func main() {
 		dirFlag = flag.String("dir", "", "base dir (default ~/.local/share/beekeeper)")
 		hands   = flag.Bool("hands", true, "offer hands (read, write, edit, run)")
 		memory  = flag.Bool("memory", true, "use memory")
+		reach   = flag.String("reach", "", "folders the hands may reach, comma separated (default: the folder the door was started in)")
+		results = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid for this model: user (in the next user message) or tool (native tool-role messages)")
+		notes   = flag.Bool("claim-notes", true, "add a note to a reply when a sentence seems to claim an act no receipt backs")
 	)
 	flag.Parse()
-	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory); err != nil {
+	set := keeper.Defaults()
+	set.Results, set.ClaimNotes = *results, *notes
+	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory, folders(*reach), set); err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-http:", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, url, token string, useStd bool, dir string, withHands, withMemory bool) error {
+// folders is the -reach flag as a list: the folder the door was started in
+// when it is empty.
+func folders(flag string) []string {
+	var out []string
+	for _, f := range strings.Split(flag, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			if abs, err := filepath.Abs(f); err == nil {
+				out = append(out, abs)
+			}
+		}
+	}
+	if len(out) == 0 {
+		if wd, err := os.Getwd(); err == nil {
+			out = append(out, wd)
+		}
+	}
+	return out
+}
+
+func run(addr, url, token string, useStd bool, dir string, withHands, withMemory bool, reach []string, set keeper.Settings) error {
 	home, _ := os.UserHomeDir()
 	if dir == "" {
 		dir = filepath.Join(home, ".local", "share", "beekeeper")
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs // the hands' keep must be a whole path
 	}
 	// Kept alive for the whole process: the Easy client holds its attachment
 	// open on this context.
@@ -83,23 +113,28 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		fmt.Fprintf(os.Stderr, "[engine] context %d, model %s: %s\n", share.Context, share.Model, share.Why)
 	}
 
-	s := &server{dir: dir, threads: map[string]*thread{}}
+	s := &server{dir: dir, threads: map[string]*thread{}, set: set, holds: map[string]string{}}
 	s.mind = &keeper.Mind{Engine: eng,
 		OnCall: func(r keeper.CallReport) { fmt.Fprintln(os.Stderr, r.String()) },
 		OnAway: func(a *engine.Away) { fmt.Fprintln(os.Stderr, "[away]", a.Error()) },
 	}
 	if withHands {
-		// Strictness "held": acts with no undo (run and the like) come back
-		// with outcome "held". There is no owner's-word UI in this cut.
-		card, err := spine.ParseCard([]byte(`{"bee":"chat","strictness":"held","acts":[{"verb":"read"},{"verb":"write"},{"verb":"edit"},{"verb":"run"}]}`))
+		// Strictness "held": an act with no undo (run and the like) is held,
+		// the reply says so, and the owner answers it on /owner/holds. The
+		// hands reach only the folders of -reach.
+		if len(reach) == 0 {
+			return fmt.Errorf("no folder for the hands to reach; give -reach")
+		}
+		card, err := wire.Card("chat", "held", reach)
 		if err != nil {
 			return err
 		}
 		sp := spine.New(card, nil, nil)
-		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), home); err != nil {
+		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
 			return err
 		}
-		s.hands = wire.Gate{Spine: sp}
+		fmt.Fprintf(os.Stderr, "[hands] read, write, edit and run, reaching %s\n", strings.Join(reach, ", "))
+		s.gate = &wire.Gate{Spine: sp}
 		s.acts = wire.SystemActs()
 	}
 	if withMemory {
@@ -114,6 +149,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", s.models)
 	mux.HandleFunc("/v1/chat/completions", s.chat)
+	mux.HandleFunc("/owner/holds", s.owner)
 	fmt.Fprintln(os.Stderr, "[http] listening on", addr)
 	err = http.ListenAndServe(addr, mux)
 	s.mu.Lock()
@@ -149,8 +185,11 @@ func (s *server) open(name string) (*thread, error) {
 	if t, ok := s.threads[name]; ok {
 		return t, nil
 	}
-	c := &keeper.Conversation{Mind: s.mind, Hands: s.hands, Memory: s.memory, Acts: s.acts, Settings: keeper.Defaults(), Slot: 0,
+	c := &keeper.Conversation{Mind: s.mind, Memory: s.memory, Acts: s.acts, Settings: s.set, Slot: 0,
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name}
+	if s.gate != nil {
+		c.Hands = holding{s, name}
+	}
 	if err := c.Open(filepath.Join(s.dir, "threads", name)); err != nil {
 		return nil, err
 	}
@@ -299,5 +338,81 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	if fl != nil {
 		fl.Flush()
+	}
+}
+
+// holding is the gate for one thread: a held act is remembered as that
+// thread's, so the owner's answer can be told to it.
+type holding struct {
+	s    *server
+	name string
+}
+
+func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
+	r := h.s.gate.Act(ctx, c)
+	if r.Outcome == "held" && r.HeldAs != "" {
+		h.s.mu.Lock()
+		h.s.holds[r.HeldAs] = h.name
+		h.s.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "[held] %s for thread %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true}\n", r.HeldAs, h.name, r.HeldAs)
+	}
+	return r
+}
+
+// owner is the owner's route: GET lists the acts held, POST {"id", "yes"}
+// answers one. It answers only on loopback, and only a JSON body, so a page
+// in a browser cannot post to it without a preflight this door never
+// grants. This is the simplest thing that lets the owner answer, not a
+// design for trust: whoever can reach loopback is the owner here.
+func (s *server) owner(w http.ResponseWriter, r *http.Request) {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		http.Error(w, "the owner's route answers on loopback only", http.StatusForbidden)
+		return
+	}
+	if s.gate == nil {
+		http.Error(w, "no hands", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		json.NewEncoder(w).Encode(s.gate.Waiting())
+	case http.MethodPost:
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "send JSON: {\"id\": \"hold-1\", \"yes\": true}", http.StatusUnsupportedMediaType)
+			return
+		}
+		var a struct {
+			ID  string `json:"id"`
+			Yes bool   `json:"yes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.ID == "" {
+			http.Error(w, "send JSON: {\"id\": \"hold-1\", \"yes\": true}", http.StatusBadRequest)
+			return
+		}
+		rc, err := s.gate.Word(r.Context(), a.ID, a.Yes)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		s.mu.Lock()
+		t := s.threads[s.holds[a.ID]]
+		delete(s.holds, a.ID)
+		s.mu.Unlock()
+		word := map[bool]string{true: "yes", false: "no"}[a.Yes]
+		if t != nil {
+			args, _ := json.Marshal(rc.Call.Args)
+			line := fmt.Sprintf("[beeKeeper] The owner answered %s (%s %s) with %s: it %s.", a.ID, rc.Call.Act, args, word, rc.Outcome)
+			if rc.Said != "" {
+				line += " The hand says: " + rc.Said
+			}
+			t.mu.Lock()
+			t.c.Tell(line)
+			t.mu.Unlock()
+		}
+		json.NewEncoder(w).Encode(map[string]any{"id": a.ID, "word": word, "outcome": rc.Outcome, "said": rc.Said, "facts": rc.Facts})
+	default:
+		http.Error(w, "GET or POST", http.StatusMethodNotAllowed)
 	}
 }

@@ -15,8 +15,9 @@ const stewardKit = `You are the steward of a bee. You work one agenda item at a 
 ` + marks + `
 
 How the work goes:
-- Each message gives you the board, computed by code from the world, and the item you hold. Answer with one act.
-- You cannot end an item by saying so. Code ends it when a check of the world says its goal passed, failed or stalled. The act "done" asks code to check; if the check does not back it, you are told what is still owed.
+- Each message gives you the board, computed by code from the world, the item you hold, what was done on it so far, and what your last acts returned. Answer with one act.
+- You cannot end an item by saying so. Code ends it: an objective when a check of the world says its goal passed, failed or stalled; an item that asks for a proposal when the store accepts one, or after a few refused; a review when the store takes your review. The act "done" asks code to check; if the check does not back it, you are told what is still owed.
+- An item that asks for a proposal is answered with "propose". A review is answered with "review": the current objectives to keep and to drop, at most one to add, or no change.
 - A refusal names the rule, what lifts it, and what is valid. Read it and change what you propose.
 - Your pad ("note") keeps a short note for later. It is not checked by anyone.`
 
@@ -41,18 +42,18 @@ type Steward struct {
 	// Shelf, if set, keeps clipped results whole.
 	Shelf *Shelf
 
-	acts     []Act
-	tools    []engine.Tool
-	guard    *Guard
-	record   []string
-	seq      int
-	accepted string
+	acts    []Act
+	tools   []engine.Tool
+	guard   *Guard
+	record  []string
+	results []string // what the last answer's acts returned, laid in the next message
+	seq     int
 }
 
 // ItemEnd is how an item ended, as code says.
 type ItemEnd struct {
 	Item   Item
-	Status string // the goal's status at the end, or "accepted" / "passed" for an item with no goal
+	Status string // why code says it is over
 	Steps  int
 	Away   *engine.Away // set when the mind was away and nothing was coming
 }
@@ -84,6 +85,13 @@ func (s *Steward) setup() {
 				{Name: "check", Kind: "text", Says: "the name of a check on the world's list", Required: true},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"}}},
+		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and at most one new objective to add, judged by the store as a proposal. Or say no change.",
+			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
+				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
+				{Name: "add_says", Kind: "text", Says: "a new objective, in words", MaxLen: 200},
+				{Name: "add_check", Kind: "text", Says: "its check: the name of a check on the world's list"},
+				{Name: "add_params", Kind: "text", Says: "the check's params as name=value, comma separated"},
+				{Name: "no_change", Kind: "bool", Says: "true: the board stands as it is"}}},
 	)
 	for _, a := range s.acts {
 		s.tools = append(s.tools, a.Tool())
@@ -91,9 +99,11 @@ func (s *Steward) setup() {
 	s.guard = NewGuard(s.Settings)
 }
 
-func ended(status string) bool {
-	switch status {
-	case StatusBacked, StatusFailed, StatusNoAttempt, StatusStalled:
+// over asks the store whether the item is over.
+func (s *Steward) over(it Item, end *ItemEnd) bool {
+	if done, why := s.Agenda.ItemEnd(it.ID); done {
+		end.Status = why
+		s.say("item %s ended: code says %s", it.ID, why)
 		return true
 	}
 	return false
@@ -110,20 +120,28 @@ func (s *Steward) Work(ctx context.Context, max int) ([]ItemEnd, error) {
 		}
 		end, err := s.WorkItem(ctx, it)
 		out = append(out, end)
-		if err != nil || end.Away != nil || ctx.Err() != nil {
+		if err != nil || end.Away != nil || ctx.Err() != nil || it.Kind == "rest" {
 			return out, err
 		}
 	}
 	return out, nil
 }
 
-// WorkItem works one item, in a clean window, until code ends it.
+// WorkItem works one item until code ends it. Its window is one stable
+// prefix (the kit and the item, with its recall) and one last message, built
+// afresh at every step from the board and the record of what was done on
+// this item. Nothing above the last message changes while the item is
+// worked, so every step after the first reads the prefix from the cache.
 func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 	s.setup()
-	s.record = nil
+	s.record, s.results = nil, nil
 	end := ItemEnd{Item: it}
-	if it.Goal != "" && ended(s.Agenda.Status(it.Goal)) {
-		end.Status = s.Agenda.Status(it.Goal)
+	if it.Kind == "rest" {
+		end.Status = "nothing to do: " + it.Says
+		s.say("item %s: %s; the mind is not asked", it.ID, it.Says)
+		return end, nil
+	}
+	if s.over(it, &end) {
 		return end, nil
 	}
 	w := s.cleanWindow(it)
@@ -139,11 +157,6 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		}
 		s.lay(w, it, board, feedback)
 		feedback = nil
-		budget := BudgetFor(s.Mind.Engine.Share().Context, w.Fixed(&s.Mind.Meter, s.tools), s.Settings)
-		if s.Mind.Meter.Tokens(w.Messages(), s.tools) > budget.High {
-			n := w.clearOld(&s.Mind.Meter, budget.Tail)
-			s.say("window past its high mark: %d old results cleared to one-line stubs", n)
-		}
 		rep, err := s.Mind.ask(ctx, "steward", it.ID, steps, engine.Request{Messages: w.Messages(), Tools: s.tools,
 			ToolChoice: "required", Sampler: "structured", MaxTokens: s.Settings.ReplyTokens, Slot: s.Slot}, nil)
 		if err != nil {
@@ -155,18 +168,17 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		}
 		ans := Read(rep, s.acts)
 		fresh := false
+		s.results = nil
 		if len(ans.Proposals) == 0 {
-			w.Turns = append(w.Turns, Turn{Seq: s.next(), Role: "assistant", Text: rep.Content})
 			r := &Refusal{Rule: "words", Why: "an answer in words does not end an item; only code's check does",
 				Lifts: "propose an act, or ask code to check with done", Owed: s.owed(it)}
 			feedback = append(feedback, RefusalText("a plain answer", r))
+			s.record = append(s.record, "an answer in words -> refused by rule words")
 			s.say("model answered in words: refused, owed %v", r.Owed)
-		} else {
-			w.Turns = append(w.Turns, Turn{Seq: s.next(), Role: "assistant", Text: ans.Text, Calls: callsOf(ans)})
 		}
 		for _, p := range ans.Proposals {
 			res, stop, again := s.one(ctx, it, p)
-			w.Turns = append(w.Turns, res)
+			s.results = append(s.results, fmt.Sprintf("[beeKeeper] %s:\n%s", p.Signature(), res.Text))
 			if again {
 				fresh = true
 			}
@@ -174,30 +186,19 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 				break
 			}
 		}
-		if it.Goal != "" {
-			if st := s.Agenda.Status(it.Goal); ended(st) {
-				end.Status = st
-				s.say("item %s ended: code says %s", it.ID, st)
-				return end, nil
-			}
-		} else if st := s.itemDone(); st != "" {
-			end.Status = st
-			s.say("item %s ended: %s", it.ID, st)
+		if s.over(it, &end) {
 			return end, nil
 		}
 		if fresh || steps%s.Settings.MaxSteps == 0 {
 			if err := s.Agenda.Pass(); err != nil {
 				return end, err
 			}
-			if it.Goal != "" && ended(s.Agenda.Status(it.Goal)) {
-				end.Status = s.Agenda.Status(it.Goal)
-				s.say("item %s ended: code says %s", it.ID, end.Status)
+			if s.over(it, &end) {
 				return end, nil
 			}
-			w = s.cleanWindow(it)
 			s.guard.Reset()
-			feedback = append(feedback, "[beeKeeper] The window was started afresh because the same act kept coming back. The record of what was done is below; the earlier turns are gone.")
-			s.say("window started afresh; one pass ended on the store")
+			feedback = append(feedback, "[beeKeeper] The same act kept coming back: one pass on this item was ended on the store, and every act is offered again. What was done is in the record below.")
+			s.say("loop control: one pass ended on the store; withdrawn acts offered again")
 		}
 	}
 	return end, ctx.Err()
@@ -206,15 +207,6 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 func (s *Steward) next() int { s.seq++; return s.seq }
 
 func (s *Steward) owed(it Item) []string { return s.Agenda.Owed(it.ID) }
-
-func (s *Steward) itemDone() string {
-	if s.accepted != "" {
-		g := s.accepted
-		s.accepted = ""
-		return "accepted as " + g
-	}
-	return ""
-}
 
 func (s *Steward) cleanWindow(it Item) *Window {
 	mid := fmt.Sprintf("[beeKeeper] The item you hold: %s (%s, %s).", it.Says, it.ID, it.Tier)
@@ -227,31 +219,33 @@ func (s *Steward) cleanWindow(it Item) *Window {
 	return &Window{Top: stewardKit, Middle: mid}
 }
 
-// lay puts the bottom band on a new user turn: the board, the record of
-// what was done, what is owed, what loop control says, and the question,
-// last. The board laid before is superseded by a stub.
+// lay builds the one last message: the board, the record of what was done
+// on this item, what the last acts returned, what is owed, what loop
+// control says, and the question, last. It replaces the last message of the
+// step before; the prefix above it never changes.
 func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 	var x strings.Builder
 	x.WriteString("[beeKeeper] The board, computed now from the world:\n")
 	x.WriteString(strings.TrimRight(b.Text, "\n"))
 	if len(s.record) > 0 {
 		x.WriteString("\n[beeKeeper] Done on this item so far (from the record):")
-		for _, r := range s.record {
+		rec := s.record
+		if len(rec) > 30 {
+			fmt.Fprintf(&x, "\n  - (%d earlier acts are in the record)", len(rec)-29)
+			rec = rec[len(rec)-29:]
+		}
+		for _, r := range rec {
 			x.WriteString("\n  - " + r)
 		}
+	}
+	if len(s.results) > 0 {
+		x.WriteString("\n[beeKeeper] What your last acts returned:\n" + strings.Join(s.results, "\n"))
 	}
 	for _, f := range append(feedback, s.guard.TakeNotes()...) {
 		x.WriteString("\n" + f)
 	}
 	q := fmt.Sprintf("[beeKeeper] You hold: %s. What is your next act?", it.Says)
-	step := 0
-	for _, t := range w.Turns {
-		if t.Role == "user" {
-			step++
-		}
-	}
-	w.Turns = append(w.Turns, Turn{Seq: s.next(), Role: "user", Text: q, Extra: x.String(),
-		Stale: fmt.Sprintf("[beeKeeper] (the board of step %d stood here; it is superseded below)", step+1)})
+	w.Turns = []Turn{{Seq: s.next(), Role: "user", Text: q, Extra: x.String()}}
 }
 
 func callsOf(a Answer) []engine.ToolCall {
@@ -305,17 +299,17 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	}
 	switch p.Act {
 	case "done":
+		if done, why := s.Agenda.ItemEnd(it.ID); done {
+			t.Text = "[beeKeeper] Code says " + it.ID + " is over: " + why + "."
+			t.Stub = t.Text
+			return t, true, false
+		}
 		st := StatusOwed
 		if it.Goal != "" {
 			st = s.Agenda.Status(it.Goal)
 		}
-		if ended(st) {
-			t.Text = "[beeKeeper] Code's check says " + it.Goal + " is " + st + "."
-			t.Stub = t.Text
-			return t, true, false
-		}
 		owed := s.owed(it)
-		return refuse("done", &Refusal{Rule: "not-done", Why: fmt.Sprintf("code's check of %s has not passed: it is %s", it.Goal, st),
+		return refuse("done", &Refusal{Rule: "not-done", Why: fmt.Sprintf("code has not ended %s: it is %s", it.ID, st),
 			Lifts: "change the world so the check holds", Owed: owed, Count: 1})
 	case "note":
 		text, _ := p.Args["text"].(string)
@@ -338,10 +332,29 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		if ref != nil {
 			return refuse("propose", ref)
 		}
-		s.accepted = g
 		t.Text = "[beeKeeper] the store accepted the proposal as goal " + g + "."
 		t.Stub = t.Text
 		s.record = append(s.record, p.Signature()+" -> accepted as "+g)
+		return t, true, false
+	case "review":
+		rv := Review{Keep: ids(str(p.Args["keep"], "")), Drop: ids(str(p.Args["drop"], ""))}
+		rv.NoChange, _ = p.Args["no_change"].(bool)
+		if says := str(p.Args["add_says"], ""); says != "" {
+			rv.Add = []Proposal{{Kind: "objective", Says: says, Check: str(p.Args["add_check"], ""), Args: kv(str(p.Args["add_params"], ""))}}
+		}
+		added, ref, err := s.Agenda.Review(rv)
+		if err != nil {
+			return refuse("review", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
+		}
+		if ref != nil {
+			return refuse("review", ref)
+		}
+		t.Text = "[beeKeeper] the store took the review."
+		for _, a := range added {
+			t.Text += "\n[beeKeeper] add: " + a
+		}
+		t.Stub = "[beeKeeper] earlier: the review was taken"
+		s.record = append(s.record, p.Signature()+" -> taken")
 		return t, true, false
 	}
 	act, _ := find(s.acts, p.Act)
@@ -384,11 +397,16 @@ func (s *Steward) shelfKeep(name, text string) string {
 	return s.Shelf.Keep(name, text)
 }
 
-func orderOf(it Item) string {
-	if strings.HasPrefix(it.Goal, "o") {
-		return it.Goal
+func orderOf(it Item) string { return it.Order }
+
+func ids(s string) []string {
+	var out []string
+	for _, x := range strings.Split(s, ",") {
+		if x = strings.TrimSpace(x); x != "" {
+			out = append(out, x)
+		}
 	}
-	return ""
+	return out
 }
 
 func str(v any, def string) string {

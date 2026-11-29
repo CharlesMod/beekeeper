@@ -226,5 +226,14 @@ func echo(q engine.Request) Step {
 			break
 		}
 	}
+	// "act: NAME {json}" asks the stand-in to propose that act, so a door's
+	// hands, and a hold, can be tried with no model.
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(last), "act: "); ok {
+		name, args, _ := strings.Cut(rest, " ")
+		if strings.TrimSpace(args) == "" {
+			args = "{}"
+		}
+		return Step{Calls: []Call{{Name: name, Args: args}}}
+	}
 	return Step{Say: "(stand-in engine, no model) You said: " + last}
 }

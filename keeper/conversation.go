@@ -17,7 +17,7 @@ const conversationKit = `You are talking with a person, over many turns. Answer 
 ` + marks + `
 
 How the work goes:
-- You may use the acts offered when the person's request needs one. Say what you did only after the act's result is in front of you; a sentence that claims an act is held back from the person until the act's receipt comes.
+- You may use the acts offered when the person's request needs one. Say what you did only after the act's result is in front of you; where a sentence seems to claim an act that no receipt backs, the harness adds a note to your reply saying so.
 - A refusal names the rule, what lifts it, and what is valid. Read it and change what you propose.
 - Your pad ("note") keeps a short note for later. It is not checked by anyone.`
 
@@ -48,6 +48,7 @@ type Conversation struct {
 	last    []engine.Message // the messages last sent, and the answer: the cached prefix
 	misses  int              // compactions in a row that did not get under the low mark
 	pending []string         // what the next bottom band must say
+	loop    bool             // loop control's last step came: compact now
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
@@ -81,7 +82,7 @@ func (c *Conversation) Close() error { return c.th.Close() }
 // (the summary and the record of what was done before the window's start),
 // and the turns since.
 func (c *Conversation) relay() {
-	c.w = Window{Top: conversationKit, Middle: c.middle(), Turns: c.th.Window()}
+	c.w = Window{Top: conversationKit, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results}
 }
 
 func (c *Conversation) middle() string {
@@ -136,9 +137,20 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 		return "", err
 	}
 	var sent strings.Builder
-	rel := &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts}
+	rel := &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes}
 	worked, tried := map[string]bool{}, map[string]string{}
 	for round := 1; ; round++ {
+		if c.loop {
+			// Loop control's last step: the thread cannot start afresh, so
+			// the window is compacted now, every result to its stub, and
+			// every act is offered again.
+			c.loop = false
+			b := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+			if err := c.compactAll(ctx, b, out); err != nil {
+				return sent.String(), err
+			}
+			c.guard.Reset()
+		}
 		msgs := c.w.Messages()
 		rep, err := c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
 			ToolChoice: "auto", Sampler: "rp", MaxTokens: c.Settings.ReplyTokens, Slot: c.Slot}, rel.feed)
@@ -163,7 +175,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			return text, nil
 		}
 		if len(ans.Proposals) == 0 || round >= c.Settings.MaxRounds {
-			rel.settle(worked, tried, true)
+			rel.settle(worked, tried)
 			text := strings.TrimSpace(sent.String())
 			c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: text})
 			c.last = append(msgs, engine.Message{Role: "assistant", Content: rep.Content})
@@ -177,15 +189,22 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 				if r.Worked() {
 					worked[p.Act] = true
 				}
-				out("act", fmt.Sprintf("[beeKeeper] %s -> %s", p.Signature(), r.Outcome))
+				line := fmt.Sprintf("[beeKeeper] %s -> %s", p.Signature(), r.Outcome)
+				if r.HeldAs != "" {
+					line += " as " + r.HeldAs + ": it waits for the owner's word"
+				}
+				out("act", line)
 			} else {
-				out("act", "[beeKeeper] "+firstLine(t.Text))
+				out("act", firstLine(t.Text))
 			}
 			c.add(t)
 		}
-		rel.settle(worked, tried, false)
 	}
 }
+
+// Tell puts a line of the harness's own (such as the owner's answer to a
+// hold) in the bottom band of the person's next turn.
+func (c *Conversation) Tell(line string) { c.pending = append(c.pending, line) }
 
 func (c *Conversation) add(t Turn) error {
 	if err := c.th.Add(t); err != nil {
@@ -224,9 +243,13 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 		return refuse(p.Refused)
 	}
 	switch c.guard.See(p) {
-	case Afresh, Withhold:
+	case Afresh:
 		// A conversation's thread cannot be started afresh: it is the one
-		// history that cannot be recomputed. The act stays withdrawn.
+		// history that cannot be recomputed. Its last step is a compaction.
+		c.loop = true
+		return refuse(&Refusal{Rule: "withdrawn", Why: p.Act + " is withdrawn after repeats; the window is compacted now",
+			Lifts: "answer the person with what you have", Count: 1})
+	case Withhold:
 		return refuse(&Refusal{Rule: "withdrawn", Why: p.Act + " is withdrawn after repeats",
 			Lifts: "answer the person with what you have", Count: 1})
 	}
@@ -263,18 +286,35 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 // fixed sections merged into the last summary. The recent tail is kept word
 // for word, and a cut never falls between a call and its result.
 func (c *Conversation) compact(ctx context.Context, b Budget, out Out) error {
+	return c.compacting(ctx, b, out, false)
+}
+
+// compactAll is loop control's last step: as compact, but every result in
+// the window is cleared to its stub, the newest too, so the repeated act's
+// results no longer stand in front of the model; its stubs still say what
+// was done.
+func (c *Conversation) compactAll(ctx context.Context, b Budget, out Out) error {
+	out("fact", "[beeKeeper] loop control: the same act kept coming back; the window is compacted now")
+	return c.compacting(ctx, b, out, true)
+}
+
+func (c *Conversation) compacting(ctx context.Context, b Budget, out Out, all bool) error {
 	m := &c.Mind.Meter
 	before := m.Tokens(c.w.Messages(), c.tools)
 	cut := c.w.tailStart(m, b.Tail)
-	var cleared []int
-	for i := 0; i < cut; i++ {
-		if t := c.w.Turns[i]; t.Role == "tool" && !t.Cleared {
-			cleared = append(cleared, t.Seq)
-		}
+	upto := cut
+	if all {
+		upto = len(c.w.Turns)
 	}
+	var cleared []int
 	trial := c.w
 	trial.Turns = append([]Turn{}, c.w.Turns...)
-	trial.clearOld(m, b.Tail)
+	for i := 0; i < upto; i++ {
+		if t := c.w.Turns[i]; t.Role == "tool" && !t.Cleared {
+			cleared = append(cleared, t.Seq)
+			trial.Turns[i].Cleared = true
+		}
+	}
 	if m.Tokens(trial.Messages(), c.tools) <= b.Low || cut == 0 {
 		if len(cleared) > 0 {
 			if err := c.th.write(entry{Clear: cleared}); err != nil {
@@ -343,7 +383,11 @@ func (c *Conversation) harder(b Budget, after int, out Out) error {
 	c.misses = 0
 	c.pending = append(c.pending, fmt.Sprintf("[beeKeeper] A result of %s was clipped harder: two compactions in a row could not get the window under its low mark.", t.Act))
 	out("fact", "[beeKeeper] two compactions did not get under the low mark; the largest result was clipped harder")
-	return c.th.write(entry{Clip: &t})
+	if err := c.th.write(entry{Clip: &t}); err != nil {
+		return err
+	}
+	c.relay() // the window is laid again from the thread, which now holds the clipped result
+	return nil
 }
 
 var summarySchema = func(n int) json.RawMessage {
@@ -401,20 +445,22 @@ Previous summary: %s`, firstKept, c.Settings.SectionBytes, pj)
 		Tried: bound(s.Tried, prev.Tried), Open: bound(s.Open, prev.Open), Person: bound(s.Person, prev.Person)}, true
 }
 
-// releaser sends a reply a sentence at a time, as it is made. A sentence
-// that claims an act is held, with everything after it, until that act's
-// receipt: released as said if the act worked, marked if it did not or
-// never came.
+// releaser sends a reply a sentence at a time, as it is made, and never
+// holds one back. Spotting a claim by its words is a guess: where a sentence
+// in the first person says an act's claim words ("saved", "ran") and, at the
+// end of the turn, no receipt of such an act worked, a note is added after
+// the reply saying so. It is a setting (Settings.ClaimNotes) to be measured.
 type releaser struct {
-	out  func(string)
-	acts []Act
-	buf  strings.Builder
-	held []heldLine
+	out    func(string)
+	acts   []Act
+	notes  bool
+	buf    strings.Builder
+	claims []heldLine
 }
 
 type heldLine struct {
 	text string
-	acts []string // the acts any of which would back its claim; none for a line held only to keep order
+	acts []string // the acts any of which would back its claim
 }
 
 var sentenceEnd = regexp.MustCompile(`[.!?](\s+|$)|\n`)
@@ -433,8 +479,8 @@ func (r *releaser) feed(s string) {
 	}
 }
 
-// drop forgets what is held and unfinished: a stopped reply sends no more.
-func (r *releaser) drop() { r.buf.Reset(); r.held = nil }
+// drop forgets what is unfinished: a stopped reply sends no more.
+func (r *releaser) drop() { r.buf.Reset(); r.claims = nil }
 
 func (r *releaser) flush() {
 	if s := r.buf.String(); s != "" {
@@ -444,18 +490,19 @@ func (r *releaser) flush() {
 }
 
 func (r *releaser) line(s string) {
-	if acts := r.claims(s); len(acts) > 0 || len(r.held) > 0 {
-		r.held = append(r.held, heldLine{text: s, acts: acts})
-		return
+	if r.notes {
+		if acts := r.claimed(s); len(acts) > 0 {
+			r.claims = append(r.claims, heldLine{text: strings.TrimSpace(s), acts: acts})
+		}
 	}
 	r.out(s)
 }
 
 var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me|us)\b`)
 
-// claims lists the acts whose claim words the sentence says, in the first
+// claimed lists the acts whose claim words the sentence says, in the first
 // person: any one of them, done, backs it.
-func (r *releaser) claims(s string) []string {
+func (r *releaser) claimed(s string) []string {
 	low := strings.ToLower(s)
 	var out []string
 	if !firstPerson.MatchString(s) {
@@ -472,19 +519,11 @@ func (r *releaser) claims(s string) []string {
 	return out
 }
 
-// mark puts the harness's mark at the end of a sentence, before its
-// trailing space.
-func mark(s, m string) string {
-	t := strings.TrimRight(s, " \t\n")
-	return t + " [beeKeeper: " + m + "]" + s[len(t):]
-}
-
-// settle releases held lines whose act has its receipt. At the end of a
-// turn, a claim with no receipt is released marked as not done.
-func (r *releaser) settle(worked map[string]bool, tried map[string]string, end bool) {
-	for len(r.held) > 0 {
-		h := r.held[0]
-		backed, came := len(h.acts) == 0, ""
+// settle, at the end of a turn, adds a note after the reply for each
+// sentence that claims an act no worked receipt backs.
+func (r *releaser) settle(worked map[string]bool, tried map[string]string) {
+	for _, h := range r.claims {
+		backed, came := false, ""
 		for _, a := range h.acts {
 			if worked[a] {
 				backed = true
@@ -493,16 +532,13 @@ func (r *releaser) settle(worked map[string]bool, tried map[string]string, end b
 				came = a + " came back " + o
 			}
 		}
-		switch {
-		case backed:
-			r.out(h.text)
-		case came != "":
-			r.out(mark(h.text, "not so: "+came))
-		case end:
-			r.out(mark(h.text, "not so: no "+strings.Join(h.acts, " or ")+" was done"))
-		default:
-			return
+		if backed {
+			continue
 		}
-		r.held = r.held[1:]
+		if came == "" {
+			came = "no " + strings.Join(h.acts, " or ") + " was done"
+		}
+		r.out(fmt.Sprintf("\n[beeKeeper: note: %q seems to claim an act, and %s.]", h.text, came))
 	}
+	r.claims = nil
 }

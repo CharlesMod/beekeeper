@@ -6,6 +6,8 @@ package wire
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
 	"github.com/CharlesMod/bees/anatomy/ganglia"
@@ -47,24 +49,41 @@ func FromReceipt(r contracts.Receipt) keeper.Receipt {
 	if r.Settled != 0 {
 		out.Settled = r.Settled.String()
 	}
-	if f := r.Refusal; f != nil {
+	if f := r.Refusal; f != nil { // a gate's refusal, or a hand's own, which the spine keeps as refused
 		out.Refusal = &keeper.Refusal{Rule: f.Rule, Why: f.Why, Lifts: f.Lifts, Count: f.Count, Valid: f.Valid, Owed: f.Owed}
-	}
-	// The spine does not yet keep a hand's refusal (ganglia's README): the
-	// hand copies it into facts.refusal and the outcome reads failed. It is
-	// read back here as the refusal it is.
-	if f, ok := r.Facts["refusal"].(*contracts.Refusal); ok && f != nil && out.Refusal == nil {
-		out.Refusal = &keeper.Refusal{Rule: f.Rule, Why: f.Why, Lifts: f.Lifts, Count: f.Count, Valid: f.Valid, Owed: f.Owed}
-		out.Outcome = "refused"
-		facts := map[string]any{}
-		for k, v := range r.Facts {
-			if k != "refusal" {
-				facts[k] = v
-			}
-		}
-		out.Facts = facts
 	}
 	return out
+}
+
+// Word gives the owner's word on a held act, by its hold id: yes runs the
+// very act that was held, once; no refuses it. The caller is the owner: the
+// host says so (here, the person at the terminal, or a loopback route).
+func (g Gate) Word(ctx context.Context, hold string, yes bool) (keeper.Receipt, error) {
+	r, err := g.Spine.Word(ctx, hold, spine.Principal{Name: "owner", Owner: true}, yes)
+	if err != nil {
+		return keeper.Receipt{}, err
+	}
+	return FromReceipt(r), nil
+}
+
+// Waiting lists the acts held for the owner's word, by hold id, each as
+// its act and arguments.
+func (g Gate) Waiting() map[string]string {
+	out := map[string]string{}
+	for id, c := range g.Spine.Waiting() {
+		args, _ := json.Marshal(c.Args)
+		out[id] = fmt.Sprintf("%s %s", c.Act, args)
+	}
+	return out
+}
+
+// Card is a door's card for the starter kit's four hands, at the given
+// strictness, reaching the folders given (with none, she reaches none).
+func Card(bee, strictness string, reach []string) (*spine.Card, error) {
+	c := map[string]any{"bee": bee, "strictness": strictness, "reach": reach,
+		"acts": []map[string]string{{"verb": "read"}, {"verb": "write"}, {"verb": "edit"}, {"verb": "run"}}}
+	b, _ := json.Marshal(c)
+	return spine.ParseCard(b)
 }
 
 // ToReceipt is keeper's receipt back in the spine's contract.
@@ -93,7 +112,7 @@ type Agenda struct {
 
 func (a Agenda) Next() (keeper.Item, error) {
 	it, err := a.Store.Next()
-	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Says: it.Says}, err
+	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says}, err
 }
 
 func (a Agenda) Wake() (keeper.Board, error) {
@@ -127,17 +146,50 @@ func (a Agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
 	return nil, a.Store.Receipt(c)
 }
 
-func (a Agenda) Propose(p keeper.Proposal) (string, *keeper.Refusal, error) {
+func proposal(p keeper.Proposal) cc.Proposal {
 	pr := cc.Proposal{Kind: p.Kind, Says: p.Says, Order: p.Order, Parent: p.Parent}
 	if p.Check != "" {
 		pr.Check = &cc.Check{Kind: p.Check, Args: p.Args}
 	}
-	g, ref, err := a.Store.Propose(pr)
+	return pr
+}
+
+func refusal(f *contracts.Refusal) *keeper.Refusal {
+	return &keeper.Refusal{Rule: f.Rule, Why: f.Why, Lifts: f.Lifts, Count: f.Count, Valid: f.Valid, Owed: f.Owed}
+}
+
+func (a Agenda) Review(r keeper.Review) ([]string, *keeper.Refusal, error) {
+	cr := cc.Review{Keep: r.Keep, Drop: r.Drop, NoChange: r.NoChange}
+	for _, p := range r.Add {
+		cr.Add = append(cr.Add, proposal(p))
+	}
+	added, ref, err := a.Store.Review(cr)
+	if err != nil || ref != nil {
+		if ref != nil {
+			return nil, refusal(ref), err
+		}
+		return nil, nil, err
+	}
+	var out []string
+	for _, x := range added {
+		if x.Refusal != nil {
+			out = append(out, fmt.Sprintf("%q refused by rule %s: %s; lifts: %s", x.Says, x.Refusal.Rule, x.Refusal.Why, x.Refusal.Lifts))
+		} else {
+			out = append(out, fmt.Sprintf("%q accepted as %s", x.Says, x.Goal))
+		}
+	}
+	return out, nil, nil
+}
+
+func (a Agenda) ItemEnd(item string) (bool, string) { return a.Store.ItemEnd(item) }
+
+func (a Agenda) Propose(p keeper.Proposal) (string, *keeper.Refusal, error) {
+	g, ref, err := a.Store.Propose(proposal(p))
 	if err != nil {
 		return "", nil, err
 	}
 	if ref != nil {
-		return "", &keeper.Refusal{Rule: ref.Rule, Why: ref.Why, Lifts: ref.Lifts, Count: ref.Count, Valid: ref.Valid, Owed: ref.Owed}, nil
+		return "", refusal(ref), nil
 	}
 	return g.ID, nil, nil
 }
