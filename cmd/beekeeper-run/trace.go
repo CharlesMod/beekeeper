@@ -223,8 +223,16 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		// prediction settles on them, not on the mind's words.
 		rc.Facts["args"] = rc.Call.Args
 	}
-	if rc.Outcome == contracts.Held && h.owner != nil {
-		if w, ok := h.owner(ctx, rc.HeldAs, fmt.Sprintf("%s %s", c.Act, args), rc.HeldWhy); ok {
+	if rc.Outcome == contracts.Held && h.owner != nil && !wire.Declaration(rc.Declaration, c.Why).Typed() {
+		// A typed yes is never taken for this tier: it waits for the
+		// keeper's fingerprint over its declaration.
+		fmt.Printf("      %s waits for the keeper's fingerprint (tier %s): no typed yes is asked\n", rc.HeldAs, rc.Declaration.Needs)
+	} else if rc.Outcome == contracts.Held && h.owner != nil {
+		what := fmt.Sprintf("%s %s", c.Act, args)
+		if d := wire.Declaration(rc.Declaration, c.Why); d != nil {
+			what += "\n" + keeper.DeclarationLines(d, "the keeper") // shown whole, before her word
+		}
+		if w, ok := h.owner(ctx, rc.HeldAs, what, rc.HeldWhy); ok {
 			rc = w
 		}
 	}

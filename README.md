@@ -124,6 +124,22 @@ Other flags: `-adapter`, `-body` (repeatable), `-bridge`, `-items`, `-results`, 
 - **Her judge.** A `judge` item goes to her own judge ask (an ask file in her adapter's folder that `keeper.LoadAsk` takes: the writer's `reader.json`, the artist's `eye.json`) through `keeper.One`, never to her steward's mind; the answer is `JudgedAs(goal, <name>, "model", ...)`. An answer that does not fit leaves the objective unchecked.
 - **The spine's doors.** `AskedFor` on the call; the card's `warden_model`; the reason shown to the owner passed to `WordThrough`; a wake's leans to `WokenFor`; `-start NAME` for a body's `starts` (the gamer's `replay`); `$STATE` in `body.json` args and env; a map argument from JSON text or `name=value, ...`; tend's line joined with `LineOptions{Calls: true}` (each call from the door, through her gate); `LetGo` for every goal of an order that is over; `Unmet` said at the start; a grant's `strictness`, never looser than her card's; `facts.args` on every receipt; the warden's prints opened.
 
+### Round seven
+
+- **Serving a game** (`-serve`, or `"serve": true` in `run.json`): she stays up while her bodies are, on events only; nothing owed that can move is a wait for the next event, and a hold waits for the owner's word while the session goes on. `$BRIDGE` in `body.json` args and env is the `-bridge` she was started with. Every role of her caste in one process is the next step, below.
+- **tend's fourth round:** her memory sealed through `seal.sock` in her folder (probed; none, and it stays plain, said); an outside act on her line answered before she ends; an order made with no world reading for it wakes her; a held act said up her line as `{"held": {...}}`, with `holds.jsonl` kept.
+- **Declarations:** the spine's `Declaration` mapped into `keeper.Receipt.Declaration`, shown whole with `DeclarationLines` on every hold and at the owner's prompt; a typed yes never asked for the `fingerprint` tier. `keeper.acting` said when a turn's first answer is an act.
+
+#### Every role of a game's caste, one command (to agree with the gamer's owner)
+
+What her folder would say, and what the runner does with it:
+
+1. **Her roles** are her cards (`card/<role>.json`), as now. With `-serve` and no `-role`, the runner starts every role: one spine per role (each role's card is its own gate), her bodies plugged into the role that has her world's acts (the steward), and every body reading said to each role's spine.
+2. **A cast:** `card/character.json` is a template, with `"cast": {"reading": "colonist", "key": "name"}` saying which reading makes a character and which field names her. Each key seen is a character, her card made from the template at run time (`{name}` filled), her thread under `-state/cast/<name>/`, her persona from the reading or from `persona/<name>.json` if her folder has one.
+3. **The narrator:** `card/narrator.json`, its mind an ask file (`adapters/<world>/narrator.json`, the form `keeper.LoadAsk` reads), asked once on each event its card's wake rules name, its answer said as the act its card holds.
+4. **What each role's mind is:** steward, a `keeper.Steward` on the store; narrator, `keeper.One`; a character, a `keeper.Conversation` wearing her card, her words what the world says to her (a reading keyed by her name).
+5. **The bridge:** one `-bridge` address, given to every body as `$BRIDGE`.
+
 ### Round five
 
 - **Sealing is tend's plumbing**, through a socket of its own in her folder once tend's README says its protocol; no act of hers goes up her line for it. Until then her memory is plain, and the run says so.
