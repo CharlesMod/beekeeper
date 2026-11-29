@@ -33,6 +33,10 @@ type held struct {
 	thread, why string
 	origins     []keeper.Origin // where each argument's words came from, outside words first
 	decl        *keeper.Declaration
+	// declared and challenge, at the fingerprint tier: the declaration's
+	// very bytes and the gate's one-time challenge (hex), which the owner's
+	// phone signs.
+	declared, challenge string
 }
 
 type thread struct {
@@ -70,11 +74,12 @@ func main() {
 		results = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid for this model: user (in the next user message) or tool (native tool-role messages)")
 		notes   = flag.Bool("claim-notes", true, "add a note to a reply when a sentence seems to claim an act no receipt backs")
 		asText  = flag.Bool("calls-as-text", false, "with -results user, lay an earlier answer's calls as text in its turn, not as native tool calls (to be measured)")
+		keyFile = flag.String("keeper-key", "", "the owner's public key, as a bee.json's keeper_key ({\"kind\", \"key\": base64 DER}): a hold at the fingerprint tier is answered on /owner/holds by a signature it checks")
 	)
 	flag.Parse()
 	set := keeper.Defaults()
 	set.Results, set.ClaimNotes, set.CallsAsText = *results, *notes, *asText
-	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory, folders(*reach), set); err != nil {
+	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory, folders(*reach), set, *keyFile); err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-http:", err)
 		os.Exit(1)
 	}
@@ -99,7 +104,7 @@ func folders(flag string) []string {
 	return out
 }
 
-func run(addr, url, token string, useStd bool, dir string, withHands, withMemory bool, reach []string, set keeper.Settings) error {
+func run(addr, url, token string, useStd bool, dir string, withHands, withMemory bool, reach []string, set keeper.Settings, keyFile string) error {
 	home, _ := os.UserHomeDir()
 	if dir == "" {
 		dir = filepath.Join(home, ".local", "share", "beekeeper")
@@ -147,6 +152,20 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		// The owner's route (loopback, /owner/holds) is her own door; a
 		// thread's words come through "http", which is not.
 		card.Owner = &spine.OwnerRule{Name: "keeper", Doors: []string{"http:owner"}}
+		if keyFile != "" {
+			// The owner's key, which the spine checks a fingerprint against
+			// (as bee.json's keeper_key would give it).
+			b, err := os.ReadFile(keyFile)
+			if err != nil {
+				return err
+			}
+			var k contracts.KeeperKey
+			if err := json.Unmarshal(b, &k); err != nil {
+				return fmt.Errorf("-keeper-key %s: %w", keyFile, err)
+			}
+			card.KeeperKey = &k
+			fmt.Fprintf(os.Stderr, "[keeper] a fingerprint is checked against the %s key of %s\n", k.Kind, keyFile)
+		}
 		sp := spine.New(card, nil, nil)
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
@@ -174,6 +193,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 	mux.HandleFunc("/v1/models", s.models)
 	mux.HandleFunc("/v1/chat/completions", s.chat)
 	mux.HandleFunc("/owner/holds", s.owner)
+	mux.HandleFunc("/owner/holds/", s.owner) // /owner/holds/<id>: that one hold
 	fmt.Fprintln(os.Stderr, "[http] listening on", addr)
 	err = http.ListenAndServe(addr, mux)
 	s.mu.Lock()
@@ -391,9 +411,13 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 			s.acting(r.Context(), tx, name)
 			return
 		}
+		if kind == "act" {
+			return // her acts go as their receipt chunks: her reply is her words
+		}
 		if kind != "text" {
-			// A choice: the harness's own lines (facts, acts) are sent as
-			// content, wrapped in newlines, so a person sees them.
+			// A choice: the harness's own facts (the mind away, a cut, a
+			// stop) are sent as content, wrapped in newlines, so a person
+			// sees them.
 			tx = "\n" + tx + "\n"
 		}
 		send(chunk(map[string]string{"content": tx}, nil))
@@ -420,9 +444,13 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	r := h.s.gate.Act(ctx, c)
 	if r.Outcome == "held" && r.HeldAs != "" {
 		h.s.mu.Lock()
-		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy, keeper.Origins(c, "keeper"), r.Declaration}
+		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy, keeper.Origins(c, "keeper"), r.Declaration, r.Declared, r.Challenge}
 		h.s.mu.Unlock()
-		fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true, \"saw\": <its held_why>}\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs)
+		if r.Challenge != "" {
+			fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: it takes the owner's fingerprint: GET /owner/holds/%s gives declared and challenge, POST /owner/holds {\"id\": %q, \"sig\": <base64>, \"by\": <device>} answers it\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs, r.HeldAs)
+		} else {
+			fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true, \"saw\": <its held_why>}\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs)
+		}
 	}
 	if h.t.receipt != nil {
 		h.t.receipt(c, r)
@@ -435,8 +463,11 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 // (origins: whose "yours", "the model's" or "outside", outside words
 // first), and, when the gate wrote one, its declaration (declaration, and
 // laid: as the terminal shows it; typed_yes false and waits when its tier
-// is fingerprint, which no POST answers); POST {"id", "yes", "saw"}
-// answers one, saw being the held_why
+// is fingerprint, with declared and challenge, the bytes and the hex the
+// owner's phone signs); GET /owner/holds/<id> gives that one hold; POST
+// {"id", "sig", "by"} answers a fingerprint hold, sig (base64) checked by
+// the spine against -keeper-key; POST {"id", "yes", "saw"}
+// answers any other, saw being the held_why
 // she was shown (a yes is remembered only for that very reason; without
 // saw it runs once and is not remembered). It answers only on loopback,
 // and only a JSON body, so a page
@@ -456,9 +487,13 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet:
+		only := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/owner/holds"), "/")
 		out := map[string]any{}
 		s.mu.Lock()
 		for id, act := range s.gate.Waiting() {
+			if only != "" && id != only {
+				continue
+			}
 			h := s.holds[id]
 			one := map[string]any{"act": act, "held_why": h.why, "origins": h.origins, "typed_yes": h.decl.Typed()}
 			if h.decl != nil {
@@ -468,9 +503,22 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 					one["waits"] = h.decl.Waits()
 				}
 			}
+			if h.challenge != "" {
+				// what the phone signs: these very bytes, and this challenge
+				one["declared"], one["challenge"] = h.declared, h.challenge
+			}
 			out[id] = one
 		}
 		s.mu.Unlock()
+		if only != "" {
+			one, ok := out[only]
+			if !ok {
+				http.Error(w, "nothing waits as "+only, http.StatusNotFound)
+				return
+			}
+			json.NewEncoder(w).Encode(one)
+			return
+		}
 		json.NewEncoder(w).Encode(out)
 	case http.MethodPost:
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
@@ -481,6 +529,8 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 			ID  string `json:"id"`
 			Yes bool   `json:"yes"`
 			Saw string `json:"saw"`
+			Sig []byte `json:"sig"` // a fingerprint: base64 of the ASN.1 signature
+			By  string `json:"by"`  // the device that signed, as the phone names it
 		}
 		if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.ID == "" {
 			http.Error(w, "send JSON: {\"id\": \"hold-1\", \"yes\": true}", http.StatusBadRequest)
@@ -489,16 +539,29 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		h, known := s.holds[a.ID]
 		s.mu.Unlock()
-		if known && !h.decl.Typed() {
-			// a fingerprint, or never: no typed word answers it
-			http.Error(w, "not taken: "+h.decl.Waits(), http.StatusForbidden)
-			return
+		var sr contracts.Receipt
+		var err error
+		if len(a.Sig) > 0 {
+			// The owner's fingerprint, through her own door: the spine
+			// checks it against her key and the hold's challenge, and runs
+			// the very act once; one that does not check leaves it held.
+			sr, err = s.spine.ProofThrough(r.Context(), a.ID, "http:owner", contracts.Proof{Hold: a.ID, Sig: a.Sig})
+			a.Yes = err == nil
+			if err == nil {
+				fmt.Fprintf(os.Stderr, "[proof] %s answered by fingerprint (%s)\n", a.ID, a.By)
+			}
+		} else {
+			if known && !h.decl.Typed() {
+				// a fingerprint, or never: no typed word answers it
+				http.Error(w, "not taken: "+h.decl.Waits(), http.StatusForbidden)
+				return
+			}
+			var saw []string
+			if a.Saw != "" {
+				saw = []string{a.Saw}
+			}
+			sr, err = s.spine.WordThrough(r.Context(), a.ID, "http:owner", a.Yes, saw...)
 		}
-		var saw []string
-		if a.Saw != "" {
-			saw = []string{a.Saw}
-		}
-		sr, err := s.spine.WordThrough(r.Context(), a.ID, "http:owner", a.Yes, saw...)
 		rc := wire.FromReceipt(sr)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
@@ -509,6 +572,9 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 		delete(s.holds, a.ID)
 		s.mu.Unlock()
 		word := map[bool]string{true: "yes", false: "no"}[a.Yes]
+		if len(a.Sig) > 0 {
+			word = "a fingerprint"
+		}
 		if t != nil {
 			args, _ := json.Marshal(rc.Call.Args)
 			line := fmt.Sprintf("[beeKeeper] The owner answered %s (%s %s) with %s: it %s.", a.ID, rc.Call.Act, args, word, rc.Outcome)
@@ -554,7 +620,11 @@ func (s *server) waiting(thread string) []string {
 	var out []string
 	for id, h := range s.holds {
 		if h.thread == thread {
-			out = append(out, fmt.Sprintf("%s waits for the owner's word (%s)", id, h.why))
+			what := "word"
+			if h.challenge != "" {
+				what = "fingerprint"
+			}
+			out = append(out, fmt.Sprintf("%s waits for the owner's %s (%s)", id, what, h.why))
 		}
 	}
 	sort.Strings(out)
