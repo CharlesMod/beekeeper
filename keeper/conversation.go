@@ -161,7 +161,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			}
 			return sent.String(), err
 		}
-		ans := Read(rep, c.acts)
+		ans := Read(rep, c.acts, c.Settings)
 		if !ans.Stopped {
 			rel.flush()
 		}
@@ -174,9 +174,18 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			c.last = nil
 			return text, nil
 		}
+		if ans.Broken != "" {
+			out("fact", "[beeKeeper] the model's answer is broken ("+ans.Broken+"); none of its acts was done")
+		} else if ans.Cut && len(ans.Proposals) > 0 {
+			out("fact", "[beeKeeper] the model's answer "+ans.CutWhy+"; none of its acts was done")
+		}
 		if len(ans.Proposals) == 0 || round >= c.Settings.MaxRounds {
 			rel.settle(worked, tried)
 			text := strings.TrimSpace(sent.String())
+			if ans.Cut {
+				out("fact", "[beeKeeper] the answer "+ans.CutWhy+"; what came is all there is")
+				text += " [beeKeeper: the answer " + ans.CutWhy + "]"
+			}
 			c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: text})
 			c.last = append(msgs, engine.Message{Role: "assistant", Content: rep.Content})
 			return text, nil

@@ -184,7 +184,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 			}
 			return end, err
 		}
-		ans := Read(rep, s.acts)
+		ans := Read(rep, s.acts, s.Settings)
 		fresh := false
 		s.results = nil
 		if len(ans.Proposals) == 0 {

@@ -76,15 +76,14 @@ func open(eng engine.Engine, mem *mb.Memory) *keeper.Conversation {
 }
 
 // turn is one person's turn; stopAfter > 0 stops the reply on the
-// person's word that long after it starts. If the turn compacts the window,
-// the window is printed in outline before and after.
-func turn(c *keeper.Conversation, words string, stopAfter time.Duration) {
+// person's word once that many sentences of it have been seen (an event,
+// not a clock). If the turn compacts the window, the window is printed in
+// outline before and after.
+func turn(c *keeper.Conversation, words string, stopAfter int) {
 	fmt.Printf("\nperson> %s\n", words)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if stopAfter > 0 {
-		time.AfterFunc(stopAfter, func() { fmt.Print(" <the person says stop>"); cancel() })
-	}
+	seen := 0
 	before := c.Outline()
 	compacted := false
 	reports = nil
@@ -96,6 +95,10 @@ func turn(c *keeper.Conversation, words string, stopAfter time.Duration) {
 				open = true
 			}
 			fmt.Print(text)
+			if seen++; stopAfter > 0 && seen == stopAfter {
+				fmt.Print(" <the person says stop>")
+				cancel()
+			}
 			return
 		}
 		if strings.Contains(text, "compaction:") {
@@ -184,7 +187,6 @@ func main() {
 		standin.Step{Say: "Tomatoes want steady water: an uneven week splits the fruit. Daily in the heat, every other day when it is cool, always at the root and never on the leaves."},
 		standin.Step{Say: "Herbs mostly like it dry: rosemary and thyme least of all, basil and parsley a little more. Friday suits them."},
 	)
-	eng.Pace = 2 * time.Millisecond
 	eng.Aside = summary
 	share, err := eng.Attach(context.Background(), engine.Profile{Name: "chat", Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 2048})
 	must(err)
@@ -195,7 +197,7 @@ func main() {
 	turn(c, "What's in notes.txt?", 0)
 	turn(c, "Add that herbs are watered on Friday.", 0)
 	turn(c, "Read the build log, please.", 0)
-	turn(c, "Tell me a story about the garden.", 60*time.Millisecond)
+	turn(c, "Tell me a story about the garden.", 4)
 	turn(c, "Did you run the tests?", 0)
 	turn(c, "Check notes.txt once more.", 0)
 	turn(c, "How should I water the roses?", 0)

@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,9 +25,10 @@ type Easy struct {
 	Token  string // a bearer token, for a non-loopback engine
 	Client *http.Client
 
-	mu    sync.Mutex
-	share Share
-	name  string
+	mu      sync.Mutex
+	share   Share
+	name    string
+	changed chan struct{} // closed, and made anew, each time the share changes
 }
 
 // NewEasy makes a client of the engine at base.
@@ -42,7 +45,21 @@ func (e *Easy) Share() Share {
 func (e *Easy) setShare(s Share) {
 	e.mu.Lock()
 	e.share = s
+	if e.changed != nil {
+		close(e.changed)
+	}
+	e.changed = make(chan struct{})
 	e.mu.Unlock()
+}
+
+// shareChanged is closed when the share next changes.
+func (e *Easy) shareChanged() <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.changed == nil {
+		e.changed = make(chan struct{})
+	}
+	return e.changed
 }
 
 func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Request, error) {
@@ -278,7 +295,18 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if resp.StatusCode != http.StatusOK {
 		return Reply{}, refusal(resp)
 	}
+	return e.read(ctx, resp, start, onDelta)
+}
+
+// read reads a streamed answer. A stream that ends before its end (no
+// "[DONE]" and no finish), a line that breaks, or the engine's own terminal
+// event (the card yielded mid-reply, the model server gone) is an answer
+// cut off: Finish "cut", with what was received and how it was cut, and no
+// error, so a caller (or the fabric's door, carrying it to another machine)
+// has the value and the words received, and decides.
+func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string)) (Reply, error) {
 	rep := Reply{Numbers: Numbers{Cached: -1}}
+	done := false
 	calls := map[int]*ToolCall{}
 	var content, reasoning strings.Builder
 	sc := bufio.NewScanner(resp.Body)
@@ -290,10 +318,18 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			done = true
 			break
 		}
 		var ch chunk
 		if json.Unmarshal([]byte(data), &ch) != nil {
+			continue
+		}
+		if ch.Error != nil { // the engine's terminal event: the answer ends here, cut
+			rep.Finish, rep.Cut = "cut", strings.TrimSpace(ch.Error.Code+": "+ch.Error.Message)
+			break
+		}
+		if ch.Object == "look.result" {
 			continue
 		}
 		for _, c := range ch.Choices {
@@ -343,13 +379,25 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		rep.Finish = "stopped"
 		return rep, nil
 	}
+	if rep.Finish == "cut" {
+		return rep, nil
+	}
 	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return rep, err
+		rep.Finish, rep.Cut = "cut", "the line broke: "+err.Error()
+		return rep, nil
+	}
+	if !done && rep.Finish == "" {
+		rep.Finish, rep.Cut = "cut", "the stream ended before its end"
 	}
 	return rep, nil
 }
 
 type chunk struct {
+	Object string `json:"object"`
+	Error  *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content   string `json:"content"`
@@ -377,4 +425,190 @@ type chunk struct {
 			Cached int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
+}
+
+// Look asks the engine's look route one question about pictures, streamed,
+// so that a look cut off is read as a chat is. The route takes no grammar
+// or schema: a shape is the caller's to hold the answer to.
+func (e *Easy) Look(ctx context.Context, q Look) (Reply, error) {
+	var imgs []map[string]string
+	for _, p := range q.Pictures {
+		im := map[string]string{"data": base64.StdEncoding.EncodeToString(p.Data)}
+		if p.Label != "" {
+			im["label"] = p.Label
+		}
+		imgs = append(imgs, im)
+	}
+	body := map[string]any{"images": imgs, "question": q.Question, "stream": true, "id_slot": q.Slot}
+	if q.MaxTokens > 0 {
+		body["max_tokens"] = q.MaxTokens
+	}
+	if q.Detail != "" {
+		body["detail"] = q.Detail
+	}
+	r, err := e.req(ctx, "POST", "/engine/v1/look", body)
+	if err != nil {
+		return Reply{}, err
+	}
+	start := time.Now()
+	resp, err := e.Client.Do(r)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Reply{Finish: "stopped", Numbers: Numbers{Cached: -1}}, nil
+		}
+		return Reply{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Reply{}, refusal(resp)
+	}
+	return e.read(ctx, resp, start, nil)
+}
+
+// ErrNothingToWaitOn says the engine offers no event that would say the
+// mind is back, to this client.
+var ErrNothingToWaitOn = errors.New("the engine offers this client no event that says the mind is back")
+
+// WaitBack waits on the engine's own word that what made the mind away has
+// lifted, never on a clock (and never on Retry-After):
+//   - no room: the share changing on the held attach stream;
+//   - anything else (yielded, no model, busy): the engine's event stream,
+//     until no yield stands and the phase is ready (for busy: until a
+//     request ends, which frees a slot).
+//
+// The event stream is open to the engine's loopback listener and the
+// owner's key only; a paired client is refused it, and then WaitBack says
+// there is nothing to wait on (the engine's attach stream says nothing when
+// the mind comes back; owed by easyEngine).
+func (e *Easy) WaitBack(ctx context.Context, a *Away) error {
+	if a.Code == "no_room" {
+		ch := e.shareChanged()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+			return nil
+		}
+	}
+	for {
+		life, seq, st, err := e.facts(ctx)
+		if err != nil {
+			return err
+		}
+		if st.back(a.Code, false) {
+			return nil
+		}
+		gap, err := e.follow(ctx, life, seq, st, a.Code)
+		if err != nil || !gap {
+			return err
+		}
+	}
+}
+
+// engineState is what WaitBack watches: whether a yield stands, the phase.
+type engineState struct {
+	yield bool
+	phase string
+}
+
+func (s *engineState) back(code string, ended bool) bool {
+	if code == "busy" {
+		return ended
+	}
+	return !s.yield && (s.phase == "" || s.phase == "ready")
+}
+
+type engineEvent struct {
+	Gap  bool            `json:"gap"`
+	Seq  int64           `json:"seq"`
+	Name string          `json:"name"`
+	Gone bool            `json:"gone"`
+	Body json.RawMessage `json:"body"`
+}
+
+func (s *engineState) see(ev engineEvent) (ended bool) {
+	switch ev.Name {
+	case "yield":
+		s.yield = !ev.Gone
+	case "phase":
+		var b struct {
+			Phase string `json:"phase"`
+		}
+		if json.Unmarshal(ev.Body, &b) == nil {
+			s.phase = b.Phase
+		}
+	case "request":
+		var b struct {
+			What string `json:"what"`
+		}
+		return json.Unmarshal(ev.Body, &b) == nil && b.What == "end"
+	}
+	return false
+}
+
+func (e *Easy) facts(ctx context.Context) (string, int64, *engineState, error) {
+	r, err := e.req(ctx, "GET", "/engine/v1/facts", nil)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	resp, err := e.Client.Do(r)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, nil, fmt.Errorf("%w: the facts answered %d", ErrNothingToWaitOn, resp.StatusCode)
+	}
+	var f struct {
+		Life  string        `json:"life"`
+		Seq   int64         `json:"seq"`
+		Facts []engineEvent `json:"facts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
+		return "", 0, nil, fmt.Errorf("%w: %v", ErrNothingToWaitOn, err)
+	}
+	st := &engineState{}
+	for _, x := range f.Facts {
+		st.see(x)
+	}
+	return f.Life, f.Seq, st, nil
+}
+
+// follow reads the event stream from seq until the mind is back (nil,
+// false), the stream lets go of seq (true: read the facts whole again), or
+// it fails.
+func (e *Easy) follow(ctx context.Context, life string, seq int64, st *engineState, code string) (bool, error) {
+	r, err := e.req(ctx, "GET", fmt.Sprintf("/engine/v1/events?life=%s&since=%d", url.QueryEscape(life), seq), nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := e.Client.Do(r)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return true, nil // another life, or a seq it no longer holds
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("%w: the events answered %d", ErrNothingToWaitOn, resp.StatusCode)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		var ev engineEvent
+		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		if ev.Gap {
+			return true, nil
+		}
+		if st.back(code, st.see(ev)) {
+			return false, nil
+		}
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return false, fmt.Errorf("%w: the event stream ended", ErrNothingToWaitOn)
 }

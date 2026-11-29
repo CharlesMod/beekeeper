@@ -118,6 +118,9 @@ func main() {
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "roses"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "tomatos"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "tomatos"}`}}},
+		// A model come apart: the call is well formed, but the answer around
+		// it loops; it is refused whole and the bed is not watered.
+		standin.Step{Say: strings.Repeat("the bed the bed ", 8), Calls: []standin.Call{{Name: "water", Args: `{"bed": "tomatoes"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{'bed': 'tomatoes',}`}}},
 		// The next item asks for idle work: the store ends it when it accepts a proposal.
 		standin.Step{Calls: []standin.Call{{Name: "propose", Args: `{"says": "the herbs bed is watered", "check": "bed_wet", "params": "bed=herbs", "kind": "idle"}`}}},
