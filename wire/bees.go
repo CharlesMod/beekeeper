@@ -105,8 +105,8 @@ func (a Agenda) Wake() (keeper.Board, error) {
 func (a Agenda) Status(goal string) string {
 	for _, g := range a.Store.Board().Goals {
 		if g.ID == goal {
-			if g.Aside {
-				return keeper.StatusAside
+			if g.Stalled {
+				return keeper.StatusStalled
 			}
 			return string(g.Status)
 		}
@@ -116,7 +116,17 @@ func (a Agenda) Status(goal string) string {
 
 func (a Agenda) Owed(item string) []string { return a.Store.Owed(item) }
 
-func (a Agenda) Receipt(r keeper.Receipt) error { return a.Store.Receipt(ToReceipt(r, a.Bee)) }
+func (a Agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
+	c := ToReceipt(r, a.Bee)
+	if c.Outcome == contracts.Refused && c.Refusal != nil {
+		f, err := a.Store.Refused(c)
+		if err != nil || f == nil {
+			return nil, err
+		}
+		return &keeper.Refusal{Rule: f.Rule, Why: f.Why, Lifts: f.Lifts, Count: f.Count, Valid: f.Valid, Owed: f.Owed}, nil
+	}
+	return nil, a.Store.Receipt(c)
+}
 
 func (a Agenda) Propose(p keeper.Proposal) (string, *keeper.Refusal, error) {
 	pr := cc.Proposal{Kind: p.Kind, Says: p.Says, Order: p.Order, Parent: p.Parent}

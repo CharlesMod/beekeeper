@@ -93,7 +93,7 @@ func (s *Steward) setup() {
 
 func ended(status string) bool {
 	switch status {
-	case StatusBacked, StatusFailed, StatusNoAttempt, StatusAside:
+	case StatusBacked, StatusFailed, StatusNoAttempt, StatusStalled:
 		return true
 	}
 	return false
@@ -350,8 +350,12 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	if r.At.IsZero() {
 		r.At = s.now()
 	}
-	if err := s.Agenda.Receipt(r); err != nil {
+	filled, err := s.Agenda.Receipt(r)
+	if err != nil {
 		s.say("the store did not take the receipt: %v", err)
+	}
+	if filled != nil {
+		r.Refusal = filled
 	}
 	if r.Refusal != nil {
 		s.guard.Refused(p, r.Refusal)

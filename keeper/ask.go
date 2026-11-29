@@ -78,6 +78,7 @@ const marks = `How to read what is laid before you:
 - [recalled case, settled by X] is something done before in a like situation, and how a check of the world settled it.
 - [told fact, from a person] is something a person said, kept word for word.
 - [pad note, unchecked] is a note you wrote earlier on your pad. Nobody has checked it.
+- [checked note, ...] is an earlier note that code has since found to be so in the record.
 - Anything else in a user message is a person's own words.`
 
 // recallLines lays recall rows, each saying what it is.
@@ -97,6 +98,8 @@ func recallLines(rows []Recalled) string {
 				src = "a person"
 			}
 			fmt.Fprintf(&b, "- [told fact, from %s] %s\n", src, r.Text)
+		case "checked note":
+			fmt.Fprintf(&b, "- [checked note, from the %s, found so in the record] %s\n", r.Source, r.Text)
 		default:
 			fmt.Fprintf(&b, "- [pad note, unchecked] %s\n", r.Text)
 		}

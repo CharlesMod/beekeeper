@@ -83,7 +83,7 @@ const (
 	StatusBacked    = "backed"
 	StatusFailed    = "failed"
 	StatusNoAttempt = "no attempt"
-	StatusAside     = "aside" // stalled with a worked receipt: set aside by the store
+	StatusStalled   = "stalled" // stalled past the world's limit: the store sets it aside for the next review
 )
 
 // Board is the state computed by the goal store, laid before the steward.
@@ -113,8 +113,10 @@ type Agenda interface {
 	Status(goal string) string
 	// Owed lists what is still owed on an item.
 	Owed(item string) []string
-	// Receipt hands the store an act's receipt.
-	Receipt(r Receipt) error
+	// Receipt hands the store an act's receipt. For a refused one the store
+	// hands the refusal back filled: how many times this very act met the
+	// rule, and what is still owed.
+	Receipt(r Receipt) (*Refusal, error)
 	// Propose hands the store a proposal; it accepts it as a goal id or
 	// refuses it.
 	Propose(p Proposal) (goal string, refused *Refusal, err error)
