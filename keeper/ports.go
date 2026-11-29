@@ -139,6 +139,12 @@ type Agenda interface {
 	ItemEnd(item string) (over bool, why string)
 	// Pass says the mind ended one pass on the item it holds.
 	Pass() error
+	// Peek is the item that would be next, without taking it.
+	Peek() Item
+	// ProposeAct logs an act's prediction before the act goes to the gate:
+	// the call, carrying in Expect a check from the world's list. A check
+	// that does not fit is refused.
+	ProposeAct(c Call) (*Refusal, error)
 }
 
 // Field is one field of a situation, most general first.

@@ -82,7 +82,7 @@ func (c *Conversation) Close() error { return c.th.Close() }
 // (the summary and the record of what was done before the window's start),
 // and the turns since.
 func (c *Conversation) relay() {
-	c.w = Window{Top: conversationKit, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results}
+	c.w = Window{Top: conversationKit, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results, CallsAsText: c.Settings.CallsAsText}
 }
 
 func (c *Conversation) middle() string {

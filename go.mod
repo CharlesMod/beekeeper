@@ -7,4 +7,4 @@ go 1.24
 // local checkout below (a replace, so the design session can build it as is).
 require github.com/CharlesMod/bees v0.0.0-00010101000000-000000000000
 
-replace github.com/CharlesMod/bees => /home/cmod/bees
+replace github.com/CharlesMod/bees => /home/cmod/bees/.claude/worktrees/flight

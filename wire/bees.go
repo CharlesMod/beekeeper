@@ -196,6 +196,65 @@ func (a Agenda) Propose(p keeper.Proposal) (string, *keeper.Refusal, error) {
 
 func (a Agenda) Pass() error { return a.Store.Pass() }
 
+func (a Agenda) Peek() keeper.Item {
+	it := a.Store.Board().Next
+	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says}
+}
+
+// ProposeAct hands the store one act proposal carrying what it expects, a
+// check from the world's list; the store logs it before the act goes to the
+// gate, and the call's expect carries the same check.
+func (a Agenda) ProposeAct(c keeper.Call) (*keeper.Refusal, error) {
+	call := ToCall(c)
+	call.Bee = a.Bee
+	var ex *cc.Check
+	if c.Expect != nil {
+		ex = &cc.Check{Kind: c.Expect.Kind, Args: c.Expect.Args}
+	}
+	ref, err := a.Store.ProposeAct(cc.ActProposal{Call: call, Expect: ex})
+	if ref != nil {
+		return refusal(ref), err
+	}
+	return nil, err
+}
+
+// WorldActs are a body's declared acts as keeper's acts, each with the
+// checks on the world's list that fit it: a picture check whose params all
+// name arguments of the act (zone_grows {zone, plant} fits an act that takes
+// zone and plant). Only those acts are offered "expect". A check with no
+// params fits nothing, since it names nothing the act does.
+func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
+	var out []keeper.Act
+	for _, d := range does {
+		a := keeper.Act{Name: d.Verb, Says: d.What, Realm: string(d.Realm)}
+		takes := map[string]bool{}
+		for _, x := range d.Args {
+			takes[x.Name] = true
+			kind := "text"
+			if ints[x.Name] {
+				kind = "int"
+			}
+			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
+		}
+		if w != nil && !d.Reads {
+			for _, k := range w.Checks {
+				if k.On != "picture" || len(k.Params) == 0 {
+					continue
+				}
+				fits := true
+				for _, p := range k.Params {
+					fits = fits && takes[p]
+				}
+				if fits {
+					a.Expects = append(a.Expects, keeper.Expect{Check: k.Name, Params: k.Params, Says: k.Says})
+				}
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // --- mushroomBody: memory ---
 
 // Memory is mushroomBody's memory, as keeper's Memory.
@@ -243,6 +302,9 @@ var claims = map[string][]string{
 // ints are the arguments a hand reads as numbers.
 var ints = map[string]bool{"start": true, "lines": true, "wait": true}
 
+// lists are the arguments a hand takes as one line or as a list of words.
+var lists = map[string]bool{"words": true}
+
 // SystemActs offers the starter kit's hands as keeper's acts, from their
 // own declarations. Arguments are held to a shape; their aliases are taken
 // by the hands themselves.
@@ -254,6 +316,9 @@ func SystemActs() []keeper.Act {
 			kind := "text"
 			if ints[x.Name] {
 				kind = "int"
+			}
+			if lists[x.Name] {
+				kind = "words"
 			}
 			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
 		}

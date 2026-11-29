@@ -51,6 +51,10 @@ func (m *Mind) ask(ctx context.Context, role, item string, step int, q engine.Re
 			if away.RetryAfter <= 0 {
 				return rep, away
 			}
+			// A clock, standing in for an event: this wait is the engine's
+			// own word (Retry-After) on one call across the network. The
+			// event it stands for is the engine saying the share is back, on
+			// the attach stream it holds open; that is owed (README).
 			select {
 			case <-ctx.Done():
 				return engine.Reply{Finish: "stopped", Numbers: engine.Numbers{Cached: -1}}, nil

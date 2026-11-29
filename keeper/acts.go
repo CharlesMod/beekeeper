@@ -14,7 +14,7 @@ import (
 // Param is one argument of an act, held to a shape.
 type Param struct {
 	Name     string
-	Kind     string // text, int, bool
+	Kind     string // text, int, bool; words (one line, or a list of words); objects (a list of objects, each of Items)
 	Says     string
 	Required bool
 	MaxLen   int      // for text; 0 is no bound
@@ -24,6 +24,8 @@ type Param struct {
 	// definition, so a world's names never sit in a definition and a
 	// changed name never moves the cached prefix.
 	Valid func() []string
+	// Items are the fields of each object, for Kind "objects".
+	Items []Param
 }
 
 // Act is one act offered to the model. A few are offered; their
@@ -40,33 +42,23 @@ type Act struct {
 	// Own marks keeper's own acts (the pad, the finish claim, a proposal),
 	// which never go to the hands.
 	Own bool
+	// Expects are the checks on the world's list that fit this act: what
+	// the model may say it expects the act to make hold. Only an act with
+	// one is offered "expect"; code fills nothing in for it.
+	Expects []Expect
+}
+
+// Expect is a check on the world's list that fits an act, and its params.
+type Expect struct {
+	Check  string
+	Params []string
+	Says   string // the check in words, with {param} holes
 }
 
 // Tool is the act's native definition, with its arguments held to a JSON
 // schema the engine can turn into a grammar.
 func (a Act) Tool() engine.Tool {
-	props := map[string]any{}
-	req := []string{}
-	for _, p := range a.Params {
-		s := map[string]any{"description": p.Says}
-		switch p.Kind {
-		case "int":
-			s["type"] = "integer"
-		case "bool":
-			s["type"] = "boolean"
-		default:
-			s["type"] = "string"
-			if p.MaxLen > 0 {
-				s["maxLength"] = p.MaxLen
-			}
-		}
-		props[p.Name] = s
-		if p.Required {
-			req = append(req, p.Name)
-		}
-	}
-	schema := map[string]any{"type": "object", "properties": props, "required": req, "additionalProperties": false}
-	b, _ := json.Marshal(schema)
+	b, _ := json.Marshal(objectSchema(a.Params))
 	var t engine.Tool
 	t.Type = "function"
 	t.Function.Name = a.Name
@@ -323,6 +315,36 @@ func repairArgs(raw string) (map[string]any, string, error) {
 	return nil, "", err
 }
 
+// objectSchema is the JSON schema of an object with these params.
+func objectSchema(params []Param) map[string]any {
+	props := map[string]any{}
+	req := []string{}
+	for _, p := range params {
+		s := map[string]any{"description": p.Says}
+		switch p.Kind {
+		case "int":
+			s["type"] = "integer"
+		case "bool":
+			s["type"] = "boolean"
+		case "words":
+			s["anyOf"] = []any{map[string]any{"type": "string"}, map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}
+		case "objects":
+			s["type"] = "array"
+			s["items"] = objectSchema(p.Items)
+		default:
+			s["type"] = "string"
+			if p.MaxLen > 0 {
+				s["maxLength"] = p.MaxLen
+			}
+		}
+		props[p.Name] = s
+		if p.Required {
+			req = append(req, p.Name)
+		}
+	}
+	return map[string]any{"type": "object", "properties": props, "required": req, "additionalProperties": false}
+}
+
 // fit holds arguments to the act's shape, forgivingly: a number written as
 // text is read as a number, a choice is matched without case or spaces. A
 // misfit is refused with what is valid.
@@ -381,6 +403,52 @@ func fit(a Act, args map[string]any) (map[string]any, *Refusal) {
 			if s, isS := v.(string); isS {
 				v = strings.EqualFold(strings.TrimSpace(s), "true")
 			}
+		case "words":
+			// One line is passed as it is; a list stays a list of text.
+			if l, isL := v.([]any); isL {
+				var w []string
+				for _, x := range l {
+					xs, ok := x.(string)
+					if !ok {
+						return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q is a line or a list of text; an item is %v", p.Name, x),
+							Lifts: "give the words as text", Count: 1}
+					}
+					w = append(w, xs)
+				}
+				v = w
+			} else if _, isS := v.(string); !isS {
+				return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q is a line or a list of text", p.Name), Lifts: "give the words as text", Count: 1}
+			}
+		case "objects":
+			// A list of objects; one object alone, or the list written as
+			// text, is taken too.
+			if x, isS := v.(string); isS {
+				var any_ any
+				if json.Unmarshal([]byte(x), &any_) != nil {
+					return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q is a list of objects, not text", p.Name), Lifts: "give a list of objects", Count: 1}
+				}
+				v = any_
+			}
+			if m, isM := v.(map[string]any); isM {
+				v = []any{m}
+			}
+			l, isL := v.([]any)
+			if !isL {
+				return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q is a list of objects", p.Name), Lifts: "give a list of objects", Count: 1}
+			}
+			var objs []map[string]any
+			for _, x := range l {
+				m, ok := x.(map[string]any)
+				if !ok {
+					return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("each of %q is an object", p.Name), Lifts: "give a list of objects", Count: 1}
+				}
+				f, ref := fit(Act{Name: a.Name + "." + p.Name, Params: p.Items}, m)
+				if ref != nil {
+					return nil, ref
+				}
+				objs = append(objs, f)
+			}
+			v = objs
 		default:
 			if _, isS := v.(string); !isS {
 				b, _ := json.Marshal(v)

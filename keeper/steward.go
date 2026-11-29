@@ -88,11 +88,27 @@ func (s *Steward) setup() {
 		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and at most one new objective to add, judged by the store as a proposal. Or say no change.",
 			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
-				{Name: "add_says", Kind: "text", Says: "a new objective, in words", MaxLen: 200},
-				{Name: "add_check", Kind: "text", Says: "its check: the name of a check on the world's list"},
-				{Name: "add_params", Kind: "text", Says: "the check's params as name=value, comma separated"},
+				{Name: "add", Kind: "objects", Says: "new objectives to add, each judged by the store as a proposal, in order",
+					Items: []Param{{Name: "says", Kind: "text", Says: "the objective, in words", Required: true, MaxLen: 200},
+						{Name: "check", Kind: "text", Says: "its check: the name of a check on the world's list", Required: true},
+						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"}}},
 				{Name: "no_change", Kind: "bool", Says: "true: the board stands as it is"}}},
 	)
+	// An act that has checks on the world's list fitting it is offered
+	// "expect": the check the model predicts the act will make hold.
+	for i, a := range s.acts {
+		if len(a.Expects) == 0 || a.Own {
+			continue
+		}
+		var names []string
+		for _, e := range a.Expects {
+			names = append(names, e.Check)
+		}
+		a.Params = append(append([]Param{}, a.Params...),
+			Param{Name: "expect", Kind: "text", Says: "what you expect this act to make hold: a check named for it in the item's notes; leave it out if none fits", Valid: func() []string { return names }},
+			Param{Name: "expect_params", Kind: "text", Says: "that check's params as name=value, comma separated"})
+		s.acts[i] = a
+	}
 	for _, a := range s.acts {
 		s.tools = append(s.tools, a.Tool())
 	}
@@ -189,6 +205,16 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		if s.over(it, &end) {
 			return end, nil
 		}
+		// Events come first, taken at a step boundary: an event that came
+		// while this item was worked ends the step here, and the item comes
+		// back when the agenda hands it on again.
+		if it.Tier != "event" {
+			if n := s.Agenda.Peek(); n.Tier == "event" && n.ID != it.ID {
+				end.Status = "an event is taken at this step boundary: " + n.Says
+				s.say("item %s set down at a step boundary: an event waits (%s)", it.ID, n.Says)
+				return end, nil
+			}
+		}
 		if fresh || steps%s.Settings.MaxSteps == 0 {
 			if err := s.Agenda.Pass(); err != nil {
 				return end, err
@@ -210,6 +236,15 @@ func (s *Steward) owed(it Item) []string { return s.Agenda.Owed(it.ID) }
 
 func (s *Steward) cleanWindow(it Item) *Window {
 	mid := fmt.Sprintf("[beeKeeper] The item you hold: %s (%s, %s).", it.Says, it.ID, it.Tier)
+	var ex []string
+	for _, a := range s.acts {
+		for _, e := range a.Expects {
+			ex = append(ex, fmt.Sprintf("  - %s: expect=%s (%s), expect_params %s", a.Name, e.Check, e.Says, strings.Join(e.Params, ", ")))
+		}
+	}
+	if len(ex) > 0 {
+		mid += "\n[beeKeeper] Checks you may expect of an act (give one in \"expect\" where it fits; code runs it at the next reading of what it reads):\n" + strings.Join(ex, "\n")
+	}
 	if s.Memory != nil {
 		sit := append(append([]Field{}, s.Situation...), Field{"objective", it.Goal})
 		if r := recallLines(s.Memory.Recall(sit, it.Goal)); r != "" {
@@ -339,8 +374,9 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	case "review":
 		rv := Review{Keep: ids(str(p.Args["keep"], "")), Drop: ids(str(p.Args["drop"], ""))}
 		rv.NoChange, _ = p.Args["no_change"].(bool)
-		if says := str(p.Args["add_says"], ""); says != "" {
-			rv.Add = []Proposal{{Kind: "objective", Says: says, Check: str(p.Args["add_check"], ""), Args: kv(str(p.Args["add_params"], ""))}}
+		adds, _ := p.Args["add"].([]map[string]any)
+		for _, a := range adds {
+			rv.Add = append(rv.Add, Proposal{Kind: "objective", Says: str(a["says"], ""), Check: str(a["check"], ""), Args: kv(str(a["params"], ""))})
 		}
 		added, ref, err := s.Agenda.Review(rv)
 		if err != nil {
@@ -358,7 +394,32 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		return t, true, false
 	}
 	act, _ := find(s.acts, p.Act)
-	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Act: p.Act, Realm: act.Realm, Args: p.Args, Why: it.Says}
+	args := p.Args
+	var expect *Check
+	if e := str(args["expect"], ""); e != "" {
+		expect = &Check{Kind: e, Args: kv(str(args["expect_params"], ""))}
+	}
+	if _, ok := args["expect"]; ok || args["expect_params"] != nil {
+		args = map[string]any{}
+		for k, v := range p.Args {
+			if k != "expect" && k != "expect_params" {
+				args[k] = v
+			}
+		}
+	}
+	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Act: p.Act, Realm: act.Realm, Args: args, Why: it.Says, Expect: expect}
+	// The order for a mind's act: what she proposes, with what she expects,
+	// goes to the goal store first, which logs the prediction; then through
+	// the gate. The call's expect is the same check as the record's.
+	if expect != nil {
+		if ref, err := s.Agenda.ProposeAct(call); err != nil || ref != nil {
+			if ref == nil {
+				ref = &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1}
+			}
+			return refuse(p.Act, ref)
+		}
+		s.say("prediction logged with the store: %s expects %s %v", p.Act, expect.Kind, expect.Args)
+	}
 	r := s.Hands.Act(ctx, call)
 	if r.At.IsZero() {
 		r.At = s.now()

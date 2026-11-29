@@ -38,6 +38,11 @@ type Window struct {
 	// Results is how a tool's result is laid: ResultsInUser or ResultsAsTool
 	// (Settings.Results).
 	Results string
+	// CallsAsText lays an earlier answer's acts as text in its turn, in
+	// place of native tool calls, for chat templates that refuse the native
+	// form when no tool message follows (Settings.CallsAsText; ResultsInUser
+	// only).
+	CallsAsText bool
 }
 
 // How a tool's result is laid, a setting for each model. Which is better on
@@ -86,7 +91,15 @@ func (w *Window) Messages() []engine.Message {
 			}
 			out = append(out, engine.Message{Role: "user", Content: c})
 		case "assistant":
-			out = append(out, engine.Message{Role: "assistant", Content: t.Text, ToolCalls: t.Calls})
+			if w.CallsAsText && w.Results != ResultsAsTool && len(t.Calls) > 0 {
+				c := t.Text
+				for _, k := range t.Calls {
+					c = strings.TrimSpace(c + fmt.Sprintf("\n[beeKeeper] you called %s (%s) %s", k.Function.Name, k.ID, k.Function.Arguments))
+				}
+				out = append(out, engine.Message{Role: "assistant", Content: c})
+			} else {
+				out = append(out, engine.Message{Role: "assistant", Content: t.Text, ToolCalls: t.Calls})
+			}
 		case "tool":
 			c := t.Text
 			if t.Cleared {
@@ -219,6 +232,11 @@ type Settings struct {
 	// (by its words, a guess) and has no receipt behind it gets a note
 	// added after the reply. It never holds the reply back. On by default.
 	ClaimNotes bool
+	// CallsAsText: with results laid in the user message, an earlier
+	// answer's acts are laid as text in its turn, not as native tool calls,
+	// for chat templates that refuse a native call with no tool message
+	// after it. Off by default; which is better is to be measured.
+	CallsAsText bool
 }
 
 // Defaults are first guesses, to be replaced by measurement.
