@@ -85,9 +85,15 @@ func open(eng engine.Engine, mem *mb.Memory) *keeper.Conversation {
 	c := &keeper.Conversation{Mind: mind, Hands: wire.Gate{Spine: sp}, Memory: wire.Memory{Mem: mem},
 		Acts: wire.SystemActs(), Settings: s, Name: "ada",
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "person", Value: "ada"}}}
+	// What stands now, as a host would keep it: a tea timer set before the
+	// second turn and rung before the fourth. It is laid only when it
+	// changes.
+	c.Standing = func() []string { return standing }
 	must(c.Open(filepath.Join(dir, "thread")))
 	return c
 }
+
+var standing, standingLaid []string
 
 // turn is one person's turn; stopAfter > 0 stops the reply on the
 // person's word once that many sentences of it have been seen (an event,
@@ -209,11 +215,26 @@ func main() {
 	must(err)
 	fmt.Printf("=== attach: asked %d tokens a slot, given %d; the window is sized from %d\n", share.Asked, share.Context, share.Context)
 
+	eng.Seen = func(q engine.Request) {
+		last := q.Messages[len(q.Messages)-1]
+		if i := strings.Index(last.Content, "[beeKeeper: standing]"); i >= 0 && last.Role == "user" {
+			line := strings.SplitN(last.Content[i:], "\n[beeKeeper", 2)[0]
+			if len(standingLaid) == 0 || standingLaid[len(standingLaid)-1] != line {
+				standingLaid = append(standingLaid, line)
+			}
+		}
+	}
 	c := open(eng, mem)
 	turn(c, "Hello!", 0)
+	standing = []string{"a timer for the tea, four minutes, set by Ada"}
 	turn(c, "What's in notes.txt?", 0)
 	turn(c, "Add that herbs are watered on Friday.", 0)
+	standing = nil // the timer rang
 	turn(c, "Read the build log, please.", 0)
+	fmt.Println("\n=== standing lines, as laid: only in the turns where what stood changed ===")
+	for _, l := range standingLaid {
+		fmt.Println("    " + l)
+	}
 	turn(c, "Tell me a story about the garden.", 4)
 	turn(c, "Did you run the tests?", 0)
 	turn(c, "Check notes.txt once more.", 0)

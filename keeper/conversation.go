@@ -53,20 +53,28 @@ type Conversation struct {
 	// laid once in the stable prefix (Card.Voice), and its register and
 	// post-history words laid with each person's turn (Card.Late).
 	Card *Card
+	// Standing, if set, gives what stands now that the person may need
+	// kept in mind (a hold waiting for her word, a timer set, a task in the
+	// air), one line each. The lines are laid with a turn only when they
+	// have changed since they were last laid (the old Hive's standing
+	// lines): said once as they change, not again while the window holds
+	// them.
+	Standing func() []string
 
-	th      *Thread
-	w       Window
-	acts    []Act
-	tools   []engine.Tool
-	guard   *Guard
-	shelf   *Shelf
-	last    []engine.Message // the messages last sent, and the answer: the cached prefix
-	misses  int              // compactions in a row that did not get under the low mark
-	pending []string         // what the next bottom band must say
-	loop    bool             // loop control's last step came: compact now
-	src     *Sources         // where the text this thread has laid came from, kept for the thread's life
-	voice   string           // the card as laid in the top band, fixed at Open
-	cut     []string         // what of the card was cut to fit
+	th       *Thread
+	w        Window
+	acts     []Act
+	tools    []engine.Tool
+	guard    *Guard
+	shelf    *Shelf
+	last     []engine.Message // the messages last sent, and the answer: the cached prefix
+	misses   int              // compactions in a row that did not get under the low mark
+	pending  []string         // what the next bottom band must say
+	loop     bool             // loop control's last step came: compact now
+	src      *Sources         // where the text this thread has laid came from, kept for the thread's life
+	standing string           // the standing lines as last laid
+	voice    string           // the card as laid in the top band, fixed at Open
+	cut      []string         // what of the card was cut to fit
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
@@ -197,8 +205,9 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			c.guard.Reset()
 		}
 		msgs := c.w.Messages()
+		capped := c.room(msgs)
 		rep, err := c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
-			ToolChoice: "auto", Sampler: "rp", MaxTokens: c.room(msgs), Slot: c.Slot}, rel.feed)
+			ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot}, rel.feed)
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
 				out("fact", "[beeKeeper] "+a.Error())
@@ -207,6 +216,11 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			return sent.String(), err
 		}
 		ans := Read(rep, c.acts, c.Settings)
+		if rep.Finish == "length" && capped < c.Settings.ReplyTokens {
+			// out of room, not out of budget (the old Hive's room and guard
+			// cuts): the window left it fewer tokens than a reply may have
+			ans.CutWhy = fmt.Sprintf("ran out of room in the window (%d tokens were left for it, of a reply's %d)", capped, c.Settings.ReplyTokens)
+		}
 		if !ans.Stopped {
 			rel.flush()
 		}
@@ -303,6 +317,17 @@ func (c *Conversation) bottom(words string) string {
 	}
 	parts = append(parts, c.pending...)
 	c.pending = nil
+	if c.Standing != nil {
+		now := strings.Join(c.Standing(), "\n")
+		switch {
+		case now == c.standing:
+		case now == "":
+			parts = append(parts, "[beeKeeper: standing] Nothing stands now of what stood before.")
+		default:
+			parts = append(parts, "[beeKeeper: standing] What stands now:\n- "+strings.ReplaceAll(now, "\n", "\n- "))
+		}
+		c.standing = now
+	}
 	parts = append(parts, c.guard.TakeNotes()...)
 	if c.Card != nil {
 		if l := c.Card.Late(words); l != "" {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -215,6 +216,7 @@ func (s *server) open(name string) (*thread, error) {
 	}
 	if s.gate != nil {
 		c.Hands = holding{s, name}
+		c.Standing = func() []string { return s.waiting(name) }
 	}
 	if err := c.Open(filepath.Join(s.dir, "threads", name)); err != nil {
 		return nil, err
@@ -512,4 +514,19 @@ func (s *server) acting(ctx context.Context, act, thread string) {
 	if _, err := s.spine.Say(ctx, rd); err != nil {
 		fmt.Fprintln(os.Stderr, "[spine]", err)
 	}
+}
+
+// waiting is what stands for a thread: its holds still waiting for the
+// owner's word (Conversation.Standing).
+func (s *server) waiting(thread string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for id, h := range s.holds {
+		if h.thread == thread {
+			out = append(out, fmt.Sprintf("%s waits for the owner's word (%s)", id, h.why))
+		}
+	}
+	sort.Strings(out)
+	return out
 }

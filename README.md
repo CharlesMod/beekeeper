@@ -45,8 +45,11 @@ The old Hive's window-building, mapped (`reference/`, the hive repository's `ori
 - done: a cast: a narrator and a dozen colonists, each a card made at run time, the kit shared (`Cast`).
 - done: a Discord door (`doors/discord`).
 - done: sources on every argument, and a declaration shown before the owner's word.
-- next: a cut told apart as "out of room" or "the reply's budget" (old: `cutOf`, room against guard).
-- next: standing lines (timers, tasks in the air, undo) said once as they change, not again while the window holds them (old: `standing.go`).
+- done: a cut told apart as "out of room in the window" or "its token cap" (old: `cutOf`, room against guard).
+- done: standing lines said once as they change (`Conversation.Standing`; the doors give a thread's waiting holds) (old: `standing.go`).
+- done: a goal settled by a judge in place of a check (`Steward.Judges`).
+- done: a shared websocket with `wss://` (`kit/ws`), for the Discord door.
+- next: standing lines from the house (timers, tasks in the air, undo), when the runner hands them over.
 - later: a cold call told to the person with its predicted wait, from the prompt's length (old: `seat.go`); it needs the engine's read speed as a fact.
 - not ours: recall scoring (rarity, age, folding duplicates) is mushroomBody's; reflexes on readings are the spine's.
 
@@ -287,6 +290,8 @@ Each is a choice the page did not make, and the owner's to overrule.
 
     It imports nothing outside the standard library, so it can move as it is to the bees' shared kit (ganglia's list names one), where the artist's adapter can use it too. The stand-in Discord now serves `wss://` and `https://` with a certificate it makes at start for 127.0.0.1, so the example goes over TLS as the real gateway does.
 51. **`examples/steward` ends on its last event.** A spent stand-in script is the mind away with nothing coming (`script-spent`), and the steward hands its item back. Its loop was the watering held for a fingerprint (choice 49): the item stayed owed and the script ran out.
+52. **A cut is told apart** (the old Hive's room and guard cuts). When the reply was capped to the room left in the window (fewer tokens than a reply's budget) and it stopped at that cap, the fact says it "ran out of room in the window", with the tokens left. Otherwise it "reached its token cap".
+53. **Standing lines are said once as they change** (`Conversation.Standing`). A host gives what stands now: a hold waiting for her word, a timer, a task in the air. The lines are laid in the bottom band only in a turn where they differ from what was last laid, and "nothing stands now" is said once when they clear. The HTTP and Discord doors give a thread's waiting holds. `examples/conversation` shows a tea timer laid once and its clearing laid once.
 
 ## Left out, and why it might matter
 

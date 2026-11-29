@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -190,6 +191,7 @@ func (d *Door) open(channel, author, door, speaker string) (*thread, error) {
 	}
 	if d.Gate != nil {
 		c.Hands = holding{d, name, channel}
+		c.Standing = func() []string { return d.waiting(name) }
 	}
 	if err := c.Open(filepath.Join(d.Dir, "threads", name)); err != nil {
 		return nil, err
@@ -242,4 +244,19 @@ func (d *Door) say(ctx context.Context, channel, words string) {
 	if err := d.Bot.Say(ctx, channel, words); err != nil {
 		fmt.Println("[discord]", err)
 	}
+}
+
+// waiting is what stands for a thread: its holds still waiting for the
+// keeper's word (Conversation.Standing).
+func (d *Door) waiting(thread string) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []string
+	for id, h := range d.holds {
+		if h.thread == thread {
+			out = append(out, fmt.Sprintf("%s waits for the keeper's word (%s)", id, h.why))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
