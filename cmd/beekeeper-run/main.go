@@ -884,6 +884,10 @@ func run(c conf) (int, error) {
 	for _, p := range sp.Plugged() {
 		for _, d := range p.Does {
 			if onCard[d.Verb] {
+				if d.Verb == "wake" {
+					d = wakeWords(d, bee.Dir)
+					fmt.Printf("== wake, as her mind reads it: %s\n", d.What)
+				}
 				does = append(does, d)
 			}
 		}
