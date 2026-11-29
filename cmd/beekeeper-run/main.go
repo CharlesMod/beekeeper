@@ -289,6 +289,7 @@ func run(c conf) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	t := &tally{outcomes: map[string]int{}}
+	defer func() { fmt.Println("\n" + t.totals()) }() // the flight's last line
 
 	// --- the bee, as data ---
 	bee, err := caste.Load(c.Bee)
@@ -866,11 +867,11 @@ func run(c conf) (int, error) {
 			t.cached += r.Numbers.Cached
 			t.made += r.Numbers.Completion
 			t.took += r.Numbers.Took
-			fmt.Printf("      tokens: %d read, %d from the cache, %d made, %s\n", r.Numbers.Prompt, r.Numbers.Cached, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond))
+			fmt.Printf("      tokens: cache_n %d, prompt_n %d (of %d read), %d made, %s\n", r.Numbers.Cached, r.Numbers.Prompt-r.Numbers.Cached, r.Numbers.Prompt, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond))
 		},
 		OnAway: func(a *engine.Away) { fmt.Println("      [fact] the mind is away:", a.Error()) }}
 	if warden != nil && card.WardenModel {
-		w, _, err := wire.LoadWarden(moduleRoot(bee.Dir), &keeper.One{Mind: mind, Slot: 1, Settings: set}, nil)
+		w, _, err := wire.LoadWarden(moduleRoot(bee.Dir), &keeper.One{Mind: mind, Slot: 0, Settings: set}, nil)
 		if err != nil {
 			return Fell, err
 		}
@@ -906,7 +907,7 @@ func run(c conf) (int, error) {
 	for _, j := range judges {
 		fmt.Printf("== her judge: %s\n", j.name)
 	}
-	judgeOne := &keeper.One{Mind: mind, Slot: 1, Settings: set}
+	judgeOne := &keeper.One{Mind: mind, Slot: 0, Settings: set}
 	judgedOnce := map[string]bool{}
 	st := &keeper.Steward{Mind: mind,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},

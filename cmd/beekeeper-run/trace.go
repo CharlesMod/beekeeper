@@ -395,12 +395,18 @@ func account(s *cc.Store, t *tally) {
 	for _, o := range b.Orders {
 		fmt.Printf("order %s by %s: %s (%s)\n", o.ID, o.By, o.State, clip(o.Why, 120))
 	}
+	fmt.Println(t.totals())
+}
+
+// totals is the flight's count of the mind: cache_n is what the engine read
+// from its cache, prompt_n what it read fresh.
+func (t *tally) totals() string {
 	pct := 0
 	if t.read > 0 {
 		pct = 100 * t.cached / t.read
 	}
-	fmt.Printf("totals: %d wakes, %d calls, %d tokens read, %d from the cache (%d%%), %d made, %s on the mind\n",
-		t.wakes, t.calls, t.read, t.cached, pct, t.made, t.took.Round(time.Millisecond))
+	return fmt.Sprintf("totals: %d wakes, %d calls, cache_n %d, prompt_n %d (%d%% of %d read from the cache), %d made, %s on the mind",
+		t.wakes, t.calls, t.cached, t.read-t.cached, pct, t.read, t.made, t.took.Round(time.Millisecond))
 }
 
 func tierOf(b cc.Board, goal string) string {
