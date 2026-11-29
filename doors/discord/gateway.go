@@ -2,24 +2,24 @@
 // gateway's events in (a message is a person's words), her replies out by
 // Discord's REST route. A message from the keeper's own account is the
 // owner's word through the door "discord:keeper"; anyone else's is another
-// person's, through "discord". Standard library only, with the bees'
-// small websocket (artist/adapters/comfy, until it moves to a shared
-// place).
+// person's, through "discord". Standard library only, with kit/ws for the
+// gateway (wss:// by crypto/tls).
 package discord
 
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/CharlesMod/bees/artist/adapters/comfy"
+	"github.com/CharlesMod/beekeeper/kit/ws"
 )
 
 // Message is one message the gateway told of (MESSAGE_CREATE).
@@ -48,12 +48,12 @@ const intents = 1<<9 | 1<<12 | 1<<15
 // route it speaks by. Its token is read from an owner-only file and is
 // never written anywhere: not to a log, not to an error.
 type Bot struct {
-	Gateway string // ws:// or wss:// (wss is owed by the shared websocket)
+	Gateway string // wss:// (Discord's) or ws:// (the stand-in)
 	API     string // the REST base, such as https://discord.com/api/v10
 	token   string
 	me      string // the bot's own user id, from READY
-	ws      *comfy.WS
-	mu      sync.Mutex // one write at a time on the gateway
+	conn    *ws.Conn
+	http    *http.Client
 	seq     *int64
 }
 
@@ -76,17 +76,23 @@ func TokenFrom(path string) (string, error) {
 
 // Open connects to the gateway, says who the bot is, and calls on for
 // each message until the connection ends or ctx is done.
-func Open(ctx context.Context, gateway, api, tokenFile string, on func(Message)) (*Bot, error) {
+//
+// roots, if given, are the certificates a wss:// gateway and an https://
+// route are checked against in place of the system's (a stand-in's own).
+func Open(ctx context.Context, gateway, api, tokenFile string, on func(Message), roots ...*x509.CertPool) (*Bot, error) {
 	tok, err := TokenFrom(tokenFile)
 	if err != nil {
 		return nil, err
 	}
-	b := &Bot{Gateway: gateway, API: strings.TrimRight(api, "/"), token: tok}
-	ws, err := comfy.DialWS(ctx, gateway)
+	b := &Bot{Gateway: gateway, API: strings.TrimRight(api, "/"), token: tok, http: http.DefaultClient}
+	if len(roots) > 0 {
+		b.http = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots[0], MinVersion: tls.VersionTLS12}}}
+	}
+	conn, err := ws.Dial(ctx, gateway, roots...)
 	if err != nil {
 		return nil, fmt.Errorf("the gateway: %w", err)
 	}
-	b.ws = ws
+	b.conn = conn
 	// Hello: how often the gateway wants a beat.
 	var hello struct {
 		Interval int `json:"heartbeat_interval"`
@@ -128,7 +134,7 @@ func (b *Bot) beat(ctx context.Context, every time.Duration) {
 }
 
 func (b *Bot) listen(ctx context.Context, on func(Message)) {
-	defer b.ws.Close()
+	defer b.conn.Close()
 	for ctx.Err() == nil {
 		f, err := b.read()
 		if err != nil {
@@ -158,7 +164,7 @@ func (b *Bot) listen(ctx context.Context, on func(Message)) {
 }
 
 func (b *Bot) read() (frame, error) {
-	_, msg, err := b.ws.Read()
+	_, msg, err := b.conn.Read()
 	if err != nil {
 		return frame{}, err
 	}
@@ -170,9 +176,7 @@ func (b *Bot) read() (frame, error) {
 func (b *Bot) send(op int, d any) error {
 	j, _ := json.Marshal(d)
 	out, _ := json.Marshal(frame{Op: op, D: j})
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.ws.Write(0x1, out)
+	return b.conn.Write(ws.Text, out)
 }
 
 // Say posts words to a channel, in pieces of at most 2,000 characters
@@ -186,7 +190,7 @@ func (b *Bot) Say(ctx context.Context, channel, words string) error {
 		}
 		req.Header.Set("Authorization", "Bot "+b.token)
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := b.http.Do(req)
 		if err != nil {
 			return fmt.Errorf("posting to channel %s: %w", channel, err)
 		}

@@ -68,7 +68,7 @@ func main() {
 	d.Spine, d.Acts = sp, wire.SystemActs()
 	d.Gate = fingerprinted{wire.Gate{Spine: sp}}
 
-	bot, err := discord.Open(ctx, discordStandin.Gateway, discordStandin.API, tokenFile, func(m discord.Message) { d.Heard(ctx, m) })
+	bot, err := discord.Open(ctx, discordStandin.Gateway, discordStandin.API, tokenFile, func(m discord.Message) { d.Heard(ctx, m) }, discordStandin.Roots)
 	must(err)
 	d.Bot = bot
 	<-discordStandin.Ready
