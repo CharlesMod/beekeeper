@@ -344,7 +344,7 @@ func (e traced) Chat(ctx context.Context, q engine.Request, onDelta func(string)
 			}
 		}
 		if strings.HasPrefix(l, "[beeKeeper] ") && !strings.HasPrefix(l, "[beeKeeper] The board") && !strings.HasPrefix(l, "[beeKeeper] Done on") &&
-			!strings.HasPrefix(l, "[beeKeeper] What your last") && !strings.Contains(l, "):") {
+			!strings.HasPrefix(l, "[beeKeeper] What your last") && !strings.HasSuffix(l, "):") { // an act's own header line, not a refusal whose valid checks are signatures
 			told = append(told, l)
 		}
 	}
