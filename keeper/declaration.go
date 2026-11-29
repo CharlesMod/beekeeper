@@ -33,9 +33,10 @@ type Declaration struct {
 		Counts                               map[string]int // against her bounds
 		ReadFrom, Private, SentTo            []string       // what it read from outside, the private places it reached, where its sends went
 	}
-	Touch  []string // the kinds of high touch this act is
-	Signs  []Sign   // the suspicious signs found
-	Warden struct {
+	Touch   []string // the kinds of high touch this act is
+	Effects []string // what the act does (writes, reads-outside, sends ...)
+	Signs   []Sign   // the suspicious signs found
+	Warden  struct {
 		Rules, RulesWhy string
 		Model, ModelWhy string // Model "" when it could not be asked; ModelWhy says why
 	}
@@ -116,6 +117,7 @@ func DeclarationLines(d *Declaration, owner string) string {
 		who += ", " + d.Call.Role
 	}
 	line("The act:      %s, by %s, for task %s", d.Call.Act, nonEmpty(who, "a bee not named"), nonEmpty(d.Call.Task, "not named"))
+	line("Effects:      %s", nonEmpty(strings.Join(d.Effects, "; "), "none declared"))
 	if len(d.Touches) == 0 {
 		line("It touches:   nothing named")
 	} else {
@@ -133,9 +135,7 @@ func DeclarationLines(d *Declaration, owner string) string {
 	} else {
 		line("Undo:         CANNOT be undone")
 	}
-	if len(d.Touch) > 0 {
-		line("High touch:   %s", strings.Join(d.Touch, ", "))
-	}
+	line("High touch:   %s", nonEmpty(strings.Join(d.Touch, ", "), "none"))
 	line("Its words, and where each came from:")
 	c := Call{Act: d.Call.Act, Args: d.Call.Args, Sources: d.Sources}
 	line("%s", OriginLines(Origins(c, owner)))

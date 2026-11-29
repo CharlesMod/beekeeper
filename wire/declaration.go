@@ -11,7 +11,7 @@ func Declaration(d *contracts.Declaration, why string) *keeper.Declaration {
 	if d == nil {
 		return nil
 	}
-	k := &keeper.Declaration{Undo: d.Undo, Undoable: d.Undo != "", Touches: d.Touches, Sources: d.Sources, Touch: d.Touch, Digest: d.Digest}
+	k := &keeper.Declaration{Undo: d.Undo, Undoable: d.Undo != "", Touches: d.Touches, Sources: d.Sources, Touch: d.Touch, Effects: d.Effects, Digest: d.Digest}
 	k.Call.Bee, k.Call.Task, k.Call.Act, k.Call.Args, k.Call.Why = d.Bee, d.Item, d.Act, d.Args, why
 	for _, t := range d.Reach {
 		k.Reach = append(k.Reach, keeper.Reach{Target: t.What, Inside: t.Inside, Why: t.Kind + " " + t.Arg})

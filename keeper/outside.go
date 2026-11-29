@@ -21,6 +21,7 @@ type Origin struct {
 // (Call.Sources), outside words first. owner is the name her own words go
 // by in the sources ("keeper"). An argument with no source is outside.
 func Origins(c Call, owner string) []Origin {
+	owner = strings.TrimPrefix(owner, "the ") // "the keeper" shown, "keeper" in the sources
 	if owner == "" {
 		owner = "keeper"
 	}
@@ -92,6 +93,9 @@ func clipLong(t string) string {
 // throughOwn says the text is her own words laid back from her own store
 // (Through: "board keeper", "agenda keeper", "order keeper"): still hers.
 func throughOwn(from, owner string) bool {
+	if rest, ok := strings.CutPrefix(from, owner+" (through the "); ok { // as the spine words it
+		from = strings.TrimSuffix(rest, ")") + " " + owner
+	}
 	label, carried, ok := strings.Cut(from, " ")
 	return ok && carried == owner && (label == "board" || label == "agenda" || label == "order" || label == "record")
 }
