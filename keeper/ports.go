@@ -71,6 +71,11 @@ type Receipt struct {
 	// the spine writes one (the doors show it, and take no typed yes when
 	// its tier is fingerprint).
 	Declaration *Declaration `json:"declaration,omitempty"`
+	// Challenge (32 bytes, hex) and Declared (the exact declared bytes) are
+	// the spine's, on a hold that takes the owner's fingerprint: the
+	// signature is over FingerMessage(kind, sha256(Declared), Challenge).
+	Challenge string `json:"challenge,omitempty"`
+	Declared  string `json:"declared,omitempty"`
 }
 
 // Worked says whether the act is in the state it asked for.
