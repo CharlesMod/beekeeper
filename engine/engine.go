@@ -88,6 +88,8 @@ type Request struct {
 	Sampler string
 	// Slot is the client's own slot number, from 0. One slot per role.
 	Slot int
+	// again is the client's own: asked once more after attaching again.
+	again bool
 }
 
 // Numbers are what one call cost, as the engine reported them.

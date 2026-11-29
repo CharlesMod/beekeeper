@@ -43,6 +43,10 @@ type Window struct {
 	// form when no tool message follows (Settings.CallsAsText; ResultsInUser
 	// only).
 	CallsAsText bool
+	// Kept lays every user turn as it was laid, its bottom band and all,
+	// never rewritten when a newer turn comes: the window only grows at its
+	// end, so the engine reads all of it but the newest turn from its cache.
+	Kept bool
 }
 
 // How a tool's result is laid, a setting for each model. Which is better on
@@ -91,7 +95,7 @@ func (w *Window) Messages() []engine.Message {
 		case "user":
 			c := t.Text
 			switch {
-			case i == last && t.Extra != "":
+			case (i == last || w.Kept) && t.Extra != "":
 				c = t.Extra + "\n\n" + t.Text
 			case i != last && t.Stale != "":
 				c = t.Stale + "\n\n" + t.Text

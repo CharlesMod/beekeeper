@@ -29,6 +29,10 @@ type Easy struct {
 	share   Share
 	name    string
 	changed chan struct{} // closed, and made anew, each time the share changes
+	// prof and held are the last attach's, so the client attaches again when
+	// the engine says it no longer knows the attachment (it restarted).
+	prof Profile
+	held context.Context
 }
 
 // NewEasy makes a client of the engine at base.
@@ -121,6 +125,7 @@ func (v attachView) share() Share {
 // so Share always says the newest share. The hold lasts as long as ctx.
 func (e *Easy) Attach(ctx context.Context, p Profile) (Share, error) {
 	e.name = "" // the attach itself names no attachment
+	e.prof, e.held = p, ctx
 	prof := map[string]any{"slots": p.Slots, "min_slots": p.MinSlots,
 		"ctx_per_slot": map[string]int{"max": p.CtxMax, "floor": p.CtxFloor}}
 	if p.Reasoning != "" {
@@ -296,6 +301,19 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		return Reply{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound && e.held != nil && !q.again {
+		// The engine no longer knows her attachment (it restarted): that
+		// answer is the event to attach again, at once, and ask once more.
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if strings.Contains(string(b), "attachment_unknown") {
+			if _, err := e.Attach(e.held, e.prof); err != nil {
+				return Reply{}, fmt.Errorf("attach again after attachment_unknown: %w", err)
+			}
+			q.again = true
+			return e.Chat(ctx, q, onDelta)
+		}
+		return Reply{}, fmt.Errorf("engine answered 404: %s", strings.TrimSpace(string(b)))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return Reply{}, refusal(resp)
 	}

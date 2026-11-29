@@ -67,6 +67,7 @@ type Steward struct {
 	results  []string    // what the last answer's acts returned, laid in the next message
 	from     []string    // where each of results came from (Sources)
 	recalled []Recalled  // the recall rows laid in the window, each with its source
+	answered Turn        // her last answer, laid as the next step's assistant turn
 	heard    string      // what the last hand's act gave from the world (worldText)
 	read     [][2]string // every result on this item, with where it came from: an argument copied from any of them says so
 	seq      int
@@ -209,6 +210,10 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 			return end, err
 		}
 		ans := Read(rep, s.acts, s.Settings)
+		s.answered = Turn{Role: "assistant", Text: ans.Text, Calls: callsOf(ans)}
+		if len(s.answered.Calls) > 0 {
+			s.answered.Text = ""
+		}
 		fresh := false
 		s.results, s.from = nil, nil
 		if len(ans.Proposals) == 0 {
@@ -403,10 +408,16 @@ func (s *Steward) cleanWindow(it Item) *Window {
 // control says, and the question, last. It replaces the last message of the
 // step before; the prefix above it never changes.
 func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
+	// The window grows at its end: the step before, her answer, and this
+	// step's message after it, every earlier turn as it was laid, so the
+	// engine reads all but this message from its cache. The record is then
+	// in the turns themselves. Past keptChars (a size, not a clock) the
+	// window starts afresh with this one message, the record laid in it.
+	grow := w.Results != ResultsAsTool && len(w.Turns) > 0 && s.answered.Role != "" && windowChars(w) < keptChars
 	var x strings.Builder
 	x.WriteString("[beeKeeper] The board, computed now from the world:\n")
 	x.WriteString(strings.TrimRight(b.Text, "\n"))
-	if len(s.record) > 0 {
+	if len(s.record) > 0 && !grow {
 		x.WriteString("\n[beeKeeper] Done on this item so far (from the record):")
 		rec := s.record
 		if len(rec) > 30 {
@@ -424,7 +435,15 @@ func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 		x.WriteString("\n" + f)
 	}
 	q := fmt.Sprintf("[beeKeeper] You hold: %s. What is your next act?", it.Says)
-	w.Turns = []Turn{{Seq: s.next(), Role: "user", Text: q, Extra: x.String()}}
+	if grow {
+		a := s.answered
+		a.Seq = s.next()
+		w.Turns = append(w.Turns, a, Turn{Seq: s.next(), Role: "user", Text: q, Extra: x.String()})
+	} else {
+		w.Turns = []Turn{{Seq: s.next(), Role: "user", Text: q, Extra: x.String()}}
+	}
+	w.Kept = w.Results != ResultsAsTool
+	s.answered = Turn{}
 	// Where the text now in the window came from, for the next calls'
 	// Sources: the board and the item are the world's, as code computed
 	// them; the record and the results, what the hands gave.
@@ -450,6 +469,21 @@ func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 	for _, r := range s.read { // every result on this item, not only those in view
 		s.Sources.Read(r[0], r[1])
 	}
+}
+
+// keptChars is how large a kept window may grow before an item's window
+// starts afresh (about 12,000 tokens).
+const keptChars = 48000
+
+func windowChars(w *Window) int {
+	n := len(w.Top) + len(w.Middle)
+	for _, t := range w.Turns {
+		n += len(t.Text) + len(t.Extra)
+		for _, c := range t.Calls {
+			n += len(c.Function.Arguments) + len(c.Function.Name)
+		}
+	}
+	return n
 }
 
 func callsOf(a Answer) []engine.ToolCall {
