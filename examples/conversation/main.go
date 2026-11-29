@@ -17,10 +17,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -285,12 +292,35 @@ func wear(queen string) {
 	fmt.Println("\n=== the same card in a tight window: the examples go first, never the name or the anchor ===")
 	say(4096, card, "rough day. really rough.", "Heard. Come sit. Tea, question?", false)
 
-	fmt.Println("\n=== any card in the common form: a v2 card, as a game's character brings one ===")
-	v2, err := keeper.ReadCard([]byte(`{"spec": "chara_card_v2", "spec_version": "2.0", "data": {"name": "Marta",
+	fmt.Println("\n=== any card in the common form: a v2 card in a PNG, as a game's character brings one ===")
+	pngCard := asPNG([]byte(`{"spec": "chara_card_v2", "spec_version": "2.0", "data": {"name": "Marta",
  "description": "{{char}} keeps the ferry at the river crossing and knows everyone who has ever crossed.",
  "personality": "gruff, kind underneath", "scenario": "{{user}} has come to the crossing at dusk.",
  "first_mes": "Late for the ferry, {{user}}.", "mes_example": "<START>\n{{user}}: Can you take me across?\n{{char}}: Coin first. Then the river.",
- "post_history_instructions": "Stay in the scene; {{char}} never speaks for {{user}}.", "alternate_greetings": [], "extensions": {}}}`), "Ada")
+ "post_history_instructions": "Stay in the scene; {{char}} never speaks for {{user}}.", "alternate_greetings": [], "extensions": {}}}`))
+	fmt.Printf("a PNG of %d bytes, the card base64 in its tEXt chunk \"chara\"\n", len(pngCard))
+	v2, err := keeper.ReadCard(pngCard, "Ada")
 	must(err)
 	say(8192, v2, "Can I cross tonight?", "Coin first, Ada. River's high, but Marta's crossed higher.", true)
+}
+
+// asPNG is a card shared the common way: a small picture with the card's
+// JSON, base64, in a tEXt chunk keyed "chara", before the picture's end.
+func asPNG(card []byte) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for i := range img.Pix {
+		img.Pix[i] = 200
+	}
+	img.Set(4, 4, color.RGBA{40, 90, 160, 255})
+	var pic bytes.Buffer
+	must(png.Encode(&pic, img))
+	b := pic.Bytes()
+	data := append([]byte("chara\x00"), base64.StdEncoding.EncodeToString(card)...)
+	var chunk bytes.Buffer
+	_ = binary.Write(&chunk, binary.BigEndian, uint32(len(data)))
+	body := append([]byte("tEXt"), data...)
+	chunk.Write(body)
+	_ = binary.Write(&chunk, binary.BigEndian, crc32.ChecksumIEEE(body))
+	end := len(b) - 12 // the IEND chunk
+	return append(append(append([]byte{}, b[:end]...), chunk.Bytes()...), b[end:]...)
 }

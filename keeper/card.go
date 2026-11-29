@@ -1,8 +1,14 @@
 package keeper
 
 import (
+	"bytes"
+	"compress/zlib"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -50,8 +56,8 @@ type Register struct {
 	} `json:"cue"`
 }
 
-// LoadCard reads a character card from a JSON file (a PNG card is not
-// read yet). user is who the card's {{user}} is: the speaker's name when
+// LoadCard reads a character card from a file: JSON, or a PNG with the
+// card in a text chunk (ReadCard). user is who the card's {{user}} is: the speaker's name when
 // it is known, else "the keeper".
 func LoadCard(path, user string) (*Card, error) {
 	b, err := os.ReadFile(path)
@@ -65,12 +71,21 @@ func LoadCard(path, user string) (*Card, error) {
 	return c, nil
 }
 
-// ReadCard reads a card's JSON: v2 and v3 (fields under "data", spec
+// ReadCard reads a card from its bytes: a PNG card (the card's JSON in a
+// text chunk, base64, keyword "ccv3" taken before "chara"), or the JSON
+// itself: v2 and v3 (fields under "data", spec
 // chara_card_v2 or _v3) or v1 (the fields at the top). Its macros are
 // filled: {{char}} and <BOT> with its name, {{user}} and <USER> with user
 // ("the keeper" if empty), {{original}} with nothing; others are left as
 // written. The card's words are not otherwise changed.
 func ReadCard(b []byte, user string) (*Card, error) {
+	if bytes.HasPrefix(b, pngSignature) {
+		j, err := pngCard(b)
+		if err != nil {
+			return nil, err
+		}
+		b = j
+	}
 	var top struct {
 		Spec string          `json:"spec"`
 		Data json.RawMessage `json:"data"`
@@ -329,4 +344,103 @@ func (c *Card) Late(words string) string {
 		parts = append(parts, p)
 	}
 	return strings.Join(parts, "\n")
+}
+
+var pngSignature = []byte("\x89PNG\r\n\x1a\n")
+
+// pngCard is the card's JSON out of a PNG: the text chunks (tEXt, zTXt,
+// iTXt) are read in order, and the one keyed "ccv3" (a v3 card) is taken
+// before "chara" (v2, and v1 in older cards). Its text is base64 of the
+// JSON; plain JSON is taken too. A chunk whose check does not hold is
+// refused, so a damaged file is not read as a card.
+func pngCard(b []byte) ([]byte, error) {
+	texts := map[string]string{}
+	p := b[len(pngSignature):]
+	for len(p) >= 12 {
+		n := binary.BigEndian.Uint32(p)
+		if uint64(n)+12 > uint64(len(p)) {
+			return nil, fmt.Errorf("not a card: the PNG is cut short")
+		}
+		kind, data := string(p[4:8]), p[8:8+n]
+		if crc32.ChecksumIEEE(p[4:8+n]) != binary.BigEndian.Uint32(p[8+n:]) {
+			return nil, fmt.Errorf("not a card: the PNG's %s chunk is damaged", kind)
+		}
+		p = p[12+n:]
+		var key, text string
+		switch kind {
+		case "tEXt":
+			k, v, ok := bytes.Cut(data, []byte{0})
+			if !ok {
+				continue
+			}
+			key, text = string(k), string(v)
+		case "zTXt":
+			k, v, ok := bytes.Cut(data, []byte{0})
+			if !ok || len(v) < 1 {
+				continue
+			}
+			t, err := inflate(v[1:])
+			if err != nil {
+				continue
+			}
+			key, text = string(k), t
+		case "iTXt":
+			// keyword, 0, compressed flag, method, language, 0, translated keyword, 0, text
+			k, v, ok := bytes.Cut(data, []byte{0})
+			if !ok || len(v) < 2 {
+				continue
+			}
+			compressed := v[0] == 1
+			v = v[2:]
+			if _, v, ok = bytes.Cut(v, []byte{0}); !ok {
+				continue
+			}
+			if _, v, ok = bytes.Cut(v, []byte{0}); !ok {
+				continue
+			}
+			t := string(v)
+			if compressed {
+				var err error
+				if t, err = inflate(v); err != nil {
+					continue
+				}
+			}
+			key, text = string(k), t
+		case "IEND":
+			p = nil
+		}
+		if key != "" {
+			if _, seen := texts[strings.ToLower(key)]; !seen {
+				texts[strings.ToLower(key)] = text
+			}
+		}
+	}
+	for _, key := range []string{"ccv3", "chara"} {
+		t, ok := texts[key]
+		if !ok {
+			continue
+		}
+		t = strings.TrimSpace(t)
+		if strings.HasPrefix(t, "{") {
+			return []byte(t), nil
+		}
+		j, err := base64.StdEncoding.DecodeString(t)
+		if err != nil {
+			if j, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(t, "=")); err != nil {
+				return nil, fmt.Errorf("not a card: the PNG's %q text is not base64: %w", key, err)
+			}
+		}
+		return j, nil
+	}
+	return nil, fmt.Errorf("not a card: the PNG has no \"ccv3\" or \"chara\" text")
+}
+
+func inflate(b []byte) (string, error) {
+	r, err := zlib.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	out, err := io.ReadAll(io.LimitReader(r, 16<<20))
+	return string(out), err
 }

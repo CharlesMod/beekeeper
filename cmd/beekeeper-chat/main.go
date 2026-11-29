@@ -87,7 +87,8 @@ func (o owner) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	if r.HeldWhy != "" {
 		why = " Held because: " + r.HeldWhy + "."
 	}
-	fmt.Printf("\n[held] %s %s waits for the owner's word (%s).%s You are the owner here. Run it? [y/N] ", c.Act, args, r.HeldAs, why)
+	fmt.Printf("\n[held] %s %s waits for the owner's word (%s).%s\nWhere its words came from:\n%s\nYou are the owner here. Run it? [y/N] ",
+		c.Act, args, r.HeldAs, why, keeper.OriginLines(keeper.Origins(c, "keeper")))
 	yes := false
 	select {
 	case l, ok := <-o.lines:
