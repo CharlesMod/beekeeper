@@ -49,6 +49,9 @@ type Engine struct {
 	Spent func(q engine.Request) Step
 	// Seen, if set, is told each request as it arrives.
 	Seen func(q engine.Request)
+	// Aside, if set, may answer a request out of the script's order (a
+	// summary call, say) without using a step.
+	Aside func(q engine.Request) (Step, bool)
 
 	mu   sync.Mutex
 	i    int
@@ -127,7 +130,9 @@ func (e *Engine) Chat(ctx context.Context, q engine.Request, onDelta func(string
 	}
 	e.mu.Lock()
 	var st Step
-	if e.i < len(e.Script) {
+	if a, ok := e.aside(q); ok {
+		st = a
+	} else if e.i < len(e.Script) {
 		st = e.Script[e.i]
 		e.i++
 	} else if e.Spent != nil {
@@ -199,6 +204,13 @@ func (e *Engine) Chat(ctx context.Context, q engine.Request, onDelta func(string
 	e.slot[q.Slot] = prompt + gen
 	e.mu.Unlock()
 	return rep, nil
+}
+
+func (e *Engine) aside(q engine.Request) (Step, bool) {
+	if e.Aside == nil {
+		return Step{}, false
+	}
+	return e.Aside(q)
 }
 
 // echo is the answer once nothing is scripted: it says back the person's

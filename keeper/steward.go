@@ -243,7 +243,7 @@ func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 	for _, f := range append(feedback, s.guard.TakeNotes()...) {
 		x.WriteString("\n" + f)
 	}
-	q := fmt.Sprintf("[beeKeeper] You hold %s: %s. What is your next act?", it.ID, it.Says)
+	q := fmt.Sprintf("[beeKeeper] You hold: %s. What is your next act?", it.Says)
 	step := 0
 	for _, t := range w.Turns {
 		if t.Role == "user" {
