@@ -1,0 +1,135 @@
+// beekeeper-discord is a door to beeKeeper through a Discord bot. A message
+// from the keeper's own account (-owner, her user id) is the owner's word
+// through the door "discord:keeper"; anyone else's is another person's,
+// through "discord". Her replies go back to the channel. A held act is
+// posted with why and where its words came from (and the gate's
+// declaration when there is one); the keeper answers "yes hold-1" from her
+// own account. A hold at the fingerprint tier is never answered by a typed
+// word.
+//
+// The bot's token is the keeper's secret: give the path of an owner-only
+// file (-token-file, mode 600). The door reads it and never prints it.
+//
+//	beekeeper-discord -token-file ~/.config/beekeeper/discord-token -owner 1234567890 -reach ~/notes
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
+	"github.com/CharlesMod/bees/anatomy/spine"
+
+	"github.com/CharlesMod/beekeeper/doors/discord"
+	"github.com/CharlesMod/beekeeper/engine"
+	"github.com/CharlesMod/beekeeper/keeper"
+	standin "github.com/CharlesMod/beekeeper/standin/engine"
+	"github.com/CharlesMod/beekeeper/wire"
+)
+
+func main() {
+	var (
+		tokenFile = flag.String("token-file", "", "an owner-only file holding the bot's token (never printed)")
+		owner     = flag.String("owner", "", "the keeper's own Discord user id: her messages are the owner's word")
+		gateway   = flag.String("gateway", "wss://gateway.discord.gg/?v=10&encoding=json", "the gateway")
+		api       = flag.String("api", "https://discord.com/api/v10", "the REST route")
+		url       = flag.String("engine", "http://127.0.0.1:47480", "easyEngine base URL")
+		etoken    = flag.String("engine-token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token")
+		useStd    = flag.Bool("standin", false, "use the stand-in engine (echoes; no model)")
+		dir       = flag.String("dir", "", "base dir (default ~/.local/share/beekeeper/discord)")
+		reach     = flag.String("reach", "", "folders the hands may reach, comma separated (none: no hands)")
+		cardPath  = flag.String("card", "", "a character card (JSON or PNG) for her voice")
+		memory    = flag.Bool("memory", true, "use memory")
+	)
+	flag.Parse()
+	if err := run(*tokenFile, *owner, *gateway, *api, *url, *etoken, *useStd, *dir, *reach, *cardPath, *memory); err != nil {
+		fmt.Fprintln(os.Stderr, "beekeeper-discord:", err)
+		os.Exit(1)
+	}
+}
+
+func run(tokenFile, owner, gateway, api, url, etoken string, useStd bool, dir, reach, cardPath string, withMemory bool) error {
+	if tokenFile == "" || owner == "" {
+		return fmt.Errorf("give -token-file and -owner")
+	}
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".local", "share", "beekeeper", "discord")
+	}
+	ctx := context.Background()
+	var eng engine.Engine = engine.NewEasy(url, etoken)
+	if useStd {
+		eng = standin.New(8192)
+	}
+	if _, err := eng.Attach(ctx, engine.Profile{Name: "beekeeper-discord", Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}); err != nil {
+		if _, away := err.(*engine.Away); !away {
+			return fmt.Errorf("attach: %w", err)
+		}
+	}
+	d := &discord.Door{Mind: &keeper.Mind{Engine: eng, OnCall: func(r keeper.CallReport) { fmt.Fprintln(os.Stderr, r.String()) }},
+		Settings: keeper.Defaults(), Dir: dir, Owner: owner}
+	if cardPath != "" {
+		c, err := keeper.LoadCard(cardPath, "")
+		if err != nil {
+			return err
+		}
+		d.Card = c
+	}
+	if err := Hands(d, dir, folders(reach)); err != nil {
+		return err
+	}
+	if withMemory {
+		m, err := mb.Open(filepath.Join(dir, "memory"), mb.Options{})
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		d.Memory = wire.Memory{Mem: m}
+	}
+	bot, err := discord.Open(ctx, gateway, api, tokenFile, func(m discord.Message) { d.Heard(ctx, m) })
+	if err != nil {
+		return err
+	}
+	d.Bot = bot
+	fmt.Fprintln(os.Stderr, "[discord] listening; the owner is", owner)
+	<-ctx.Done()
+	return nil
+}
+
+// Hands gives the door the four system hands through a spine at
+// strictness held, reaching only reach.
+func Hands(d *discord.Door, dir string, reach []string) error {
+	if len(reach) == 0 {
+		return nil
+	}
+	card, err := wire.Card("chat", "held", reach)
+	if err != nil {
+		return err
+	}
+	discord.OwnDoor(card)
+	sp := spine.New(card, nil, nil)
+	if err := discord.PlugInto(sp); err != nil {
+		return err
+	}
+	if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
+		return err
+	}
+	d.Spine, d.Gate, d.Acts = sp, wire.Gate{Spine: sp}, wire.SystemActs()
+	return nil
+}
+
+func folders(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			if abs, err := filepath.Abs(f); err == nil {
+				out = append(out, abs)
+			}
+		}
+	}
+	return out
+}
