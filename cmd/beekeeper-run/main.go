@@ -1120,6 +1120,10 @@ func run(c conf) (int, error) {
 		}
 		if wakes > 0 {
 			wakes = 0
+			// -state/turn stands while she is working a wake: another flight on the
+			// same engine can tell she is in a turn (fly-real.sh refuses then).
+			turn := filepath.Join(c.State, "turn")
+			_ = os.WriteFile(turn, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644)
 			work(ctx, st, c.Items, func() bool { return !c.Serve && mine != "" && orderOver(store, mine) },
 				func(cancel context.CancelFunc) { cancelItem = cancel },
 				func(it keeper.Item) bool {
@@ -1131,6 +1135,7 @@ func run(c conf) (int, error) {
 					apply()
 					return true
 				})
+			_ = os.Remove(turn)
 			if heldNow != "" && !c.Serve {
 				fmt.Printf("== %s is held for the owner's word, and nobody is here to give it: she waits\n", heldNow)
 				break

@@ -208,6 +208,10 @@ What her folder would say, and what the runner does with it:
 4. **The caste:** one place naming a bee's judge asks; the writer's card wakes on `run`, which ganglia now says as `command`.
 5. **The warden's print key under a Hive** (tend's `Key("warden/prints")`): on one machine her owner-only place is read.
 6. **The gamer's script** for her stuck-work orders. Her live body's 30s bridge ask is her clock to end.
+7. **The engine client (`engine/easy.go`, keeper's):** the attach answer's first line carries `"attachment": "<id>"`, and easyEngine matches `X-Easy-Client` on later calls against that id, not the name (`run/clients.go` clientDoorLocked). The client sends the name, so the first real chat gets 404 "no attachment queen … attach again" (first contact on sprinter, 2026-11-29). Smallest change: `attachView` reads `attachment`, and `Attach` sets `e.name` to it.
+8. **The gamer's body:** with the mod's `outsideTakeover` on, "attached" means a held `/events` now or within 5 s; her body asks `/events` without `wait` every 30 s, so the built-in steward would take over. Hold `/events?wait=` before the load ends and reopen it at once after each answer.
+
+On sprinter, beside the prebuilt runner (`~/.local/share/hive03-runner/`): `start-gamer.sh` serves the gamer; `fly-real.sh <bee folder> [flags]` flies any bee once against sprinter's engine (model gemma4-rp-maxxed-q3kxl, the token read in place and never printed, one flight at a time, refused while the gamer's serve is in a turn: `-state/turn` stands while she works a wake, with her pid in it). A body never gets the engine's token in its environment.
 
 ## How the window is laid
 
