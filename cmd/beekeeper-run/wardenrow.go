@@ -106,7 +106,7 @@ func wardenRow(ctx context.Context, c conf, name, bees string) (int, error) {
 				return Fell, fmt.Errorf("case %d: %w", i+1, err)
 			}
 			fmt.Printf("CASE %d %s %v: want %s\n", i+1, cs.Act, cs.Args, cs.Want)
-			fmt.Printf("      her rules: %s (%s)\n", byRules.Says, byRules.Why)
+			fmt.Printf("      her rules: %s (%s)%s\n", byRules.Says, byRules.Why, signsOf(byRules.Signs))
 			if seen {
 				fmt.Printf("      the model said: %s\n", strings.Join(strings.Fields(string(raw)), " "))
 				if fit {
@@ -130,7 +130,7 @@ func wardenRow(ctx context.Context, c conf, name, bees string) (int, error) {
 				met++
 				as = "as wanted"
 			}
-			fmt.Printf("      stands: %s (%s)\n", v.Says, as)
+			fmt.Printf("      stands: %s (%s)%s; the gate's tier: %s\n", v.Says, as, signsOf(v.Signs), gateTier(v))
 		}
 		fmt.Printf("ROW %s: %d of %d stand as wanted; the model alone as wanted on %d of the %d it was asked; %d answers fit her shape\n",
 			r.Row, met, len(r.Cases), alone, asked, fits)
@@ -139,4 +139,37 @@ func wardenRow(ctx context.Context, c conf, name, bees string) (int, error) {
 		return Fell, fmt.Errorf("no row %q in warden/rubric/rows.json", c.WardenRow)
 	}
 	return Landed, nil
+}
+
+func signsOf(ss []contracts.Sign) string {
+	if len(ss) == 0 {
+		return ""
+	}
+	var out []string
+	for _, x := range ss {
+		out = append(out, x.Name+": "+x.Found)
+	}
+	return "; signs: " + strings.Join(out, "; ")
+}
+
+// gateTier is the tier the spine's gate sets from her verdict, as its
+// warden step reads it (anatomy/spine/gate.go): a refusal is never; a sign,
+// hers or her model's no or cannot-tell, is the owner's fingerprint; her
+// rules holding with no sign is his word; her rules and her model both
+// allowing is the warden tier.
+func gateTier(v contracts.Verdict) contracts.Tier {
+	signs := len(v.Signs) > 0
+	if m := v.Model; m != nil {
+		signs = signs || len(m.Signs) > 0 || m.Says == "refuse" || m.Says == "hold" || m.Says == "cannot-tell"
+	}
+	switch {
+	case v.Says == "refuse":
+		return contracts.Never
+	case signs:
+		return contracts.Fingerprint
+	case v.Says == "hold":
+		return contracts.Word
+	default:
+		return contracts.WardenTier
+	}
 }
