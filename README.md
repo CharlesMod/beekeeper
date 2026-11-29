@@ -49,7 +49,8 @@ The old Hive's window-building, mapped (`reference/`, the hive repository's `ori
 - done: standing lines said once as they change (`Conversation.Standing`; the doors give a thread's waiting holds) (old: `standing.go`).
 - done: a goal settled by a judge in place of a check (`Steward.Judges`).
 - done: a shared websocket with `wss://` (`kit/ws`), for the Discord door.
-- done: standing lines from the house: the keeper side is `Conversation.Standing`, which takes any host's lines. The runner hands the house's timers, tasks in the air and undo to it (asked of the runner).
+- done: standing lines from the house (`Conversation.Standing`). The runner gives the tasks in the air (open orders) and the acts held for the keeper (at `1b73213`).
+- later (task 5, the house's real devices): the house's timers and undo state as standing lines, once the house has them to give.
 - done: a claim held for its receipt (the releaser), the filler's edge (`keeper.thinking`, said once a turn as her mind is asked, for a reflex to fill a silence), and the wake phrase taken off a spoken turn (`Conversation.Wake`, `StripWake`) (held ask K1).
 - done: an act's argument kinds read from its declaration (number, list, yes or no; `wire`'s mapping to `Param.Kind`) (K2).
 - done: memory's `origin` carried (`Recalled.Origin`, `FromOrigin`): the keeper's id is "keeper", "person:<id>" another person, "read:"/"fetch:" what a hand read or fetched, "model" hers, a case's "code" read by the task's order (K3).
