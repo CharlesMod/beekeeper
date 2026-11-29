@@ -404,7 +404,7 @@ func run(c conf) (int, error) {
 	start := func(name string, argv []string, dir string, env []string) error {
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir, cmd.Stderr = dir, os.Stderr
-		cmd.Env = append(os.Environ(), env...)
+		cmd.Env = append(bodyEnv(), env...)
 		if c.Bridge != "" {
 			kv := c.Bridge
 			if !strings.Contains(kv, "=") {
@@ -490,7 +490,7 @@ func run(c conf) (int, error) {
 				gobin = filepath.Join(runtime.GOROOT(), "bin", "go")
 			}
 			build := exec.CommandContext(ctx, gobin, "build", "-o", bin, body.Go)
-			build.Dir, build.Stdout, build.Stderr = bee.Dir, os.Stderr, os.Stderr
+			build.Dir, build.Stdout, build.Stderr, build.Env = bee.Dir, os.Stderr, os.Stderr, bodyEnv()
 			if err := build.Run(); err != nil {
 				return Fell, fmt.Errorf("building %s's body: %w", a.Name, err)
 			}
@@ -1273,4 +1273,16 @@ func moduleRoot(dir string) string {
 		}
 	}
 	return d
+}
+
+// bodyEnv is the runner's environment less the engine's token: a body has
+// no business with the engine, and only the runner talks to it.
+func bodyEnv() []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "EASY_ENGINE_TOKEN=") {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
