@@ -914,9 +914,13 @@ func run(c conf) (int, error) {
 	for _, j := range judges {
 		fmt.Printf("== her judge: %s\n", j.name)
 	}
+	var judgeNames []string
+	for _, j := range judges {
+		judgeNames = append(judgeNames, j.name)
+	}
 	judgeOne := &keeper.One{Mind: mind, Slot: oneSlot, Settings: set}
 	judgedOnce := map[string]bool{}
-	st := &keeper.Steward{Mind: mind,
+	st := &keeper.Steward{Mind: mind, Judges: judgeNames,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
 		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },

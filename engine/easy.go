@@ -464,9 +464,38 @@ func (e *Easy) Look(ctx context.Context, q Look) (Reply, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return Reply{}, refusal(resp)
+		err := refusal(resp)
+		if lookAbsent(err) {
+			return e.lookByChat(ctx, q)
+		}
+		return Reply{}, err
 	}
 	return e.read(ctx, resp, start, nil)
+}
+
+// lookAbsent says whether a refusal means the engine has no look route (a
+// mind's base has none): a 404, or an answer that it cannot look.
+func lookAbsent(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "answered 404") || strings.Contains(strings.ToLower(s), "cannot look")
+}
+
+// lookByChat asks the same question as one ordinary chat call, the pictures
+// as image parts of the user message.
+func (e *Easy) lookByChat(ctx context.Context, q Look) (Reply, error) {
+	parts := []Part{{Type: "text", Text: q.Question}}
+	for _, p := range q.Pictures {
+		mime := http.DetectContentType(p.Data)
+		if mime != "image/png" && mime != "image/jpeg" {
+			mime = "image/png"
+		}
+		parts = append(parts, Part{Type: "image_url", ImageURL: &ImageURL{URL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Data)}})
+	}
+	return e.Chat(ctx, Request{Messages: []Message{{Role: "user", Parts: parts}}, JSONSchema: q.JSONSchema,
+		Sampler: "structured", MaxTokens: q.MaxTokens, Slot: q.Slot}, nil)
 }
 
 // ErrNothingToWaitOn says the engine offers no event that would say the

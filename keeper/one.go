@@ -129,7 +129,7 @@ func (o *One) Ask(ctx context.Context, q Question) (json.RawMessage, engine.Repl
 		// The look route has no system message and no schema: who answers,
 		// the data and the shape go in its one question, and the shape is
 		// held in code below.
-		look := engine.Look{Pictures: q.Pictures, Question: sys + "\n\n" + user, MaxTokens: max, Slot: o.Slot}
+		look := engine.Look{Pictures: q.Pictures, Question: sys + "\n\n" + user, MaxTokens: max, Slot: o.Slot, JSONSchema: q.Shape}
 		msgs := []engine.Message{{Role: "user", Content: look.Question}}
 		rep, err = o.Mind.do(ctx, q.Role, q.Item, 1, msgs, nil, func(ctx context.Context) (engine.Reply, error) { return lk.Look(ctx, look) })
 	} else {

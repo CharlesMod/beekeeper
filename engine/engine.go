@@ -21,6 +21,35 @@ type Message struct {
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	Name       string     `json:"name,omitempty"`
+	// Parts, when set, are sent as the content array in place of Content:
+	// text and picture parts in one message.
+	Parts []Part `json:"-"`
+}
+
+// Part is one part of a message's content array: type "text" (Text) or
+// "image_url" (ImageURL, a URL or a data: URL).
+type Part struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
+// ImageURL is the url of an image part.
+type ImageURL struct {
+	URL string `json:"url"`
+}
+
+// MarshalJSON writes Parts as the content array when set, else Content as
+// the string it always was.
+func (m Message) MarshalJSON() ([]byte, error) {
+	type plain Message
+	if len(m.Parts) == 0 {
+		return json.Marshal(plain(m))
+	}
+	return json.Marshal(struct {
+		plain
+		Content []Part `json:"content"`
+	}{plain(m), m.Parts})
 }
 
 // ToolCall is one native tool call in an assistant message.
@@ -162,6 +191,9 @@ type Look struct {
 	MaxTokens int
 	Slot      int
 	Detail    string // "low", "high" (the engine's default) or "max"
+	// JSONSchema, when set, is the shape the answer must fit; the look route
+	// takes none, but the chat fallback does.
+	JSONSchema json.RawMessage
 }
 
 // Looker is an engine that can look at pictures. The answer is a Reply: its
