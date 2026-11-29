@@ -23,7 +23,15 @@ type Call struct {
 	Realm  string         `json:"realm"` // "world" or "system"
 	Args   map[string]any `json:"args,omitempty"`
 	Why    string         `json:"why,omitempty"`
-	Expect string         `json:"expect,omitempty"`
+	// Expect is the change predicted, as a check from the world's list,
+	// logged before the act and run after it by the goal store.
+	Expect *Check `json:"expect,omitempty"`
+}
+
+// Check is a check picked from a world's closed list, filled in.
+type Check struct {
+	Kind string            `json:"kind"`
+	Args map[string]string `json:"args,omitempty"`
 }
 
 // Refusal is why an act or a proposal did not go through: the real rule,

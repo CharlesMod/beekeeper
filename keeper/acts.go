@@ -17,7 +17,8 @@ type Param struct {
 	Kind     string // text, int, bool
 	Says     string
 	Required bool
-	MaxLen   int // for text; 0 is no bound
+	MaxLen   int      // for text; 0 is no bound
+	Aliases  []string // other names taken for it, where there is one clear meaning
 	// Valid lists the values accepted, where the argument is a choice. It is
 	// asked in code when a call is read and never laid in the tool's
 	// definition, so a world's names never sit in a definition and a
@@ -327,18 +328,26 @@ func repairArgs(raw string) (map[string]any, string, error) {
 // misfit is refused with what is valid.
 func fit(a Act, args map[string]any) (map[string]any, *Refusal) {
 	out := map[string]any{}
-	for k := range args {
+	named := map[string]any{}
+	for k, v := range args {
 		known := false
 		for _, p := range a.Params {
 			if p.Name == k || norm(p.Name) == norm(k) {
 				known = true
 			}
+			for _, al := range p.Aliases {
+				if norm(al) == norm(k) {
+					known, k = true, p.Name
+				}
+			}
 		}
+		named[k] = v
 		if !known {
 			return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%s takes no argument %q", a.Name, k),
 				Lifts: "use only the arguments the act takes", Valid: paramNames(a), Count: 1}
 		}
 	}
+	args = named
 	for _, p := range a.Params {
 		v, ok := args[p.Name]
 		if !ok {

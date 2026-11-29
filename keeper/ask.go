@@ -2,6 +2,8 @@ package keeper
 
 import (
 	"context"
+	"encoding/json"
+	"sort"
 	"errors"
 	"fmt"
 	"strings"
@@ -122,7 +124,25 @@ func receiptText(r Receipt) string {
 		b.WriteString("\n" + RefusalText(r.Call.Act, r.Refusal))
 	}
 	if r.Said != "" {
-		b.WriteString("\n" + dataText(r.Call.Act, r.Said))
+		b.WriteString("\n[beeKeeper] the hand says: " + r.Said)
+	}
+	// What the hand read or made is data, laid as data.
+	for _, k := range []string{"text", "output"} {
+		if v, ok := r.Facts[k].(string); ok && v != "" {
+			b.WriteString("\n" + dataText(r.Call.Act, v))
+		}
+	}
+	var rest []string
+	for k, v := range r.Facts {
+		if k == "text" || k == "output" {
+			continue
+		}
+		j, _ := json.Marshal(v)
+		rest = append(rest, k+": "+string(j))
+	}
+	if len(rest) > 0 {
+		sort.Strings(rest)
+		b.WriteString("\n" + dataText(r.Call.Act+" facts", strings.Join(rest, "\n")))
 	}
 	return b.String()
 }
