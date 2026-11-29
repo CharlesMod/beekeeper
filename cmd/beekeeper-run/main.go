@@ -43,6 +43,7 @@ import (
 	"unsafe"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
+	"github.com/CharlesMod/bees/anatomy/ganglia"
 	"github.com/CharlesMod/bees/anatomy/ganglia/named"
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
@@ -310,7 +311,19 @@ type proc struct {
 	line *spine.LinePlug
 }
 
-func run(c conf) (int, error) {
+func run(c conf) (code int, err error) {
+	defer func() {
+		// A fall says its reason on her log (standard output, which tend
+		// keeps) and in ended.json, not only on standard error.
+		if err != nil {
+			fmt.Printf("== FELL (%d): %v\n", Fell, err)
+			if c.State != "" {
+				if b, e := json.MarshalIndent(map[string]any{"over": false, "state": "fell", "why": err.Error()}, "", "  "); e == nil {
+					os.WriteFile(filepath.Join(c.State, "ended.json"), append(b, '\n'), 0o644)
+				}
+			}
+		}
+	}()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	ctx, cancelRun := context.WithCancel(ctx)
@@ -651,8 +664,33 @@ func run(c conf) (int, error) {
 		cmds = append(cmds, cs...)
 		fmt.Printf("== named commands from %s (approved): %d\n", p, len(cs))
 	}
-	if err := wire.PlugHandsWith(sp, filepath.Join(c.State, "keep"), cmds...); err != nil {
-		return Fell, err
+	// A body may bring ganglia's hands itself (ganglia's Serve, plugged from
+	// her body.json): then her hands are that body's, and the runner plugs
+	// none of its own beside them (the spine lets one plug do a verb).
+	doneBy := map[string]string{}
+	for _, p := range sp.Plugged() {
+		for _, d := range p.Does {
+			doneBy[d.Verb] = p.Name
+		}
+	}
+	var brought, missing []string
+	for _, d := range ganglia.Docs {
+		if by, ok := doneBy[d.Verb]; ok {
+			brought = append(brought, d.Verb+" ("+by+")")
+		} else {
+			missing = append(missing, d.Verb)
+		}
+	}
+	if len(brought) > 0 {
+		fmt.Printf("== ganglia's hands come from her body: %s; the runner plugs none of its own\n", strings.Join(brought, ", "))
+		if len(missing) > 0 {
+			fmt.Printf("== not plugged, as her body brings none of them: %s\n", strings.Join(missing, " "))
+		}
+		if len(cmds) > 0 {
+			fmt.Printf("== her %d named command(s) are not plugged: they go with the runner's own hands\n", len(cmds))
+		}
+	} else if err := wire.PlugHandsWith(sp, filepath.Join(c.State, "keep"), cmds...); err != nil {
+		return Fell, fmt.Errorf("ganglia's hands: %w", err)
 	}
 
 	// --- centralComplex, with her world; mushroomBody ---
@@ -1285,7 +1323,7 @@ func run(c conf) (int, error) {
 	}
 
 	// --- the run: on events only ---
-	code := Landed
+	code = Landed
 	for ctx.Err() == nil {
 		apply()
 		if mine != "" && orderOver(store, mine) && !c.Serve {

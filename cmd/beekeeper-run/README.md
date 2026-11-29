@@ -20,7 +20,7 @@ Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-s
 
 - done: fly any bee from her folder; her bodies from body.json, or `-body`; her gate (card, grant, reach, strictness, warden at strictness warden); exits 0/75/1 with `ended.json`, `count.jsonl` and `bequest.json`
 - done: a person's order by her door (`-order` words or FILE.json; record.json under tend); a typed order says `keeper.acting` for her reflex
-- done: under tend: her line (wake up it, outside acts by the door); held acts said up it with their declaration, challenge and declared bytes; the keeper's proof or word back down it, also for a hold kept before a rest; she waits for it, then works on (no deadlock: answered off the reader); `-keeper-key`
+- done: under tend: her line (wake up it, outside acts by the door); held acts said up it with their declaration, challenge and declared bytes; the keeper's proof or word back down it, also for a hold kept before a rest; she waits for it, then works on (no deadlock: answered off the reader); `-keeper-key`; the keeper's no by word from tend's line (`{"word":{"call":ID,"yes":false}}`, leash's Decline from his phone) is taken as the owner's no, since a no only refuses; a yes by word from tend stays refused
 - done: a woken order comes with the waker's objectives, read from `{says, check, params}` or from one line `says=..., check=..., params=...`
 - done: `wake` laid with its words: the general part here, each bee from her `wakes/<bee>.json` (its `says` line)
 - done: the store knows what she is offered (`Offered`), so an order owes no tell when she has no act to tell with
@@ -32,6 +32,8 @@ Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-s
 - done: the engine: attach on the mind with two slots (her reader and warden on slot 1); attach again on `attachment_unknown`; the window's stable front and append-only turns, so the engine's cache serves all but the newest message; `cache_n` and `prompt_n` on every call
 - done: a body asks the frame's secrets socket itself: `-leash-sock` and `-leash-key` (and her `-grant`) are handed to her bodies as `$LEASH_SOCK`, `$LEASH_KEY`, `$LEASH_GRANT` in body.json or `-body` (her card lists `secret:NAME`, her grant carries it); never the secret
 - done: the narrow hands the keeper named: her folder's and each adapter's `named.json`, each only under the keeper's approval (`named.LoadFor` with her card; a changed or unapproved file is refused, said in the trace)
+- done: a body that brings ganglia's hands (ganglia's Serve from her body.json or `-body`) is her hands: the runner plugs none of its own beside it (it said so, and fell silently before); her named commands go with the runner's own hands
+- done: a fall says its reason on her log (`== FELL (1): ...` on standard output, which tend keeps) and in `ended.json` (`state: fell`, `why`), not only on standard error
 - done: only the verbs her card names are offered (her plugs' acts kept to her card)
 - done: the steward's note: up to 600 bytes; a second note with no act on the world between is refused ("do what the note says")
 - done: check names alone in propose (a name written with its signature is read as the name); a check refusal lays each check with its params and words

@@ -81,6 +81,11 @@ func (l *tendLine) answer(ctx context.Context, sp *spine.Spine, proof *proofUp, 
 	if proof != nil {
 		hold := l.holdOf(proof.Call)
 		rc, err = sp.ProofThrough(ctx, hold, "tend", contracts.Proof{Hold: hold, Sig: proof.Sig})
+	} else if !word.Yes {
+		// The keeper's no, from his phone through leash's Decline: tend is
+		// not a door of hers, but a no only refuses, so it is taken as the
+		// owner's. A yes by word from tend stays refused (WordThrough).
+		rc, err = sp.Word(ctx, l.holdOf(word.Call), spine.Principal{Name: "tend", Owner: true}, false)
 	} else {
 		rc, err = sp.WordThrough(ctx, l.holdOf(word.Call), "tend", word.Yes)
 	}
