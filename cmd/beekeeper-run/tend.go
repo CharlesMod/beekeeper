@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"io"
+
 	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/CharlesMod/bees/anatomy/spine"
+	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,6 +29,57 @@ type tendLine struct {
 	mu       sync.Mutex
 	answered sync.WaitGroup
 	pending  map[string]bool
+	holds    map[string]string // a held call's id -> its hold, for a proof or word tend brings back
+}
+
+// up is her line as the spine reads it, less what tend hands the runner:
+// {"proof": {"call", "sig", "by"}} and {"word": {"call", "yes"}} for a held
+// call, each answered down the line with that call's receipt.
+func (l *tendLine) up(ctx context.Context, sp *spine.Spine) io.Reader {
+	pr, pw := io.Pipe()
+	go func() {
+		sc := bufio.NewScanner(l.conn)
+		sc.Buffer(make([]byte, 64<<10), 16<<20)
+		for sc.Scan() {
+			var m struct {
+				Proof *struct {
+					Call string `json:"call"`
+					Sig  []byte `json:"sig"`
+				} `json:"proof"`
+				Word *struct {
+					Call string `json:"call"`
+					Yes  bool   `json:"yes"`
+				} `json:"word"`
+			}
+			if json.Unmarshal(sc.Bytes(), &m) == nil && (m.Proof != nil || m.Word != nil) {
+				var rc contracts.Receipt
+				var err error
+				if m.Proof != nil {
+					hold := l.holdOf(m.Proof.Call)
+					rc, err = sp.ProofThrough(ctx, hold, "tend", contracts.Proof{Hold: hold, Sig: m.Proof.Sig})
+				} else {
+					rc, err = sp.WordThrough(ctx, l.holdOf(m.Word.Call), "tend", m.Word.Yes)
+				}
+				if err != nil {
+					fmt.Println("== tend's answer to a hold was not taken:", err)
+					continue
+				}
+				fmt.Printf("\nPROVED %s through tend -> %s %s\n", rc.Call.ID, rc.Outcome, rc.Said)
+				b, _ := json.Marshal(contracts.Message{Receipt: &rc})
+				l.Write(append(b, '\n'))
+				continue
+			}
+			pw.Write(append(append([]byte{}, sc.Bytes()...), '\n'))
+		}
+		pw.Close()
+	}()
+	return pr
+}
+
+func (l *tendLine) holdOf(call string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.holds[call]
 }
 
 func (l *tendLine) asked(id string) {
@@ -59,6 +115,12 @@ func (l *tendLine) Write(b []byte) (int, error) {
 // "challenge"}}. The declaration's digest and challenge are the spine's
 // when its form lands; until then the call and why it is held go.
 func (l *tendLine) held(r keeper.Receipt, flight string) {
+	l.mu.Lock()
+	if l.holds == nil {
+		l.holds = map[string]string{}
+	}
+	l.holds[r.Call.ID] = r.HeldAs
+	l.mu.Unlock()
 	h := map[string]any{"call": r.Call.ID, "flight": flight, "hold": r.HeldAs, "why": r.HeldWhy,
 		"act": r.Call.Act, "args": r.Call.Args}
 	if d := r.Declaration; d != nil {

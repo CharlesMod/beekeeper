@@ -531,7 +531,7 @@ func run(c conf) (int, error) {
 		defer line.answered.Wait() // an outside act is answered before she ends
 		// Calls up the line are the spine's to gate and answer (Calls): each
 		// is from the door, and its one receipt goes back with its id.
-		lp, err := sp.PlugLinesWith(ctx, conn, line, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
+		lp, err := sp.PlugLinesWith(ctx, line.up(ctx, sp), line, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
 			switch {
 			case m.Reading != nil:
 				qmu.Lock()
