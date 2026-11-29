@@ -634,7 +634,10 @@ func run(c conf) (int, error) {
 	} else {
 		eng = engine.NewEasy(c.Engine, c.Token)
 	}
-	prof := engine.Profile{Name: bee.Name, Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}
+	// Two slots when the engine can give them: her steward keeps slot 0 and
+	// her reader and warden slot 1, so neither lays over the other's
+	// cached window; with one, all of hers share it.
+	prof := engine.Profile{Name: bee.Name, Slots: 2, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}
 	if c.Model != "" {
 		prof.Prefer, prof.CanUse = []string{c.Model}, []string{c.Model}
 	}
@@ -646,7 +649,11 @@ func run(c conf) (int, error) {
 			return Fell, fmt.Errorf("attach: %w", err)
 		}
 	} else {
-		fmt.Printf("== the engine gave a share: context %d, model %s\n", share.Context, share.Model)
+		fmt.Printf("== the engine gave a share: %d slot(s), context %d, model %s\n", share.Slots, share.Context, share.Model)
+	}
+	oneSlot := 0 // her reader's and her warden's slot
+	if share.Slots >= 2 {
+		oneSlot = 1
 	}
 
 	// --- what happens when the world speaks ---
@@ -871,7 +878,7 @@ func run(c conf) (int, error) {
 		},
 		OnAway: func(a *engine.Away) { fmt.Println("      [fact] the mind is away:", a.Error()) }}
 	if warden != nil && card.WardenModel {
-		w, _, err := wire.LoadWarden(moduleRoot(bee.Dir), &keeper.One{Mind: mind, Slot: 0, Settings: set}, nil)
+		w, _, err := wire.LoadWarden(moduleRoot(bee.Dir), &keeper.One{Mind: mind, Slot: oneSlot, Settings: set}, nil)
 		if err != nil {
 			return Fell, err
 		}
@@ -907,7 +914,7 @@ func run(c conf) (int, error) {
 	for _, j := range judges {
 		fmt.Printf("== her judge: %s\n", j.name)
 	}
-	judgeOne := &keeper.One{Mind: mind, Slot: 0, Settings: set}
+	judgeOne := &keeper.One{Mind: mind, Slot: oneSlot, Settings: set}
 	judgedOnce := map[string]bool{}
 	st := &keeper.Steward{Mind: mind,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},

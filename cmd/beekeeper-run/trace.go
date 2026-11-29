@@ -4,7 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
+	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 
@@ -301,7 +303,18 @@ type traced struct {
 	window bool
 }
 
+// callsN numbers the requests kept under $BEEKEEPER_CALLS, one file each,
+// to see what a window lays byte for byte.
+var callsN int
+
 func (e traced) Chat(ctx context.Context, q engine.Request, onDelta func(string)) (engine.Reply, error) {
+	if d := os.Getenv("BEEKEEPER_CALLS"); d != "" {
+		callsN++
+		if b, err := json.MarshalIndent(q, "", " "); err == nil {
+			_ = os.MkdirAll(d, 0o755)
+			_ = os.WriteFile(filepath.Join(d, fmt.Sprintf("%d-%03d.json", os.Getpid(), callsN)), b, 0o644)
+		}
+	}
 	last := q.Messages[len(q.Messages)-1].Content
 	lines := strings.Split(strings.TrimSpace(last), "\n")
 	asked := lines[len(lines)-1]
