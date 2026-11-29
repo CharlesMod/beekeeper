@@ -58,16 +58,23 @@ const (
 
 // Messages lays the window as chat messages.
 func (w *Window) Messages() []engine.Message {
-	sys := w.Top
-	if w.Middle != "" {
-		sys += "\n\n" + w.Middle
-	}
-	out := []engine.Message{{Role: "system", Content: sys}}
-	last := -1
+	// The system message is the top band alone, byte for byte the same for
+	// every item and every flight of a role, so the engine keeps it cached
+	// (a model with a sliding window, like Gemma 4, can reuse a cached
+	// front only up to where two prompts first differ). The middle band, the
+	// item's own, opens the first user message instead.
+	out := []engine.Message{{Role: "system", Content: w.Top}}
+	last, first := -1, -1
 	for i, t := range w.Turns {
 		if t.Role == "user" {
 			last = i
+			if first < 0 {
+				first = i
+			}
 		}
+	}
+	if first < 0 && w.Middle != "" {
+		out = append(out, engine.Message{Role: "user", Content: w.Middle})
 	}
 	var results []string // results waiting to be laid in one user message
 	lay := func() {
@@ -88,6 +95,9 @@ func (w *Window) Messages() []engine.Message {
 				c = t.Extra + "\n\n" + t.Text
 			case i != last && t.Stale != "":
 				c = t.Stale + "\n\n" + t.Text
+			}
+			if i == first && w.Middle != "" {
+				c = w.Middle + "\n\n" + c
 			}
 			out = append(out, engine.Message{Role: "user", Content: c})
 		case "assistant":
