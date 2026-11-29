@@ -19,7 +19,7 @@ import (
 
 // work takes items, at a step boundary each, and works each until code ends
 // it, until the agenda has nothing to do, the mind is away, or the bound.
-func work(ctx context.Context, st *keeper.Steward, most int, over func() bool) (away bool) {
+func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, hold func(context.CancelFunc)) (still bool) {
 	for n := 0; n < most && ctx.Err() == nil && !over(); n++ {
 		it, err := st.Agenda.Next()
 		if err != nil {
@@ -28,9 +28,17 @@ func work(ctx context.Context, st *keeper.Steward, most int, over func() bool) (
 		}
 		if it.Kind == "rest" {
 			fmt.Printf("\nREST  %s: the mind is not asked\n", it.Says)
+			return true
+		}
+		ictx, cancel := context.WithCancel(ctx)
+		hold(cancel)
+		end, err := st.WorkItem(ictx, it)
+		setDown := ictx.Err() != nil && ctx.Err() == nil
+		cancel()
+		if setDown {
+			fmt.Printf("ENDED %s after %d step(s): set down, an act of it is held for the owner's word\n", it.ID, end.Steps)
 			return false
 		}
-		end, err := st.WorkItem(ctx, it)
 		if err != nil {
 			fmt.Println("      the steward:", err)
 			return false
@@ -96,11 +104,12 @@ func (m memory) Note(text string, _ []keeper.Field) (string, error) {
 type hands struct {
 	sp      *spine.Spine
 	t       *tally
-	lists   map[string]bool          // "verb.arg" declared a list
-	after   func(keeper.Receipt)     // what the runner does on a receipt, before the store takes it
-	becomes func(contracts.Reading)  // a receipt that is also a reading: said after the store takes it
-	record  func(string)             // the receipt, to memory's record
-	asked   func(goal string) string // the door whose words asked for the goal's order, if a person's
+	lists   map[string]bool                                                        // "verb.arg" declared a list
+	after   func(keeper.Receipt)                                                   // what the runner does on a receipt, before the store takes it
+	becomes func(contracts.Reading)                                                // a receipt that is also a reading: said after the store takes it
+	record  func(string)                                                           // the receipt, to memory's record
+	asked   func(goal string) string                                               // the door whose words asked for the goal's order, if a person's
+	owner   func(ctx context.Context, hold, what string) (contracts.Receipt, bool) // the owner at a terminal, if one is there
 }
 
 func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
@@ -127,6 +136,11 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		}
 	}
 	rc := h.sp.Act(ctx, call)
+	if rc.Outcome == contracts.Held && h.owner != nil {
+		if w, ok := h.owner(ctx, rc.HeldAs, fmt.Sprintf("%s %s", c.Act, args)); ok {
+			rc = w
+		}
+	}
 	r := wire.FromReceipt(rc)
 	if rc.Becomes != nil && h.becomes != nil {
 		h.becomes(*rc.Becomes)

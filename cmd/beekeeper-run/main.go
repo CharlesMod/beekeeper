@@ -321,6 +321,10 @@ func run(c conf) (int, error) {
 		fmt.Printf("== her grant %s: acts %s; reach %v\n", g.Flight, strings.Join(verbs, " "), card.Reach)
 	}
 	sp := spine.New(&card, nil, nil)
+	// Her holds outlive a restart, in her flight's folder.
+	if err := sp.KeepHolds(filepath.Join(c.State, "holds.jsonl")); err != nil {
+		return Fell, fmt.Errorf("her holds: %w", err)
+	}
 
 	// --- what the world says, queued for the store at a step boundary ---
 	var qmu sync.Mutex
@@ -430,8 +434,8 @@ func run(c conf) (int, error) {
 		}
 	}()
 	for _, a := range bee.Adapters {
-		if a.Body == nil {
-			continue
+		if a.Body == nil || len(c.Bodies) > 0 {
+			continue // -body, when given, starts her bodies in place of body.json
 		}
 		var argv []string
 		var dir string
@@ -532,6 +536,7 @@ func run(c conf) (int, error) {
 	verdictSeq := 0
 	status := statuses(store)
 	wakes := 0
+	mine := "" // her one task, the order her flight ends with
 	route := func(ev contracts.Event) {
 		t.wakes++
 		wakes++
@@ -555,20 +560,18 @@ func run(c conf) (int, error) {
 				}
 			}
 		}
-		for _, a := range world.Asks {
-			if a.Reading == ev.Reading.Name {
-				fmt.Println("      an ask of her world: the store raises it as an order")
-				return
-			}
-		}
-		// A wake no goal covers is an ask with no person behind it: the
-		// store takes it at its door for that (Woken), tracked like an order.
-		id, err := store.Woken(ev.Rule, fmt.Sprintf("%s: %s %s", ev.Rule, thing, clip(string(says), 200)))
+		// A wake no goal covers is an ask: the world's own order when her
+		// world's orders or asks name the reading (the wake only wakes), or
+		// one raised by the rule, with no person behind it (WokenFor).
+		id, err := store.WokenFor(ev.Rule, ev.Reading.Name, fmt.Sprintf("%s: %s %s", ev.Rule, thing, clip(string(says), 200)))
 		if err != nil {
 			fmt.Println("      the store did not take it:", err)
 			return
 		}
-		fmt.Printf("      no goal covers it: the store takes it as an ask, order %s, raised by the wake rule\n", id)
+		fmt.Printf("      no goal covers it: order %s\n", id)
+		if mine == "" {
+			mine = id // nobody asked at her start: this is her one task
+		}
 	}
 	apply := func() {
 		qmu.Lock()
@@ -632,7 +635,18 @@ func run(c conf) (int, error) {
 
 	// What the runner does on a receipt of hers, before the store takes it:
 	// a sense told receipts is told, and a run is said as a command.
+	var heldNow string                // a hold waiting for the owner's word, if any
+	var cancelItem context.CancelFunc // sets the item in hand down
 	after := func(r keeper.Receipt) {
+		if r.Outcome == string(contracts.Held) {
+			args, _ := json.Marshal(r.Call.Args)
+			fmt.Printf("HELD  %s %s as %s: it waits for the owner's word\n", r.Call.Act, args, r.HeldAs)
+			heldNow = r.HeldAs
+			if cancelItem != nil {
+				cancelItem() // nobody to give the word: the item is set down, held
+			}
+			return
+		}
 		rc := wire.ToReceipt(r, bee.Name)
 		worked := rc.Outcome == contracts.Ran || rc.Outcome == contracts.AlreadySo || rc.Outcome == contracts.Failed
 		if !worked {
@@ -755,7 +769,7 @@ func run(c conf) (int, error) {
 	}
 	st := &keeper.Steward{Mind: mind,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
-		Hands: hands{sp: sp, t: t, lists: lists, after: after,
+		Hands: hands{sp: sp, t: t, lists: lists, after: after, owner: ownerAtTerminal(sp),
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
 			record:  func(s string) { mem.Record("spine", "receipt", s) },
 			asked: func(goal string) string {
@@ -854,7 +868,14 @@ func run(c conf) (int, error) {
 	}()
 
 	// --- what she was asked ---
-	asked, by, door, woken, mine := c.Order, "keeper", "typed:keeper", false, ""
+	asked, by, door := c.Order, "keeper", "typed:keeper"
+	if asked == "-" { // the keeper's words on standard input
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return Fell, fmt.Errorf("the keeper's words: %w", err)
+		}
+		asked = strings.TrimSpace(string(b))
+	}
 	rec := filepath.Join(c.State, "record.json") // tend's record of the flight
 	if _, err := os.Stat(rec); err != nil {
 		rec = filepath.Join(c.State, "flight.json") // its first name
@@ -865,7 +886,7 @@ func run(c conf) (int, error) {
 		if rec.Asked != "" {
 			asked, by, door = rec.Asked, "tend", "tend"
 			if rec.By != "" {
-				by, woken = rec.By, true // a woken flight ends with the one task she was woken for
+				by = rec.By // woken by another frame: her task is the one she was woken for
 			}
 		}
 	}
@@ -884,6 +905,11 @@ func run(c conf) (int, error) {
 				// Her world takes orders as a happening: the runner is the door
 				// that says it, and the store raises the order from it.
 				o := world.Orders[0]
+				for _, x := range world.Orders {
+					if x.Reading == "keeper.order" {
+						o = x
+					}
+				}
 				r := contracts.Reading{Name: o.Reading, Kind: contracts.Happening, At: time.Now(),
 					Says:  map[string]any{o.Words: asked, o.By: by},
 					Known: contracts.Known{By: "door", How: contracts.Told, Route: door}}
@@ -904,9 +930,7 @@ func run(c conf) (int, error) {
 	for _, o := range store.Board().Orders {
 		if o.Words == asked && asked != "" {
 			doors[o.ID] = door
-			if woken {
-				mine = o.ID
-			}
+			mine = o.ID // her one task: the flight ends when it is over
 		}
 	}
 	if len(card.Wakes) == 0 {
@@ -926,14 +950,19 @@ func run(c conf) (int, error) {
 		}
 		if wakes > 0 {
 			wakes = 0
-			if away := work(ctx, st, c.Items, func() bool { return mine != "" && orderOver(store, mine) }); away {
-				wakes = 0 // what woke during it waits for the next wake
-				moversMu.Lock()
-				m := movers
-				moversMu.Unlock()
-				if m == 0 {
-					break
-				}
+			work(ctx, st, c.Items, func() bool { return mine != "" && orderOver(store, mine) },
+				func(cancel context.CancelFunc) { cancelItem = cancel })
+			if heldNow != "" {
+				fmt.Printf("== %s is held for the owner's word, and nobody is here to give it: she waits\n", heldNow)
+				break
+			}
+			apply()
+			if wakes == 0 {
+				// She worked what woke her and nothing new woke her while she
+				// did: what is still owed waits for an event, and she rests
+				// (tend rouses her with it). A body's stream still open is no
+				// reason to stay.
+				break
 			}
 			continue
 		}
@@ -952,16 +981,18 @@ func run(c conf) (int, error) {
 	apply()
 	account(store, t)
 	if mine != "" {
-		for _, o := range store.Board().Orders {
-			if o.ID == mine && o.State == "done" {
-				fmt.Printf("== LANDED (%d): the task she was woken for is done: %s\n", Landed, o.Why)
-				return Landed, nil
-			}
-			if o.ID == mine && o.State == "blocked" {
-				fmt.Printf("== FELL (%d): the task she was woken for is blocked: %s\n", Fell, o.Why)
+		if e := store.Ended(mine); e.Over {
+			if e.State == "blocked" {
+				fmt.Printf("== FELL (%d): her task %s is blocked: %s\n", Fell, mine, e.Why)
 				return Fell, nil
 			}
+			fmt.Printf("== LANDED (%d): her task %s is over: %s\n", Landed, mine, e.Why)
+			return Landed, nil
 		}
+	}
+	if heldNow != "" {
+		fmt.Printf("== RESTS (%d): %s waits in %s for the owner's word\n", Rests, heldNow, filepath.Join(c.State, "holds.jsonl"))
+		return Rests, nil
 	}
 	if owed := owedNow(store); len(owed) > 0 {
 		code = Rests
@@ -973,14 +1004,7 @@ func run(c conf) (int, error) {
 }
 
 // orderOver says whether an order is done or blocked.
-func orderOver(s *cc.Store, id string) bool {
-	for _, o := range s.Board().Orders {
-		if o.ID == id {
-			return o.State == "done" || o.State == "blocked"
-		}
-	}
-	return false
-}
+func orderOver(s *cc.Store, id string) bool { return s.Ended(id).Over }
 
 // owedNow is what is still owed: an open order, or an objective or idle goal
 // open and neither stalled nor dropped.
@@ -998,6 +1022,27 @@ func owedNow(s *cc.Store) []string {
 		}
 	}
 	return out
+}
+
+// ownerAtTerminal is the owner's word through the door "typed:keeper" when
+// the person at a terminal started the run; nil when nobody is there.
+func ownerAtTerminal(sp *spine.Spine) func(ctx context.Context, hold, what string) (contracts.Receipt, bool) {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return nil
+	}
+	in := bufio.NewReader(os.Stdin)
+	return func(ctx context.Context, hold, what string) (contracts.Receipt, bool) {
+		fmt.Printf("[held] %s (%s). Run it? [y/N] ", what, hold)
+		line, _ := in.ReadString('\n')
+		yes := strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "y")
+		rc, err := sp.WordThrough(ctx, hold, "typed:keeper", yes)
+		if err != nil {
+			fmt.Println("      the word was not taken:", err)
+			return rc, false
+		}
+		return rc, true
+	}
 }
 
 type writerFunc func([]byte) (int, error)
