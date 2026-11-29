@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
@@ -75,12 +76,58 @@ type agenda struct {
 	apply func()
 }
 
+// forChecks keeps, by call id, the facts of a receipt that are for the
+// store's checks and never for a window: ganglia's "printed" (everything a
+// command printed; "output" is what a mind sees) and the arguments as the
+// gate took them ("args"). The hands take them out before the steward lays
+// the receipt; the agenda puts them back for the store.
+var forChecks = struct {
+	sync.Mutex
+	m map[string]map[string]any
+}{m: map[string]map[string]any{}}
+
+var checksOnly = []string{"printed", "args"}
+
+func withhold(rc *contracts.Receipt) {
+	kept := map[string]any{}
+	facts := map[string]any{}
+	for k, v := range rc.Facts {
+		facts[k] = v
+	}
+	for _, k := range checksOnly {
+		if v, ok := facts[k]; ok {
+			kept[k] = v
+			delete(facts, k)
+		}
+	}
+	rc.Facts = facts
+	if len(kept) > 0 {
+		forChecks.Lock()
+		forChecks.m[rc.Call.ID] = kept
+		forChecks.Unlock()
+	}
+}
+
 func (a agenda) Wake() (keeper.Board, error) { a.apply(); return a.Agenda.Wake() }
 func (a agenda) Peek() keeper.Item           { a.apply(); return a.Agenda.Peek() }
 
 // Receipt hands the store the receipt first, then what the world said after
 // it, so the check runs on the next reading.
 func (a agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
+	forChecks.Lock()
+	kept := forChecks.m[r.Call.ID]
+	delete(forChecks.m, r.Call.ID)
+	forChecks.Unlock()
+	if len(kept) > 0 {
+		facts := map[string]any{}
+		for k, v := range r.Facts {
+			facts[k] = v
+		}
+		for k, v := range kept {
+			facts[k] = v
+		}
+		r.Facts = facts
+	}
 	f, err := a.Agenda.Receipt(r)
 	a.apply()
 	return f, err
@@ -181,6 +228,7 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 			rc = w
 		}
 	}
+	withhold(&rc) // what is for checks only never reaches her window
 	r := wire.FromReceipt(rc)
 	if rc.Becomes != nil && h.becomes != nil {
 		h.becomes(*rc.Becomes)

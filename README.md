@@ -124,11 +124,15 @@ Other flags: `-adapter`, `-body` (repeatable), `-bridge`, `-items`, `-results`, 
 - **Her judge.** A `judge` item goes to her own judge ask (an ask file in her adapter's folder that `keeper.LoadAsk` takes: the writer's `reader.json`, the artist's `eye.json`) through `keeper.One`, never to her steward's mind; the answer is `JudgedAs(goal, <name>, "model", ...)`. An answer that does not fit leaves the objective unchecked.
 - **The spine's doors.** `AskedFor` on the call; the card's `warden_model`; the reason shown to the owner passed to `WordThrough`; a wake's leans to `WokenFor`; `-start NAME` for a body's `starts` (the gamer's `replay`); `$STATE` in `body.json` args and env; a map argument from JSON text or `name=value, ...`; tend's line joined with `LineOptions{Calls: true}` (each call from the door, through her gate); `LetGo` for every goal of an order that is over; `Unmet` said at the start; a grant's `strictness`, never looser than her card's; `facts.args` on every receipt; the warden's prints opened.
 
+### Round five
+
+- **Sealing is tend's plumbing**, through a socket of its own in her folder once tend's README says its protocol; no act of hers goes up her line for it. Until then her memory is plain, and the run says so.
+- **For checks only:** a receipt's `printed` (everything a command printed) and `args` (the arguments as the gate took them) are taken out before the steward lays the receipt in a window, and put back for the store.
+
 ### Round four
 
 - **Her card.** `-role conversation` for a bee whose caste has `persona.json` lays it with `keeper.LoadCard` (`Conversation.Card`): the queen's Rocky, flown on the stand-in (`~/.local/share/hive03-flight/runner-4/flights/queen-talk/fly.sh`, output kept in `queen-talk-rocky.log`).
 - **The warden** reads the judge's `AskedFor`, lays with `keeper.Plain`, checks a quote with `Question.Holds`, and `Warden.Model` asks the model alone. Her steward's `AskedFor` is `Sources.Words`, all of the keeper's words in the task.
-- **Sealing under tend:** her memory is sealed by two calls up her line, `seal` and `open` (`{"place": "memory", "line": ...}`, the answer in `facts.line`), when tend's plug does both; one line is sealed and opened first, and if that fails her memory stays plain and says why. With no tend it is plain.
 - **Under tend:** nothing is read from `inbox/`, and the grant is taken as it is: a card that reaches no folder reaches none.
 
 ### The offline flights

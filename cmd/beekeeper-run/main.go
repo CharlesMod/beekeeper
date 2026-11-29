@@ -496,7 +496,6 @@ func run(c conf) (int, error) {
 	}
 
 	// --- tend's line, before her memory: tend seals it ---
-	var tendPlug contracts.Plug
 	if c.Way != "" {
 		// Her line to the Hive: tend is a plug on her spine (its first line
 		// is its plug, then readings; her "wake" goes to it), and a call it
@@ -524,7 +523,6 @@ func run(c conf) (int, error) {
 			return Fell, fmt.Errorf("plugging tend: %w", err)
 		}
 		fmt.Printf("== tend's line is up: %q plugged in\n", lp.Plug.Name)
-		tendPlug = lp.Plug
 	}
 
 	// --- ganglia's hands, under her flight's folder ---
@@ -547,12 +545,11 @@ func run(c conf) (int, error) {
 		}
 		fmt.Println("== her memory's limits:", p)
 	}
-	// Under tend her memory is sealed by tend, as two calls up her line
-	// (the key stays out of this process); with no tend it stays plain.
-	if seal := tendSealer(ctx, sp, tendPlug); seal != nil {
-		mopt.Seal = seal
-		fmt.Println("== her memory is sealed by tend, line by line")
-	}
+	// Her memory is sealed by tend through a socket of its own in her folder
+	// (host plumbing, no act of hers: neither her gate nor the spine's wire),
+	// once tend's README says that socket's protocol. Until then, and with
+	// no tend, it stays plain.
+	fmt.Println("== her memory is plain: no seal socket from tend (its protocol is not written down yet)")
 	mem, err := mb.Open(filepath.Join(c.State, "memory"), mopt)
 	if err != nil {
 		return Fell, err
