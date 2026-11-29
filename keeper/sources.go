@@ -258,6 +258,10 @@ func resultText(c Call, body string) string {
 	for _, v := range c.Args {
 		if t := textOf(v); len(strings.TrimSpace(t)) >= 4 {
 			body = strings.ReplaceAll(body, t, "")
+			// a folder asked with a trailing slash comes back named without it
+			if u := strings.TrimRight(t, "/"); u != t && len(u) >= 4 {
+				body = strings.ReplaceAll(body, u, "")
+			}
 		}
 	}
 	return body
