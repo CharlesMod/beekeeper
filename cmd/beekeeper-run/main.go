@@ -433,6 +433,10 @@ func run(c conf) (code int, err error) {
 	} else if card.KeeperKey != nil {
 		fmt.Printf("== the keeper's key in use: %s key from bee.json's keeper_key\n", card.KeeperKey.Kind)
 	}
+	// What the keeper approved beside her folder (named.json) is checked
+	// against the key his approval was signed with: bee.json's, or tend's,
+	// never the stand-in phone's fresh one.
+	keyCard := card
 	if c.StandInPhone {
 		phone = spine.StandIn(&card) // a fresh stand-in key on her card, before her spine
 		fmt.Println("== a STAND-IN fingerprint device proves her fingerprint holds: not a phone, never the keeper's")
@@ -656,7 +660,7 @@ func run(c conf) (code int, err error) {
 		// Each file stands only under the keeper's approval, beside it and
 		// checked with her card's key: a changed or unapproved one is refused,
 		// and her other hands plug as ever.
-		cs, err := named.LoadFor(p, &card)
+		cs, err := named.LoadFor(p, &keyCard)
 		if err != nil {
 			fmt.Printf("== named commands refused: %v\n", err)
 			continue
