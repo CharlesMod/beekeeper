@@ -31,8 +31,9 @@ type tendLine struct {
 	pending  map[string]bool
 	holds    map[string]string // a held call's id -> its hold, for a proof or word tend brings back
 	// proved carries each receipt of a hold tend answered, for her run to
-	// take up where it waits; closed when tend's line ends.
+	// take up where it waits.
 	proved chan contracts.Receipt
+	done   chan struct{} // closed when tend's line ends
 }
 
 // up is her line as the spine reads it, less what tend hands the runner:
@@ -45,43 +46,52 @@ func (l *tendLine) up(ctx context.Context, sp *spine.Spine) io.Reader {
 		sc.Buffer(make([]byte, 64<<10), 16<<20)
 		for sc.Scan() {
 			var m struct {
-				Proof *struct {
-					Call string `json:"call"`
-					Sig  []byte `json:"sig"`
-				} `json:"proof"`
-				Word *struct {
-					Call string `json:"call"`
-					Yes  bool   `json:"yes"`
-				} `json:"word"`
+				Proof *proofUp `json:"proof"`
+				Word  *wordUp  `json:"word"`
 			}
 			if json.Unmarshal(sc.Bytes(), &m) == nil && (m.Proof != nil || m.Word != nil) {
-				var rc contracts.Receipt
-				var err error
-				if m.Proof != nil {
-					hold := l.holdOf(m.Proof.Call)
-					rc, err = sp.ProofThrough(ctx, hold, "tend", contracts.Proof{Hold: hold, Sig: m.Proof.Sig})
-				} else {
-					rc, err = sp.WordThrough(ctx, l.holdOf(m.Word.Call), "tend", m.Word.Yes)
-				}
-				if err != nil {
-					fmt.Println("== tend's answer to a hold was not taken:", err)
-					continue
-				}
-				fmt.Printf("\nPROVED %s through tend -> %s %s\n", rc.Call.ID, rc.Outcome, rc.Said)
-				b, _ := json.Marshal(contracts.Message{Receipt: &rc})
-				l.Write(append(b, '\n'))
-				select {
-				case l.proved <- rc:
-				default:
-				}
+				// Its own goroutine: the held act it runs may be done by tend's
+				// plug on this same line, whose receipt this reader must read.
+				go l.answer(ctx, sp, m.Proof, m.Word)
 				continue
 			}
 			pw.Write(append(append([]byte{}, sc.Bytes()...), '\n'))
 		}
 		pw.Close()
-		close(l.proved)
+		close(l.done)
 	}()
 	return pr
+}
+
+type proofUp = struct {
+	Call string `json:"call"`
+	Sig  []byte `json:"sig"`
+}
+
+type wordUp = struct {
+	Call string `json:"call"`
+	Yes  bool   `json:"yes"`
+}
+
+// answer takes tend's proof or word for a held call through her spine, and
+// says its receipt down the line and to her run.
+func (l *tendLine) answer(ctx context.Context, sp *spine.Spine, proof *proofUp, word *wordUp) {
+	var rc contracts.Receipt
+	var err error
+	if proof != nil {
+		hold := l.holdOf(proof.Call)
+		rc, err = sp.ProofThrough(ctx, hold, "tend", contracts.Proof{Hold: hold, Sig: proof.Sig})
+	} else {
+		rc, err = sp.WordThrough(ctx, l.holdOf(word.Call), "tend", word.Yes)
+	}
+	if err != nil {
+		fmt.Println("== tend's answer to a hold was not taken:", err)
+		return
+	}
+	fmt.Printf("\nPROVED %s through tend -> %s %s\n", rc.Call.ID, rc.Outcome, rc.Said)
+	b, _ := json.Marshal(contracts.Message{Receipt: &rc})
+	l.Write(append(b, '\n'))
+	l.proved <- rc // buffered: her run takes it when it waits, or after
 }
 
 // restore fills the call -> hold map from the holds the spine kept (hold id

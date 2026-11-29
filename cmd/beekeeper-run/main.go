@@ -552,7 +552,7 @@ func run(c conf) (int, error) {
 		if err != nil {
 			return Fell, fmt.Errorf("tend's line: %w", err)
 		}
-		line := &tendLine{conn: conn, proved: make(chan contracts.Receipt, 8)}
+		line := &tendLine{conn: conn, proved: make(chan contracts.Receipt, 8), done: make(chan struct{})}
 		// Holds kept before a rest are provable again: tend names a hold by
 		// its call's id, and KeepHolds has already put them back in the spine.
 		if n := line.restore(sp.Waiting()); n > 0 {
@@ -1210,6 +1210,7 @@ func run(c conf) (int, error) {
 						wakes++
 						continue
 					}
+				case <-tend.done:
 				case <-ctx.Done():
 				}
 			}
