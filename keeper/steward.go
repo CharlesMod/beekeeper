@@ -314,6 +314,23 @@ func (s *Steward) checkSays(lead string) string {
 	return lead + "; one of: " + strings.Join(ls, "; ") + ". Its params go in params, by these names"
 }
 
+// checkName reads a check named with its own signature, "file_holds(path,
+// text)", as its name, when the name before "(" is on the world's list;
+// anything else is left as it was given.
+func (s *Steward) checkName(c string) string {
+	n, _, ok := strings.Cut(c, "(")
+	if !ok {
+		return c
+	}
+	n = strings.TrimSpace(n)
+	for _, k := range s.Checks {
+		if k.Name == n {
+			return n
+		}
+	}
+	return c
+}
+
 // checkLines puts each valid check's params and words in a check refusal.
 func (s *Steward) checkLines(r *Refusal) *Refusal {
 	if r == nil || r.Rule != "check" || len(s.Checks) == 0 {
@@ -324,6 +341,9 @@ func (s *Steward) checkLines(r *Refusal) *Refusal {
 		by[c.Name] = c
 	}
 	x := *r
+	if strings.Contains(r.Why, "is not on this world's list") {
+		x.Lifts += " (name only, e.g. " + s.Checks[0].Name + "; params separately)"
+	}
 	x.Valid = nil
 	for _, v := range r.Valid {
 		if c, ok := by[v]; ok {
@@ -508,7 +528,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		s.record = append(s.record, "note -> kept on the pad")
 		return t, false, false
 	case "propose":
-		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: str(p.Args["check"], ""),
+		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: s.checkName(str(p.Args["check"], "")),
 			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
 		if r := s.settledBy(pr); r != nil {
 			return refuse("propose", r)
@@ -529,7 +549,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		rv.NoChange, _ = p.Args["no_change"].(bool)
 		adds, _ := p.Args["add"].([]map[string]any)
 		for _, a := range adds {
-			add := Proposal{Kind: "objective", Says: str(a["says"], ""), Check: str(a["check"], ""), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], "")), Judge: str(a["judge"], "")}
+			add := Proposal{Kind: "objective", Says: str(a["says"], ""), Check: s.checkName(str(a["check"], "")), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], "")), Judge: str(a["judge"], "")}
 			if r := s.settledBy(add); r != nil {
 				return refuse("review", r)
 			}
@@ -638,10 +658,16 @@ func str(v any, def string) string {
 
 func kv(s string) map[string]string {
 	out := map[string]string{}
+	last := ""
 	for _, part := range strings.Split(s, ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok {
-			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		switch {
+		case ok && !strings.Contains(strings.TrimSpace(k), " "):
+			last = strings.TrimSpace(k)
+			out[last] = strings.TrimSpace(v)
+		case last != "":
+			// a comma inside a value: "text=bins, then milk"
+			out[last] += "," + part
 		}
 	}
 	if len(out) == 0 {
