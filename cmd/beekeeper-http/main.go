@@ -26,6 +26,10 @@ import (
 	"github.com/CharlesMod/beekeeper/wire"
 )
 
+// held is an act held for the owner's word: the thread whose act it is,
+// and the reason the gate gave, which the owner's route shows.
+type held struct{ thread, why string }
+
 type thread struct {
 	mu sync.Mutex // one Say at a time
 	c  *keeper.Conversation
@@ -36,7 +40,7 @@ type server struct {
 	gate    *wire.Gate
 	spine   *spine.Spine
 	set     keeper.Settings
-	holds   map[string]string // hold id -> the thread whose act it is
+	holds   map[string]held // by hold id
 	acts    []keeper.Act
 	memory  keeper.Memory
 	dir     string
@@ -116,7 +120,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		fmt.Fprintf(os.Stderr, "[engine] context %d, model %s: %s\n", share.Context, share.Model, share.Why)
 	}
 
-	s := &server{dir: dir, threads: map[string]*thread{}, set: set, holds: map[string]string{}}
+	s := &server{dir: dir, threads: map[string]*thread{}, set: set, holds: map[string]held{}}
 	s.mind = &keeper.Mind{Engine: eng,
 		OnCall: func(r keeper.CallReport) { fmt.Fprintln(os.Stderr, r.String()) },
 		OnAway: func(a *engine.Away) { fmt.Fprintln(os.Stderr, "[away]", a.Error()) },
@@ -132,6 +136,9 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		if err != nil {
 			return err
 		}
+		// The owner's route (loopback, /owner/holds) is her own door; a
+		// thread's words come through "http", which is not.
+		card.Owner = &spine.OwnerRule{Name: "keeper", Doors: []string{"http:owner"}}
 		sp := spine.New(card, nil, nil)
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
@@ -199,6 +206,9 @@ func (s *server) open(name string) (*thread, error) {
 		// The HTTP door does not know who is at the other end: its words come
 		// through "http", and the card's owner rule says whose they are.
 		Door: "http", Speaker: "http:" + name}
+	if s.spine != nil {
+		c.Owner = func(door string) bool { by, _ := s.spine.Owner(door); return by.Owner }
+	}
 	if s.gate != nil {
 		c.Hands = holding{s, name}
 	}
@@ -369,15 +379,17 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	r := h.s.gate.Act(ctx, c)
 	if r.Outcome == "held" && r.HeldAs != "" {
 		h.s.mu.Lock()
-		h.s.holds[r.HeldAs] = h.name
+		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy}
 		h.s.mu.Unlock()
-		fmt.Fprintf(os.Stderr, "[held] %s for thread %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true}\n", r.HeldAs, h.name, r.HeldAs)
+		fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true, \"saw\": <its held_why>}\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs)
 	}
 	return r
 }
 
-// owner is the owner's route: GET lists the acts held, POST {"id", "yes"}
-// answers one. It answers only on loopback, and only a JSON body, so a page
+// owner is the owner's route, the door "http:owner": GET lists the acts
+// held, each with its held_why; POST {"id", "yes", "saw"} answers one,
+// saw being the held_why she was shown (a yes is remembered only for that
+// very reason; without saw it runs once and is not remembered). It answers only on loopback, and only a JSON body, so a page
 // in a browser cannot post to it without a preflight this door never
 // grants. This is the simplest thing that lets the owner answer, not a
 // design for trust: whoever can reach loopback is the owner here.
@@ -394,7 +406,13 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet:
-		json.NewEncoder(w).Encode(s.gate.Waiting())
+		out := map[string]map[string]string{}
+		s.mu.Lock()
+		for id, act := range s.gate.Waiting() {
+			out[id] = map[string]string{"act": act, "held_why": s.holds[id].why}
+		}
+		s.mu.Unlock()
+		json.NewEncoder(w).Encode(out)
 	case http.MethodPost:
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 			http.Error(w, "send JSON: {\"id\": \"hold-1\", \"yes\": true}", http.StatusUnsupportedMediaType)
@@ -403,18 +421,24 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 		var a struct {
 			ID  string `json:"id"`
 			Yes bool   `json:"yes"`
+			Saw string `json:"saw"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.ID == "" {
 			http.Error(w, "send JSON: {\"id\": \"hold-1\", \"yes\": true}", http.StatusBadRequest)
 			return
 		}
-		rc, err := s.gate.Word(r.Context(), a.ID, a.Yes)
+		var saw []string
+		if a.Saw != "" {
+			saw = []string{a.Saw}
+		}
+		sr, err := s.spine.WordThrough(r.Context(), a.ID, "http:owner", a.Yes, saw...)
+		rc := wire.FromReceipt(sr)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		s.mu.Lock()
-		t := s.threads[s.holds[a.ID]]
+		t := s.threads[s.holds[a.ID].thread]
 		delete(s.holds, a.ID)
 		s.mu.Unlock()
 		word := map[bool]string{true: "yes", false: "no"}[a.Yes]

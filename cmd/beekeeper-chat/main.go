@@ -95,11 +95,14 @@ func (o owner) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	case <-ctx.Done():
 		fmt.Println()
 	}
-	w, err := o.gate.Word(ctx, r.HeldAs, yes)
+	// The word comes through the owner's own door, with the reason she
+	// was shown: the spine remembers a yes only for that very reason.
+	rc, err := o.gate.Spine.WordThrough(ctx, r.HeldAs, "typed:keeper", yes, r.HeldWhy)
 	if err != nil {
 		fmt.Println("[held] the word could not be given:", err)
 		return r
 	}
+	w := wire.FromReceipt(rc)
 	fmt.Printf("[held] %s: %s -> %s\n", r.HeldAs, map[bool]string{true: "yes", false: "no"}[yes], w.Outcome)
 	return w
 }
@@ -165,6 +168,8 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		if err != nil {
 			return err
 		}
+		// The terminal is the owner's own door: a word through it is hers.
+		card.Owner = &spine.OwnerRule{Name: "keeper", Doors: []string{"typed:keeper"}}
 		sp := spine.New(card, nil, nil)
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
@@ -179,6 +184,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		c.Hands = owner{gate: wire.Gate{Spine: sp}, lines: lines}
 		said = sp
 		c.Acts = wire.SystemActs()
+		c.Owner = func(door string) bool { by, _ := sp.Owner(door); return by.Owner }
 	}
 	// The person at the keyboard is the keeper: her words come through the
 	// door "typed:keeper", on every call (Call.Asked) and as an order.

@@ -54,6 +54,46 @@ type Question struct {
 	Shape    json.RawMessage  // the JSON schema the answer must fit
 }
 
+// Holds says whether words are found, exactly, in what the question gave:
+// the keeper's words or any datum's text, as written or as JSON writes
+// them (a datum laid as JSON has its quotes and newlines escaped). An asker
+// that needs an answer to quote the question (the warden's hold or refuse)
+// reads it with this. Empty words are never found.
+func (q Question) Holds(words string) bool {
+	if words == "" {
+		return false
+	}
+	as := []string{words}
+	if j := Plain(words); len(j) > 2 && j[1:len(j)-1] != words {
+		as = append(as, j[1:len(j)-1])
+	}
+	texts := []string{q.Words}
+	for _, d := range q.Data {
+		texts = append(texts, d.Text)
+	}
+	for _, t := range texts {
+		for _, w := range as {
+			if strings.Contains(t, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Plain is v as indented JSON with nothing escaped for HTML: a page's "<"
+// and "&" stay as they were, so words quoted from it are found (Holds).
+func Plain(v any) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fmt.Sprint(v)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
 // Unfit is an answer that came but does not fit: not JSON, not the shape,
 // broken, or cut off. The asker reads it as it must (the warden: a hold).
 type Unfit struct {

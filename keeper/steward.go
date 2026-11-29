@@ -299,6 +299,7 @@ func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 	// Sources: the board and the item are the world's, as code computed
 	// them; the record and the results, what the hands gave.
 	s.Sources.Reset()
+	s.Sources.Run = s.Settings.SourceRun
 	s.Sources.Read("recall", w.Middle)
 	s.Sources.Read("board", b.Text)
 	s.Sources.Read("agenda", it.Says)

@@ -243,12 +243,19 @@ type Settings struct {
 	// for chat templates that refuse a native call with no tool message
 	// after it. Off by default; which is better is to be measured.
 	CallsAsText bool
+	// SourceRun is how many characters of an argument, found word for word
+	// in what a hand read this item, make the argument that source's and not
+	// the model's (Call.Sources). Shorter finds more copies of a page, and
+	// names more of the bee's own words as read text; longer lets a planted
+	// order copied in pieces shorter than the run pass as the model's own.
+	// 0 is 32.
+	SourceRun int
 }
 
 // Defaults are first guesses, to be replaced by measurement.
 func Defaults() Settings {
 	return Settings{ReplyTokens: 768, High: 0.75, Low: 0.5, TailShare: 0.3, ClipBytes: 6000, PreviewBytes: 1600,
-		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12}
+		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12, SourceRun: 32}
 }
 
 // Outline is a short picture of a window, for a person to read.

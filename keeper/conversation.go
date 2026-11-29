@@ -42,6 +42,11 @@ type Conversation struct {
 	// as Call.Asked ("typed:keeper" for the terminal); Speaker is who they
 	// are in Call.Sources ("keeper" if empty).
 	Door, Speaker string
+	// Owner says whether a door is the owner's, as the spine says
+	// (spine.Owner). The person's words of the turn go on each call as
+	// Call.AskedFor only when Door is: by the door, never by the speaker's
+	// name. Nil: no door is the owner's.
+	Owner func(door string) bool
 
 	th      *Thread
 	w       Window
@@ -293,11 +298,11 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 		speaker = "keeper"
 	}
 	if c.src == nil {
-		c.src = windowSources(c.w, speaker)
+		c.src = windowSources(c.w, speaker, c.Settings.SourceRun)
 	}
 	call := Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request",
 		Asked: c.Door, Sources: c.src.Of(p.Args)}
-	if speaker == "keeper" {
+	if c.Owner != nil && c.Door != "" && c.Owner(c.Door) {
 		call.AskedFor = c.words
 	}
 	r := c.Hands.Act(ctx, call)

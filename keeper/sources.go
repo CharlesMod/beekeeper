@@ -22,7 +22,7 @@ import (
 // Found means the whole value is in that text, or any run of Run characters
 // of it is: a planted order copied in part still comes from the page.
 type Sources struct {
-	Run    int // the run of characters that counts as found; 0 is 32
+	Run    int // the run of characters that counts as found (Settings.SourceRun); 0 is 32
 	pieces []sourced
 }
 
@@ -136,8 +136,8 @@ func readFrom(c Call) string {
 // middle band (the summary of what left the window, and the record), each
 // person's turn (by speaker) with its bottom band (recall), and each result
 // a hand gave, named by the call that asked for it.
-func windowSources(w Window, speaker string) *Sources {
-	s := &Sources{}
+func windowSources(w Window, speaker string, run int) *Sources {
+	s := &Sources{Run: run}
 	s.Read("summary", w.Middle)
 	calls := map[string]Call{}
 	for _, t := range w.Turns {
