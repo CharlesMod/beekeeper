@@ -14,7 +14,7 @@ Flying on a real model on Poe, in three lines an owner can copy:
     # the mind "bees" on Poe's engine; flights take turns; state under ~/hive03/share/runner/state/<bee>
     # the runner is rebuilt when beeKeeper hive-0.3 or bees master moves; RUNNER=<binary> flies another
 
-Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-start NAME`, `-items N`, `-window` (print each item's first window), `-memory off`, `-warden-row NAME` (the warden's rubric row, case by case), `-keeper-key FILE`, `-standin-phone`, `-leash-sock`, `-leash-key`, `-order` (words, `-`, or FILE.json). `run.json` under `-state` gives any flag. `BEEKEEPER_CALLS=<dir>` keeps every request as sent.
+Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-start NAME`, `-items N`, `-window` (print each item's first window), `-memory off`, `-idle N`, `-warden-row NAME` (the warden's rubric row, case by case), `-keeper-key FILE`, `-standin-phone`, `-leash-sock`, `-leash-key`, `-order` (words, `-`, or FILE.json). `run.json` under `-state` gives any flag. `BEEKEEPER_CALLS=<dir>` keeps every request as sent.
 
 ## What a whole Hive needs of the runner
 
@@ -35,6 +35,7 @@ Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-s
 - done: only the verbs her card names are offered (her plugs' acts kept to her card)
 - done: the steward's note: up to 600 bytes; a second note with no act on the world between is refused ("do what the note says")
 - done: check names alone in propose (a name written with its signature is read as the name); a check refusal lays each check with its params and words
+- done: a flight that only talks is stopped: after `-idle` (12) calls of her mind in a row with no act on the world she ends with exit 1 and the reason in `ended.json` (a count, no clock)
 - done: on sprinter, `start-gamer.sh` and `fly-sprinter.sh`; on Poe, `fly-real.sh` and `cache-check.sh` (sources in `~/.local/share/hive03-runner/`)
 - later (task 1: RimWorld, parked): the gamer's asks: every role of a game's caste in one command (keeper.Cast for each character), her `answer` picks, the stand-in bridge speaking the mod's seam (held `/events`, the digest event, `outside_mind`), `on`/`Expects`/a breach as an order for her world
 - later (task 7: a bee's memory survives): the Dreamer on a boundary (`ForDreaming`, `Fold`, `Dreamt` asked of her mind when her world says a new day); `LearnStall` when a goal stalls (her mind's fix kept as a lesson)

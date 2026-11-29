@@ -80,6 +80,7 @@ type conf struct {
 	Model     string              `json:"model,omitempty"`
 	WardenRow string              `json:"warden_row,omitempty"`
 	MemoryOff bool                `json:"memory_off,omitempty"`
+	Idle      int                 `json:"idle,omitempty"`
 	LeashSock string              `json:"leash_sock,omitempty"`
 	LeashKey  string              `json:"leash_key,omitempty"`
 	Order     string              `json:"order,omitempty"` // a person's order, given at the start
@@ -131,6 +132,7 @@ func main() {
 	})
 	fs.StringVar(&c.LeashSock, "leash-sock", "", "the frame's secrets socket, handed to her bodies as $LEASH_SOCK (never a secret)")
 	fs.StringVar(&c.LeashKey, "leash-key", "", "her key (an Ed25519 seed file), handed to her bodies as $LEASH_KEY; her grant (-grant) as $LEASH_GRANT")
+	fs.IntVar(&c.Idle, "idle", 12, "stop her (exit 1) after this many calls of her mind in a row with no act on the world; 0: never")
 	fs.StringVar(&c.Order, "order", "", "a person's order, given to the store at the start")
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
@@ -209,6 +211,12 @@ type tally struct {
 	made     int
 	took     time.Duration
 	wakes    int
+	// idle counts her mind's calls since an act last changed the world;
+	// past the flight's -idle she is stopped (code's count, no clock).
+	idle    int
+	reads   map[string]bool // verbs that only read
+	stopped string
+	cancel  context.CancelFunc
 }
 
 // grant is the least of leash's grant the runner reads (tend.Grant): the
@@ -305,7 +313,9 @@ type proc struct {
 func run(c conf) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	t := &tally{outcomes: map[string]int{}}
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	t := &tally{outcomes: map[string]int{}, reads: map[string]bool{}, cancel: cancelRun}
 	defer func() { fmt.Println("\n" + t.totals()) }() // the flight's last line
 
 	// --- the bee, as data ---
@@ -941,6 +951,12 @@ func run(c conf) (int, error) {
 	mind := &keeper.Mind{Engine: traced{eng, c.Window},
 		OnCall: func(r keeper.CallReport) {
 			t.calls++
+			t.idle++
+			if c.Idle > 0 && t.idle >= c.Idle && t.stopped == "" {
+				t.stopped = fmt.Sprintf("stopped: %d calls of her mind in a row and no act on the world (-idle %d)", t.idle, c.Idle)
+				fmt.Println("== " + t.stopped)
+				t.cancel()
+			}
 			t.read += r.Numbers.Prompt
 			t.cached += r.Numbers.Cached
 			t.made += r.Numbers.Completion
@@ -972,6 +988,9 @@ func run(c conf) (int, error) {
 		}
 	}
 	sort.Slice(does, func(i, j int) bool { return does[i].Verb < does[j].Verb })
+	for _, d := range does {
+		t.reads[d.Verb] = d.Reads
+	}
 	kinds := map[string]string{} // "verb.arg" -> list or map, the kinds keeper offers as text
 	for _, d := range does {
 		for _, x := range d.Args {
@@ -1328,6 +1347,14 @@ func run(c conf) (int, error) {
 	}
 	apply()
 	account(store, t)
+	if t.stopped != "" {
+		e := map[string]any{"over": true, "state": "blocked", "order": mine, "why": t.stopped}
+		if b, err := json.MarshalIndent(e, "", "  "); err == nil {
+			os.WriteFile(filepath.Join(c.State, "ended.json"), append(b, '\n'), 0o644)
+		}
+		fmt.Printf("== FELL (%d): %s\n", Fell, t.stopped)
+		return Fell, nil
+	}
 	if mine != "" {
 		e := store.Ended(mine)
 		// Her task's end, for tend to say to her waker (over, why, order, state).

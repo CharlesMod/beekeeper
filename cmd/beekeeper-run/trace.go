@@ -243,6 +243,9 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		}
 	}
 	rc := h.sp.Act(ctx, call)
+	if rc.Outcome == contracts.Ran && !h.t.reads[c.Act] {
+		h.t.idle = 0 // an act on the world: she is not idle
+	}
 	if rc.Facts == nil {
 		rc.Facts = map[string]any{}
 	}
