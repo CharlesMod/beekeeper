@@ -33,6 +33,9 @@ type Call struct {
 	// "keeper" (a person's words), "model", "board", "recall", "summary",
 	// or what a hand read ("read <path>"). keeper works it out (Sources).
 	Sources map[string]string `json:"sources,omitempty"`
+	// AskedFor is the keeper's own words that began the task, laid for the
+	// warden as the keeper's (and nothing else is).
+	AskedFor string `json:"asked_for,omitempty"`
 }
 
 // Check is a check picked from a world's closed list, filled in.

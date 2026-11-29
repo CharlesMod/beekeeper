@@ -42,8 +42,9 @@ type Steward struct {
 	// Shelf, if set, keeps clipped results whole.
 	Shelf *Shelf
 	// Door, if set, is Call.Asked on every act: the door whose words the
-	// agenda's item came from, as the host knows it.
-	Door string
+	// agenda's item came from, as the host knows it; AskedFor, the keeper's
+	// own words that began it (Call.AskedFor), when the host has them.
+	Door, AskedFor string
 	// Sources is where the text of the window last laid came from; every
 	// call's Sources is worked out from it. A host making its own calls on
 	// the item may ask it too.
@@ -53,8 +54,9 @@ type Steward struct {
 	tools   []engine.Tool
 	guard   *Guard
 	record  []string
-	results []string // what the last answer's acts returned, laid in the next message
-	from    []string // where each of results came from (Sources)
+	results []string    // what the last answer's acts returned, laid in the next message
+	from    []string    // where each of results came from (Sources)
+	read    [][2]string // every result on this item, with where it came from: an argument copied from any of them says so
 	seq     int
 }
 
@@ -160,7 +162,7 @@ func (s *Steward) Work(ctx context.Context, max int) ([]ItemEnd, error) {
 // worked, so every step after the first reads the prefix from the cache.
 func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 	s.setup()
-	s.record, s.results, s.from = nil, nil, nil
+	s.record, s.results, s.from, s.read = nil, nil, nil, nil
 	end := ItemEnd{Item: it}
 	if it.Kind == "rest" {
 		end.Status = "nothing to do: " + it.Says
@@ -206,6 +208,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 			res, stop, again := s.one(ctx, it, p)
 			s.results = append(s.results, fmt.Sprintf("[beeKeeper] %s:\n%s", p.Signature(), res.Text))
 			s.from = append(s.from, readFrom(Call{Act: p.Act, Args: p.Args}))
+			s.read = append(s.read, [2]string{readFrom(Call{Act: p.Act, Args: p.Args}), res.Text})
 			if again {
 				fresh = true
 			}
@@ -300,8 +303,8 @@ func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 	s.Sources.Read("board", b.Text)
 	s.Sources.Read("agenda", it.Says)
 	s.Sources.Read("record", strings.Join(s.record, "\n"))
-	for i, r := range s.results {
-		s.Sources.Read(s.from[i], r)
+	for _, r := range s.read { // every result on this item, not only those in view
+		s.Sources.Read(r[0], r[1])
 	}
 }
 
@@ -430,7 +433,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		}
 	}
 	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Act: p.Act, Realm: act.Realm, Args: args, Why: it.Says, Expect: expect,
-		Asked: s.Door, Sources: s.Sources.Of(args)}
+		Asked: s.Door, AskedFor: s.AskedFor, Sources: s.Sources.Of(args)}
 	// The order for a mind's act: what she proposes, with what she expects,
 	// goes to the goal store first, which logs the prediction; then through
 	// the gate. The call's expect is the same check as the record's.

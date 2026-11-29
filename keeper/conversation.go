@@ -53,6 +53,8 @@ type Conversation struct {
 	misses  int              // compactions in a row that did not get under the low mark
 	pending []string         // what the next bottom band must say
 	loop    bool             // loop control's last step came: compact now
+	src     *Sources         // where the text this thread has laid came from, kept for the thread's life
+	words   string           // the person's words of this turn: what the task's acts are asked for
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
@@ -127,6 +129,14 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 	}
 	if c.Memory != nil {
 		_ = c.Memory.Heard(words)
+	}
+	c.words = words
+	if c.src != nil {
+		sp := c.Speaker
+		if sp == "" {
+			sp = "keeper"
+		}
+		c.src.Said(sp, words)
 	}
 	budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
 	probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
@@ -282,12 +292,20 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 	if speaker == "" {
 		speaker = "keeper"
 	}
-	r := c.Hands.Act(ctx, Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request",
-		Asked: c.Door, Sources: windowSources(c.w, speaker).Of(p.Args)})
+	if c.src == nil {
+		c.src = windowSources(c.w, speaker)
+	}
+	call := Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request",
+		Asked: c.Door, Sources: c.src.Of(p.Args)}
+	if speaker == "keeper" {
+		call.AskedFor = c.words
+	}
+	r := c.Hands.Act(ctx, call)
 	if r.Refusal != nil {
 		c.guard.Refused(p, r.Refusal)
 	}
 	body := receiptText(r)
+	c.src.Read(readFrom(call), body) // kept for the thread's life, past any compaction
 	where := ""
 	if len(body) > c.Settings.ClipBytes {
 		where = c.shelf.Keep(p.Act, body)
