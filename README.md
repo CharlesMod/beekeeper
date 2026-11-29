@@ -211,6 +211,14 @@ What her folder would say, and what the runner does with it:
 7. **The engine client (`engine/easy.go`, keeper's):** the attach answer's first line carries `"attachment": "<id>"`, and easyEngine matches `X-Easy-Client` on later calls against that id, not the name (`run/clients.go` clientDoorLocked). The client sends the name, so the first real chat gets 404 "no attachment queen … attach again" (first contact on sprinter, 2026-11-29). Smallest change: `attachView` reads `attachment`, and `Attach` sets `e.name` to it.
 8. **The gamer's body:** with the mod's `outsideTakeover` on, "attached" means a held `/events` now or within 5 s; her body asks `/events` without `wait` every 30 s, so the built-in steward would take over. Hold `/events?wait=` before the load ends and reopen it at once after each answer.
 
+### Flying a bee on a real model (Poe)
+
+    poe.sh '~/hive03/share/runner/fly-real.sh "$PWD/queen" -role steward -order "leave a note: the bins go out tonight"'
+    # any bee folder of your checkout, then the runner's usual flags (-grant, -body, -state, -window ...)
+    # flies once on Poe's engine (mind "bees", http://poe:47610/minds/bees); flights take turns; state under ~/hive03/share/runner/state/<bee>
+
+The script builds the runner from the landed hive-0.3 when its head moves, reads the engine's token in place into the runner alone, and prints the engine and mind it flies against, never the token. Its source is `~/.local/share/hive03-runner/poe/fly-real.sh` on sprinter.
+
 On sprinter, beside the prebuilt runner (`~/.local/share/hive03-runner/`): `start-gamer.sh` serves the gamer; `fly-real.sh <bee folder> [flags]` flies any bee once against sprinter's engine (model gemma4-rp-maxxed-q3kxl, the token read in place and never printed, one flight at a time, refused while the gamer's serve is in a turn: `-state/turn` stands while she works a wake, with her pid in it). A body never gets the engine's token in its environment.
 
 ## How the window is laid
