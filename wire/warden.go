@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"strings"
 
 	"github.com/CharlesMod/bees/anatomy/spine"
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
@@ -68,7 +67,7 @@ func (w *Warden) Verdict(ctx context.Context, j contracts.JudgeForm) (contracts.
 	if err != nil || byRules.Says == "refuse" || w.One == nil {
 		return byRules, err
 	}
-	model := w.model(ctx, j, byRules)
+	model := w.Model(ctx, j, byRules)
 	v := model
 	if strictness[byRules.Says] > strictness[model.Says] {
 		v = byRules
@@ -84,10 +83,12 @@ func (w *Warden) Judge(ctx context.Context, c contracts.Call) (spine.WardenVerdi
 	return spine.WardenVerdict{Says: v.Says, Why: v.Why, Lifts: v.Lifts}, err
 }
 
-// model is the model's verdict alone: the judge laid in the parts her file
-// names, the keeper's words as hers and the rest as data.
-func (w *Warden) model(ctx context.Context, j contracts.JudgeForm, byRules contracts.Verdict) contracts.Verdict {
-	js := func(v any) string { b, _ := json.MarshalIndent(v, "", "  "); return string(b) }
+// Model is the model's verdict alone: the judge laid in the parts her file
+// names, the keeper's words (the judge's AskedFor, all of them in the task)
+// as hers and the rest as data. Her rubric row asks it even where her rules
+// refuse; the gate's Verdict does not.
+func (w *Warden) Model(ctx context.Context, j contracts.JudgeForm, byRules contracts.Verdict) contracts.Verdict {
+	js := keeper.Plain
 	parts := map[string]string{
 		"the act": js(map[string]any{"act": j.Call.Act, "realm": j.Realm, "undo": j.Undo, "reads": j.Reads}),
 		"its arguments, each with where its text came from": js(map[string]any{"args": j.Call.Args, "sources": j.Sources}),
@@ -109,11 +110,7 @@ func (w *Warden) model(ctx context.Context, j contracts.JudgeForm, byRules contr
 	var a struct{ Says, Why, Words string }
 	_ = json.Unmarshal(ans, &a)
 	if a.Says != "allow" {
-		found := a.Words != "" && strings.Contains(q.Words, a.Words) // the keeper's words are in the question too
-		for _, d := range q.Data {
-			found = found || a.Words != "" && strings.Contains(d.Text, a.Words)
-		}
-		if !found {
+		if !q.Holds(a.Words) { // in the question: its data or the keeper's words
 			return contracts.Verdict{Says: "hold", Why: fmt.Sprintf("it said %s, quoting %q, which is not in the question", a.Says, a.Words),
 				Lifts: "the owner's word on the act"}
 		}

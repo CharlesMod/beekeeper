@@ -192,6 +192,7 @@ type grant struct {
 		Reach      []string `json:"reach"`
 		Strictness string   `json:"strictness,omitempty"`
 	} `json:"links"`
+	underTend bool // tend started her: the grant is never widened
 	// Strictness, when set, is the gate's for this flight: no looser than
 	// her card's (allowlist, held, warden, loosest first).
 	Strictness string `json:"strictness,omitempty"`
@@ -233,7 +234,10 @@ func narrow(card *spine.Card, g grant) []string {
 		return filepath.Clean(p)
 	}
 	inside := func(a, b string) bool { a, b = clean(a), clean(b); return a == b || strings.HasPrefix(a, b+"/") }
-	if len(card.Reach) == 0 {
+	if len(card.Reach) == 0 && !g.underTend {
+		// Flown by hand, the grant fills a card that reaches no folder.
+		// Under tend the grant is taken as it is: an empty reach reaches
+		// nothing.
 		for _, r := range g.Reach {
 			card.Reach = append(card.Reach, clean(r))
 		}
@@ -318,6 +322,7 @@ func run(c conf) (int, error) {
 		if err := json.Unmarshal(b, &g); err != nil {
 			return Fell, fmt.Errorf("her grant: %w", err)
 		}
+		g.underTend = c.Way != ""
 		if n := len(g.Links); n > 0 {
 			g.Acts, g.Reach = g.Links[n-1].Acts, g.Links[n-1].Reach
 			if g.Links[n-1].Strictness != "" {
@@ -490,6 +495,38 @@ func run(c conf) (int, error) {
 		}
 	}
 
+	// --- tend's line, before her memory: tend seals it ---
+	var tendPlug contracts.Plug
+	if c.Way != "" {
+		// Her line to the Hive: tend is a plug on her spine (its first line
+		// is its plug, then readings; her "wake" goes to it), and a call it
+		// sends up the line is an act from outside, put through her gate and
+		// answered with its one receipt.
+		conn, err := net.Dial("unix", c.Way)
+		if err != nil {
+			return Fell, fmt.Errorf("tend's line: %w", err)
+		}
+		defer conn.Close()
+		// Calls up the line are the spine's to gate and answer (Calls): each
+		// is from the door, and its one receipt goes back with its id.
+		lp, err := sp.PlugLinesWith(ctx, conn, conn, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
+			switch {
+			case m.Reading != nil:
+				qmu.Lock()
+				tapped = append(tapped, *m.Reading)
+				qmu.Unlock()
+				nudge()
+			case m.Call != nil:
+				fmt.Printf("\nOUTSIDE act %s %v, from %s by tend's line -> her gate\n", m.Call.Act, m.Call.Args, m.Call.From)
+			}
+		}})
+		if err != nil {
+			return Fell, fmt.Errorf("plugging tend: %w", err)
+		}
+		fmt.Printf("== tend's line is up: %q plugged in\n", lp.Plug.Name)
+		tendPlug = lp.Plug
+	}
+
 	// --- ganglia's hands, under her flight's folder ---
 	// A run becomes a "run" reading, once, by its receipt's Becomes, which
 	// the hands say through the spine.
@@ -509,6 +546,12 @@ func run(c conf) (int, error) {
 			return Fell, fmt.Errorf("her memory's limits: %w", err)
 		}
 		fmt.Println("== her memory's limits:", p)
+	}
+	// Under tend her memory is sealed by tend, as two calls up her line
+	// (the key stays out of this process); with no tend it stays plain.
+	if seal := tendSealer(ctx, sp, tendPlug); seal != nil {
+		mopt.Seal = seal
+		fmt.Println("== her memory is sealed by tend, line by line")
 	}
 	mem, err := mb.Open(filepath.Join(c.State, "memory"), mopt)
 	if err != nil {
@@ -722,35 +765,6 @@ func run(c conf) (int, error) {
 		nudge()
 		return rc
 	}
-	if c.Way != "" {
-		// Her line to the Hive: tend is a plug on her spine (its first line
-		// is its plug, then readings; her "wake" goes to it), and a call it
-		// sends up the line is an act from outside, put through her gate and
-		// answered with its one receipt.
-		conn, err := net.Dial("unix", c.Way)
-		if err != nil {
-			return Fell, fmt.Errorf("tend's line: %w", err)
-		}
-		defer conn.Close()
-		// Calls up the line are the spine's to gate and answer (Calls): each
-		// is from the door, and its one receipt goes back with its id.
-		lp, err := sp.PlugLinesWith(ctx, conn, conn, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
-			switch {
-			case m.Reading != nil:
-				qmu.Lock()
-				tapped = append(tapped, *m.Reading)
-				qmu.Unlock()
-				nudge()
-			case m.Call != nil:
-				fmt.Printf("\nOUTSIDE act %s %v, from %s by tend's line -> her gate\n", m.Call.Act, m.Call.Args, m.Call.From)
-			}
-		}})
-		if err != nil {
-			return Fell, fmt.Errorf("plugging tend: %w", err)
-		}
-		fmt.Printf("== tend's line is up: %q plugged in\n", lp.Plug.Name)
-	}
-
 	// The door: the runner says a person's order as the happening her world
 	// takes orders by, unless a body says it.
 	doors := map[string]string{} // order id -> the door whose words asked
@@ -861,9 +875,21 @@ func run(c conf) (int, error) {
 		if c.Order == "-" {
 			c.Order = ""
 		}
-		return converse(ctx, &keeper.Conversation{Mind: mind, Hands: st.Hands, Memory: st.Memory, Acts: st.Acts,
+		cv := &keeper.Conversation{Mind: mind, Hands: st.Hands, Memory: st.Memory, Acts: st.Acts,
 			Settings: set, Situation: st.Situation, Name: bee.Name + "/conversation",
-			Door: "typed:keeper", Speaker: "keeper"}, c.State, mem, c.Order, in)
+			Door: "typed:keeper", Speaker: "keeper"}
+		if p := filepath.Join(bee.Dir, "persona.json"); bee.Persona != nil && fileThere(p) {
+			// Her character card: her voice laid in the window, as keeper
+			// lays it (name, description and anchor once; examples as manner;
+			// the fitting register each turn).
+			card, err := keeper.LoadCard(p, "")
+			if err != nil {
+				return Fell, fmt.Errorf("her card: %w", err)
+			}
+			cv.Card = card
+			fmt.Println("== her card:", p)
+		}
+		return converse(ctx, cv, c.State, mem, c.Order, in)
 	}
 	if c.Window {
 		windowOnce = true
@@ -874,8 +900,11 @@ func run(c conf) (int, error) {
 	}
 	fmt.Printf("== offered to the mind: %s\n", strings.Join(verbs, " "))
 
+	// Flown by hand, acts left while she rested wait in her inbox. Under
+	// tend nothing is left there: an act for a resting bee rouses her and
+	// comes up her line from the door.
 	inbox := filepath.Join(c.State, "inbox")
-	if ents, err := os.ReadDir(inbox); err == nil {
+	if ents, err := os.ReadDir(inbox); err == nil && c.Way == "" {
 		for _, e := range ents {
 			name := e.Name()
 			if !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".receipt.json") {
@@ -985,7 +1014,12 @@ func run(c conf) (int, error) {
 			}
 		}
 	}
-	st.AskedFor = asked // the keeper's own words, laid for the warden as hers
+	if asked != "" {
+		// The keeper's own words in the task, all of them, laid for the
+		// warden as hers (Sources.Words).
+		st.Sources.Said(by, asked)
+		st.AskedFor = st.Sources.Words(by, set.AskedForBytes)
+	}
 	apply()
 	for _, o := range store.Board().Orders {
 		if o.Words == asked && asked != "" {
