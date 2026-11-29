@@ -278,7 +278,9 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 					worked[p.Act] = true
 				}
 				line := fmt.Sprintf("[beeKeeper] %s -> %s", p.Signature(), r.Outcome)
-				if r.HeldAs != "" {
+				if r.HeldAs != "" && r.Challenge != "" {
+					line += " as " + r.HeldAs + ": it waits for the owner's fingerprint"
+				} else if r.HeldAs != "" {
 					line += " as " + r.HeldAs + ": it waits for the owner's word"
 				}
 				out("act", line)
