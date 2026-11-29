@@ -923,6 +923,7 @@ func run(c conf) (int, error) {
 			}},
 		Memory:    memory{wire.Memory{Mem: mem}, store},
 		Acts:      wire.WorldActs(does, world),
+		Checks:    wire.Checks(world),
 		Settings:  set,
 		Shelf:     &keeper.Shelf{Dir: filepath.Join(c.State, "kept")},
 		Situation: []keeper.Field{{Name: "bee", Value: bee.Name}, {Name: "world", Value: world.Name}},

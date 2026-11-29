@@ -398,3 +398,15 @@ func (m Memory) Said(words string) error {
 	_, err := m.Mem.Record(mb.ByMind, "said", words)
 	return err
 }
+
+// Checks is the world's list of checks as the steward lays it.
+func Checks(w *cc.World) []keeper.CheckLine {
+	var out []keeper.CheckLine
+	if w == nil {
+		return out
+	}
+	for _, k := range w.Checks {
+		out = append(out, keeper.CheckLine{Name: k.Name, Params: k.Params, Says: k.Says})
+	}
+	return out
+}

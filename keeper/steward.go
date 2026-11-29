@@ -26,11 +26,15 @@ How the work goes:
 // item, never asks the model whether to wake, and gives each item a clean
 // window.
 type Steward struct {
-	Mind     *Mind
-	Agenda   Agenda
-	Hands    Hands
-	Memory   Memory // may be nil
-	Acts     []Act  // the world's acts offered; keeper adds its own
+	Mind   *Mind
+	Agenda Agenda
+	Hands  Hands
+	Memory Memory // may be nil
+	Acts   []Act  // the world's acts offered; keeper adds its own
+	// Checks are the world's checks a goal may name, laid in propose's own
+	// declaration and in a check refusal, each with its params and words,
+	// so a mind can pick one and fill it in before it is refused.
+	Checks   []CheckLine
 	Settings Settings
 	Slot     int
 	// Situation is the situation recall is asked for, most general first;
@@ -100,9 +104,9 @@ func (s *Steward) setup() {
 			Params: []Param{{Name: "text", Kind: "text", Says: "the note", Required: true, MaxLen: 240}}},
 		Act{Name: "propose", Own: true, Says: "Propose a goal for an item that asks for one. Pick its check from the world's list by name; code refuses a check not on it and lists what is. A goal only a judge can settle names the judge instead.",
 			Params: []Param{{Name: "says", Kind: "text", Says: "what the goal is, in words", Required: true, MaxLen: 200},
-				{Name: "check", Kind: "text", Says: "the name of a check on the world's list"},
+				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list")},
 				{Name: "judge", Kind: "text", Says: "in place of a check: the judge that settles it by looking or reading", Valid: s.judges},
-				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
+				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
 				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"}}},
 		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and new objectives to add, each judged by the store as a proposal. Or say no change.",
@@ -110,7 +114,7 @@ func (s *Steward) setup() {
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
 				{Name: "add", Kind: "objects", Says: "new objectives to add, each judged by the store as a proposal, in order",
 					Items: []Param{{Name: "says", Kind: "text", Says: "the objective, in words", Required: true, MaxLen: 200},
-						{Name: "check", Kind: "text", Says: "its check: the name of a check on the world's list"},
+						{Name: "check", Kind: "text", Says: s.checkSays("its check: the name of a check on the world's list")},
 						{Name: "judge", Kind: "text", Says: "in place of a check: the judge that settles it by looking or reading", Valid: s.judges},
 						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
 						{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated"}}},
@@ -257,6 +261,60 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 func (s *Steward) next() int { s.seq++; return s.seq }
 
 func (s *Steward) judges() []string { return s.Judges }
+
+// CheckLine is one check on the world's list: its name, its params, and its
+// words with {param} holes.
+type CheckLine struct {
+	Name   string
+	Params []string
+	Says   string
+}
+
+// Line is the check as a mind reads it: file_holds(path, text): {path} holds {text}.
+func (c CheckLine) Line() string {
+	return c.Name + "(" + strings.Join(c.Params, ", ") + "): " + c.Says
+}
+
+func (s *Steward) checkNames() []string {
+	var out []string
+	for _, c := range s.Checks {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+// checkSays is propose's check param in words, with the world's list.
+func (s *Steward) checkSays(lead string) string {
+	if len(s.Checks) == 0 {
+		return lead
+	}
+	var ls []string
+	for _, c := range s.Checks {
+		ls = append(ls, c.Line())
+	}
+	return lead + "; one of: " + strings.Join(ls, "; ") + ". Its params go in params, by these names"
+}
+
+// checkLines puts each valid check's params and words in a check refusal.
+func (s *Steward) checkLines(r *Refusal) *Refusal {
+	if r == nil || r.Rule != "check" || len(s.Checks) == 0 {
+		return r
+	}
+	by := map[string]CheckLine{}
+	for _, c := range s.Checks {
+		by[c.Name] = c
+	}
+	x := *r
+	x.Valid = nil
+	for _, v := range r.Valid {
+		if c, ok := by[v]; ok {
+			x.Valid = append(x.Valid, c.Line())
+		} else {
+			x.Valid = append(x.Valid, v)
+		}
+	}
+	return &x
+}
 
 // settledBy refuses a proposal that names no way to be settled, or two,
 // or a judge she has not: a goal is settled by a check on the world's
@@ -441,7 +499,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			return refuse("propose", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
 		}
 		if ref != nil {
-			return refuse("propose", ref)
+			return refuse("propose", s.checkLines(ref))
 		}
 		t.Text = "[beeKeeper] the store accepted the proposal as goal " + g + "."
 		t.Stub = t.Text
@@ -463,7 +521,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			return refuse("review", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
 		}
 		if ref != nil {
-			return refuse("review", ref)
+			return refuse("review", s.checkLines(ref))
 		}
 		t.Text = "[beeKeeper] the store took the review."
 		for _, a := range added {
