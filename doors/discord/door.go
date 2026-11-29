@@ -42,6 +42,8 @@ type Door struct {
 	Gate  keeper.Hands
 	Acts  []keeper.Act
 	Card  *keeper.Card // her voice, if any
+	// DMOnly: a message in a server is not heard, only direct messages.
+	DMOnly bool
 
 	Bot *Bot
 
@@ -82,6 +84,9 @@ var word = regexp.MustCompile(`(?i)^\s*(yes|y|no|n)\s+(\S+)\s*$`)
 
 // Heard is one message, as the bot heard it.
 func (d *Door) Heard(ctx context.Context, m Message) {
+	if d.DMOnly && m.GuildID != "" {
+		return
+	}
 	door, speaker := OtherDoor, "discord:"+m.Author.Username
 	if m.Author.ID == d.Owner && d.Owner != "" {
 		door, speaker = OwnerDoor, "keeper"
@@ -124,11 +129,39 @@ func (d *Door) Heard(ctx context.Context, m Message) {
 		d.say(ctx, m.ChannelID, "[beeKeeper] "+err.Error())
 		return
 	}
+	fmt.Printf("[discord] heard %s in %s: %q\n[discord] said: %q\n", speaker, m.ChannelID, m.Content, reply)
 	out := reply
 	if len(facts) > 0 {
 		out = strings.Join(facts, "\n") + "\n" + reply
 	}
 	d.say(ctx, m.ChannelID, out)
+}
+
+// Hello opens a direct message with the keeper and has her say hello
+// first, once: only when that thread is new, so a restart does not greet
+// again. why is the harness's word to her of what this is.
+func (d *Door) Hello(ctx context.Context, why string) error {
+	ch, err := d.Bot.DM(ctx, d.Owner)
+	if err != nil {
+		return err
+	}
+	t, err := d.open(ch, d.Owner, OwnerDoor, "keeper")
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.c.Fresh() {
+		fmt.Println("[discord] the DM with the keeper is", ch, "(no hello: the thread is under way)")
+		return nil
+	}
+	reply, err := t.c.Greet(ctx, why, nil)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[discord] hello in %s: %q\n", ch, reply)
+	d.say(ctx, ch, reply)
+	return nil
 }
 
 func (d *Door) isHold(id string) bool {

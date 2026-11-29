@@ -26,6 +26,7 @@ import (
 type Message struct {
 	ID        string `json:"id"`
 	ChannelID string `json:"channel_id"`
+	GuildID   string `json:"guild_id"` // empty in a direct message
 	Content   string `json:"content"`
 	Author    struct {
 		ID       string `json:"id"`
@@ -41,8 +42,12 @@ type frame struct {
 	T  string          `json:"t,omitempty"`
 }
 
-// Intents: the guild's messages, direct messages, and their words.
-const intents = 1<<9 | 1<<12 | 1<<15
+// Intents are what the gateway is asked to tell: by default the guild's
+// messages, direct messages, and their words. DMIntents is direct messages
+// and their words alone, for a bot in no server (a buddy by DM).
+var Intents = 1<<9 | 1<<12 | 1<<15
+
+const DMIntents = 1<<12 | 1<<15
 
 // Bot is one bot's connection: the gateway it listens on and the REST
 // route it speaks by. Its token is read from an owner-only file and is
@@ -55,6 +60,9 @@ type Bot struct {
 	conn    *ws.Conn
 	http    *http.Client
 	seq     *int64
+	// Done is closed when the gateway's connection ends: the event a host
+	// exits on, so whatever keeps it running starts it again.
+	Done chan struct{}
 }
 
 // TokenFrom reads the bot's token from path, which must be the owner's
@@ -84,7 +92,7 @@ func Open(ctx context.Context, gateway, api, tokenFile string, on func(Message),
 	if err != nil {
 		return nil, err
 	}
-	b := &Bot{Gateway: gateway, API: strings.TrimRight(api, "/"), token: tok, http: http.DefaultClient}
+	b := &Bot{Gateway: gateway, API: strings.TrimRight(api, "/"), token: tok, http: http.DefaultClient, Done: make(chan struct{})}
 	if len(roots) > 0 {
 		b.http = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots[0], MinVersion: tls.VersionTLS12}}}
 	}
@@ -102,7 +110,7 @@ func Open(ctx context.Context, gateway, api, tokenFile string, on func(Message),
 		return nil, fmt.Errorf("the gateway said no hello")
 	}
 	_ = json.Unmarshal(f.D, &hello)
-	if err := b.send(2, map[string]any{"token": b.token, "intents": intents,
+	if err := b.send(2, map[string]any{"token": b.token, "intents": Intents,
 		"properties": map[string]string{"os": "linux", "browser": "beekeeper", "device": "beekeeper"}}); err != nil {
 		return nil, err
 	}
@@ -134,6 +142,7 @@ func (b *Bot) beat(ctx context.Context, every time.Duration) {
 }
 
 func (b *Bot) listen(ctx context.Context, on func(Message)) {
+	defer close(b.Done)
 	defer b.conn.Close()
 	for ctx.Err() == nil {
 		f, err := b.read()
@@ -201,6 +210,30 @@ func (b *Bot) Say(ctx context.Context, channel, words string) error {
 		}
 	}
 	return nil
+}
+
+// DM opens (or finds) the direct-message channel with a user, and gives its
+// id (POST /users/@me/channels).
+func (b *Bot) DM(ctx context.Context, user string) (string, error) {
+	body, _ := json.Marshal(map[string]string{"recipient_id": user})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.API+"/users/@me/channels", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bot "+b.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("opening a DM with %s: %w", user, err)
+	}
+	defer resp.Body.Close()
+	var ch struct {
+		ID string `json:"id"`
+	}
+	if resp.StatusCode/100 != 2 || json.NewDecoder(resp.Body).Decode(&ch) != nil || ch.ID == "" {
+		return "", fmt.Errorf("opening a DM with %s: %s", user, resp.Status)
+	}
+	return ch.ID, nil
 }
 
 // pieces cuts s into parts of at most n runes, at a line's end where it can.

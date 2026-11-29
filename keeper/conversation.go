@@ -296,6 +296,20 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 // hold) in the bottom band of the person's next turn.
 func (c *Conversation) Tell(line string) { c.pending = append(c.pending, line) }
 
+// Fresh says the thread has no turns yet.
+func (c *Conversation) Fresh() bool { return c.th.seq == 0 }
+
+// Greet has her speak first: a turn whose words are the harness's line why
+// (marked "[beeKeeper]"), through no person's door and by no person, so it
+// is not the owner's word, not heard by memory, and not anyone's to source.
+// Her answer is the greeting.
+func (c *Conversation) Greet(ctx context.Context, why string, out Out) (string, error) {
+	door, speaker, mem := c.Door, c.Speaker, c.Memory
+	c.Door, c.Speaker, c.Memory = "beeKeeper", "beeKeeper", nil
+	defer func() { c.Door, c.Speaker, c.Memory = door, speaker, mem }()
+	return c.Say(ctx, "[beeKeeper] "+why, out)
+}
+
 func (c *Conversation) add(t Turn) error {
 	if err := c.th.Add(t); err != nil {
 		return err
