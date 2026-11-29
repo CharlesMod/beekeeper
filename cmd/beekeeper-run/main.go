@@ -1052,6 +1052,11 @@ func run(c conf) (int, error) {
 		verbs = append(verbs, d.Verb)
 	}
 	fmt.Printf("== offered to the mind: %s\n", strings.Join(verbs, " "))
+	// Her store knows what she can do: a person's order owes no tell when
+	// none of the world's tell acts is among these.
+	if err := store.Offered(verbs); err != nil {
+		fmt.Println("      the store:", err)
+	}
 
 	// Flown by hand, acts left while she rested wait in her inbox. Under
 	// tend nothing is left there: an act for a resting bee rouses her and

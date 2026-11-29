@@ -23,6 +23,7 @@ Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-s
 - done: under tend: her line (wake up it, outside acts by the door); held acts said up it with their declaration, challenge and declared bytes; the keeper's proof or word back down it, also for a hold kept before a rest; she waits for it, then works on (no deadlock: answered off the reader); `-keeper-key`
 - done: a woken order comes with the waker's objectives, read from `{says, check, params}` or from one line `says=..., check=..., params=...`
 - done: `wake` laid with its words: the general part here, each bee from her `wakes/<bee>.json` (its `says` line)
+- done: the store knows what she is offered (`Offered`), so an order owes no tell when she has no act to tell with
 - done: judges: a judge item goes to the named role; after a mend her reader is asked again; `Steward.Judges` from her judges; propose offers `judge` only when she has judges
 - done: the warden's model answer at her gate; `-warden-row` prints her rules, the raw answer, its shape, her signs and the gate's tier
 - done: her eye looks at pictures through the trace (Look by the mind's chat with an image part)
