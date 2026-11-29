@@ -1114,7 +1114,7 @@ func run(c conf) (code int, err error) {
 		if c.Order == "-" {
 			c.Order = ""
 		}
-		cv := &keeper.Conversation{Mind: mind, Hands: st.Hands, Memory: st.Memory, Acts: st.Acts,
+		cv := &keeper.Conversation{Mind: mind, Hands: st.Hands, Memory: st.Memory, Acts: answering(st.Acts),
 			Settings: set, Situation: st.Situation, Name: bee.Name + "/conversation",
 			Door: "typed:keeper", Speaker: "keeper",
 			// her wake phrases come off a spoken turn before it is laid or kept
@@ -1601,4 +1601,17 @@ func adapterFiles(dir, name string) []string {
 	ps, _ := filepath.Glob(filepath.Join(dir, "adapters", "*", name))
 	sort.Strings(ps)
 	return ps
+}
+
+// answering is her conversation's acts: a copy of acts with her mouth's
+// speak marked as answering the person by its words, so a turn she
+// answers by speaking ends once it has run (keeper.Act.Answers).
+func answering(acts []keeper.Act) []keeper.Act {
+	out := append([]keeper.Act(nil), acts...)
+	for i := range out {
+		if out[i].Name == "speak" {
+			out[i].Answers = "words"
+		}
+	}
+	return out
 }

@@ -48,6 +48,11 @@ type Act struct {
 	// the model may say it expects the act to make hold. Only an act with
 	// one is offered "expect"; code fills nothing in for it.
 	Expects []Expect
+	// Answers names the param that holds her words when this act is her
+	// answer to the person (a mouth's speak: "words"). Once such an act has
+	// worked in a turn, the turn is answered: her mind is not asked again
+	// to reply to its result, and those words are her reply.
+	Answers string
 }
 
 // Expect is a check on the world's list that fits an act, and its params.

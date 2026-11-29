@@ -250,10 +250,11 @@ func (p *typist) posted() { p.mu.Lock(); p.last = time.Time{}; p.mu.Unlock() }
 // Reforming is the door's answer to a failed call to her mind (set as
 // keeper.Mind.Again): Poe's mind being re-formed answers 404 "no mind of
 // that name is ready" until it is up again, and then she is asked once
-// more, while her typing stays up. A clock, chosen by the design session
-// (2026-11-29) for this one answer: the re-forming sends this client no
-// event it may read (owed by easyEngine: a "mind ready" event on a route a
-// client may follow). Three seconds apart, forty times (two minutes).
+// more, while her typing stays up. A fallback now: easyEngine's newer
+// build holds a call at its door while a mind is started or re-formed (no
+// 404), so this answers only an engine that still says 404. A clock,
+// chosen by the design session (2026-11-29) for this one answer: three
+// seconds apart, forty times (two minutes).
 func (d *Door) Reforming(ctx context.Context, err error, tries int) bool {
 	if !strings.Contains(err.Error(), "no mind of that name is ready") || tries > 40 {
 		return false

@@ -283,7 +283,49 @@ func main() {
 		len(calls), tr, tc, 100*tc/max(tr, 1), (tr-tc)/max(len(calls), 1))
 	fmt.Println("records:", dir)
 
+	mouth()
 	wear(*queen)
+}
+
+// mouthHands is a mouth: speak prints her words, as a room's speaker would.
+type mouthHands struct{}
+
+func (mouthHands) Act(_ context.Context, c keeper.Call) keeper.Receipt {
+	fmt.Printf("    SPOKEN by her mouth: %q\n", c.Args["words"])
+	return keeper.Receipt{Outcome: "ran", Said: "said it"}
+}
+
+// mouth: she answers by her mouth's speak, an act that answers the person
+// (Act.Answers), so the turn ends when it has run and her mind is not
+// asked to reply to its result; and the words of the harness's own she
+// echoes (a "[beeKeeper]" line, her card's register line) are not passed on.
+func mouth() {
+	fmt.Println("\n=== her mouth answers: speak ends the turn; the harness's words she echoes are not passed on ===")
+	eng := standin.New(4096,
+		standin.Step{Calls: []standin.Call{{Name: "speak", Args: j(map[string]string{"words": "Hey hi. Rocky's here."})}}},
+		standin.Step{Say: "Never asked: her reply to her own speak's result."},
+		standin.Step{Say: "[beeKeeper] Rocky's register for this answer: coworker, at most about 220 words.\nThe tea is ready."})
+	_, _ = eng.Attach(context.Background(), engine.Profile{Name: "room", Slots: 1, CtxMax: 32768})
+	n := 0
+	mind := &keeper.Mind{Engine: eng, OnCall: func(keeper.CallReport) { n++ }}
+	c := &keeper.Conversation{Mind: mind, Hands: mouthHands{}, Settings: keeper.Defaults(), Name: "room",
+		Acts: []keeper.Act{{Name: "speak", Says: "say words aloud in the room", Realm: "world", Answers: "words",
+			Params: []keeper.Param{{Name: "words", Kind: "text", Says: "what to say", Required: true}}}}}
+	must(c.Open(filepath.Join(dir, "mouth")))
+	show := func(kind, text string) {
+		if kind == "text" {
+			fmt.Printf("    passed on: %q\n", text)
+		}
+	}
+	reply, err := c.Say(context.Background(), "Hello?", show)
+	must(err)
+	fmt.Printf("    turn 1: her mind asked %d time(s); her reply %q\n", n, reply)
+	eng.Script = eng.Script[1:] // the reply to the result was never asked for
+	n = 0
+	reply, err = c.Say(context.Background(), "Is the tea ready?", show)
+	must(err)
+	fmt.Printf("    turn 2: her mind asked %d time(s); her reply %q\n", n, reply)
+	must(c.Close())
 }
 
 // wear lays a character card in a conversation and prints the window as

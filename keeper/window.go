@@ -80,10 +80,20 @@ func (w *Window) Messages() []engine.Message {
 	if first < 0 && w.Middle != "" {
 		out = append(out, engine.Message{Role: "user", Content: w.Middle})
 	}
+	// user lays a user message; one that follows another user message (a
+	// turn answered by an act, whose results were the last thing laid)
+	// joins it, so the roles still take turns.
+	user := func(c string) {
+		if n := len(out) - 1; n > 0 && out[n].Role == "user" {
+			out[n].Content += "\n\n" + c
+			return
+		}
+		out = append(out, engine.Message{Role: "user", Content: c})
+	}
 	var results []string // results waiting to be laid in one user message
 	lay := func() {
 		if len(results) > 0 {
-			out = append(out, engine.Message{Role: "user", Content: "[beeKeeper] What your acts returned, in the order you called them:\n\n" + strings.Join(results, "\n\n")})
+			user("[beeKeeper] What your acts returned, in the order you called them:\n\n" + strings.Join(results, "\n\n"))
 			results = nil
 		}
 	}
@@ -103,7 +113,7 @@ func (w *Window) Messages() []engine.Message {
 			if i == first && w.Middle != "" {
 				c = w.Middle + "\n\n" + c
 			}
-			out = append(out, engine.Message{Role: "user", Content: c})
+			user(c)
 		case "assistant":
 			if w.CallsAsText && w.Results != ResultsAsTool && len(t.Calls) > 0 {
 				c := t.Text

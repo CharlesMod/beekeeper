@@ -45,11 +45,11 @@ type Conversation struct {
 	// as Call.Asked ("typed:keeper" for the terminal); Speaker is who they
 	// are in Call.Sources ("keeper" if empty).
 	Door, Speaker string
-	// OnToken, when set, is given every piece of her answer's words as the
-	// mind makes it, token by token, before the sentence they belong to is
-	// released as "text". A door that shows words as they come (a chat's
-	// stream, "Rocky is typing" on Discord) reads it; the "text" kind stays
-	// whole sentences, for doors that pass words on a sentence at a time.
+	// OnToken, when set, is told of every piece of her answer as the mind
+	// makes it, token by token, before the harness has read it. It is for
+	// knowing her words are coming ("Rocky is typing"), never for passing
+	// them on: a piece may be the harness's own text echoed back, which
+	// the "text" kind (whole sentences, read first) never carries.
 	OnToken func(string)
 	// Owner says whether a door is the owner's, as the spine says
 	// (spine.Owner). The person's words of the turn go on each call as
@@ -202,7 +202,8 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 		return "", err
 	}
 	var sent strings.Builder
-	rel := &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes}
+	rel := &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes,
+		harness: c.w.Top + "\n" + c.w.Middle + "\n" + extra}
 	worked, tried := map[string]bool{}, map[string]string{}
 	// Her mind is asked now: said once a turn, so a reflex can say a
 	// filler if she stays silent (the reflex keeps its own watchdog for the
@@ -280,6 +281,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			out("acting", ans.Proposals[0].Act)
 		}
 		c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: ans.Text, Calls: callsOf(ans)})
+		var answered []string // her words, said by an act that answers
 		for _, p := range ans.Proposals {
 			t, r := c.one(ctx, p)
 			if r != nil {
@@ -298,8 +300,36 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 				out("act", firstLine(t.Text))
 			}
 			c.add(t)
+			if a := c.answers(p.Act); a != "" && r != nil && r.Worked() {
+				if w, ok := p.Args[a].(string); ok {
+					answered = append(answered, strings.TrimSpace(w))
+				}
+			}
+		}
+		if len(answered) > 0 {
+			// Her act answered the person (her mouth said her words): the
+			// turn is answered, and her mind is not asked to reply to its
+			// result, which no one would hear as an answer to them.
+			rel.flush()
+			text := strings.TrimSpace(strings.TrimSpace(sent.String()) + " " + strings.Join(answered, " "))
+			if m, ok := c.Memory.(Sayer); ok && text != "" {
+				_ = m.Said(text)
+			}
+			c.last = nil
+			return text, nil
 		}
 	}
+}
+
+// answers is the param that holds her words when act is one that answers
+// the person, or "".
+func (c *Conversation) answers(act string) string {
+	for _, a := range c.acts {
+		if a.Name == act {
+			return a.Answers
+		}
+	}
+	return ""
 }
 
 // Tell puts a line of the harness's own (such as the owner's answer to a
@@ -654,6 +684,10 @@ type releaser struct {
 	notes  bool
 	buf    strings.Builder
 	claims []heldLine
+	// harness is the text the harness laid before her this turn: a line
+	// of hers that only echoes it (or any line marked "[beeKeeper") is
+	// never passed on.
+	harness string
 }
 
 type heldLine struct {
@@ -688,12 +722,27 @@ func (r *releaser) flush() {
 }
 
 func (r *releaser) line(s string) {
+	if r.echo(s) {
+		return
+	}
 	if r.notes {
 		if acts := r.claimed(s); len(acts) > 0 {
 			r.claims = append(r.claims, heldLine{text: strings.TrimSpace(s), acts: acts})
 		}
 	}
 	r.out(s)
+}
+
+// echo says a line is the harness's own words, not hers: marked as the
+// harness's ("[beeKeeper"), or a stretch of what it laid before her this
+// turn (her card's register line, its example's heading), long enough that
+// it is no chance likeness of her own words.
+func (r *releaser) echo(s string) bool {
+	t := strings.TrimSpace(s)
+	if strings.HasPrefix(t, "[beeKeeper") {
+		return true
+	}
+	return len(t) >= 30 && strings.Contains(r.harness, t)
 }
 
 var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me|us)\b`)
