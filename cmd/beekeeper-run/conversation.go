@@ -118,9 +118,15 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		return false
 	}
-	speak := func(reply, asked string) {
+	// speak says one line of her reply; last marks a turn's last line
+	// (args.last: true), so the room knows her answer is whole.
+	speak := func(reply, asked string, last bool) {
+		args := map[string]any{"words": reply}
+		if last {
+			args["last"] = true
+		}
 		rc := sp.Act(ctx, contracts.Call{ID: fmt.Sprintf("say-%d", time.Now().UnixNano()), Act: "speak", Realm: contracts.World,
-			From: contracts.Mind, Asked: asked, Why: "her reply", Args: map[string]any{"words": reply},
+			From: contracts.Mind, Asked: asked, Why: "her reply", Args: args,
 			Sources: map[string]string{"words": "model"}})
 		if rc.Outcome != contracts.Ran {
 			fmt.Printf("      her reply did not pass her gate: %s %s\n", rc.Outcome, rc.Said)
@@ -161,7 +167,8 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			}
 		}
 		windowOnce = true // -window: the window of each turn's first call
-		_, err := cv.Say(ctx, words, func(kind, text string) {
+		held := ""        // her newest sentence, spoken when the next comes or the turn ends
+		reply, err := cv.Say(ctx, words, func(kind, text string) {
 			if kind == "thinking" {
 				// her mind is first asked this turn: a filler reflex may answer it
 				sp.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening, At: time.Now(),
@@ -180,13 +187,23 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				// makes them (a voice cannot take half a word), each
 				// through her gate and her mouth like any act (keeper tells
 				// memory the whole reply was said).
-				if strings.TrimSpace(text) != "" {
-					speak(strings.TrimSpace(text), asked)
+				// One sentence is held back until the next comes, so the
+				// turn's last line is known when it is spoken.
+				if t := strings.TrimSpace(text); t != "" {
+					if held != "" {
+						speak(held, asked, false)
+					}
+					held = t
 				}
 				return
 			}
 			fmt.Printf("      [%s] %s\n", kind, text)
 		})
+		if held != "" {
+			// The turn's last line, unless her own speak call answered the
+			// turn after it (then that call was her last line).
+			speak(held, asked, strings.HasSuffix(strings.TrimSpace(reply), held))
+		}
 		return err
 	}
 	typed := func(words string) error {

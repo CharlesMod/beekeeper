@@ -171,6 +171,16 @@ func dataText(from, body string) string {
 	return fmt.Sprintf("<data from=%q>\n%s\n%s", unmark.Replace(from), unmark.Replace(body), DataClose)
 }
 
+// Answered is the line told to her thread when the owner has answered a
+// hold (a word, a no, or a proof): who answered how, then what came of the
+// act laid as any act's result is (the outcome, what the hand said, what
+// it read or made as data), so she reads what a read read, or that she was
+// declined.
+func Answered(hold, word string, r Receipt) string {
+	args, _ := json.Marshal(r.Call.Args)
+	return fmt.Sprintf("[beeKeeper] The owner answered %s (%s %s) with %s. What came of the act:\n", hold, r.Call.Act, args, word) + receiptText(r)
+}
+
 // receiptText lays a receipt as a tool's turn: the outcome in the harness's
 // words, what the hand said as data.
 func receiptText(r Receipt) string {

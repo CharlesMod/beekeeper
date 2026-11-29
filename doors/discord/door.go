@@ -290,7 +290,7 @@ func (d *Door) answer(ctx context.Context, m Message, door, id string, yes bool)
 	d.mu.Lock()
 	h := d.holds[id]
 	d.mu.Unlock()
-	if !h.decl.Typed() {
+	if yes && !h.decl.Typed() { // a no needs no proof on any tier: it only refuses
 		d.say(ctx, m.ChannelID, "[beeKeeper] not taken: "+h.decl.Waits())
 		return
 	}
@@ -308,12 +308,7 @@ func (d *Door) answer(ctx context.Context, m Message, door, id string, yes bool)
 	delete(d.holds, id)
 	t := d.threads[h.thread]
 	d.mu.Unlock()
-	w := map[bool]string{true: "yes", false: "no"}[yes]
-	args, _ := json.Marshal(r.Call.Args)
-	line := fmt.Sprintf("[beeKeeper] The owner answered %s (%s %s) with %s: it %s.", id, r.Call.Act, args, w, r.Outcome)
-	if r.Said != "" {
-		line += " The hand says: " + r.Said
-	}
+	line := keeper.Answered(id, map[bool]string{true: "yes", false: "no"}[yes], r)
 	if t != nil {
 		t.mu.Lock()
 		t.c.Tell(line)

@@ -352,6 +352,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		// One block, because the client asked for one (stream: false):
 		// the mind is still streamed, and her words gathered here.
 		var all strings.Builder
+		facts := []string{}
 		_, err := t.c.Say(r.Context(), words, func(kind, tx string) {
 			if kind == "thinking" {
 				s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
@@ -364,7 +365,9 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 			if kind == "text" {
 				all.WriteString(tx)
 			} else {
-				all.WriteString("\n" + tx + "\n") // facts and acts shown as content, on their own lines
+				// the harness's own lines (facts, acts) are never her
+				// reply's content: they go in "facts" beside it
+				facts = append(facts, tx)
 			}
 		})
 		if err != nil {
@@ -374,7 +377,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"id": id, "object": "chat.completion", "created": created, "model": "beekeeper",
 			"choices": []map[string]any{{"index": 0, "message": map[string]string{"role": "assistant", "content": all.String()}, "finish_reason": "stop"}},
-			"usage":   map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+			"usage":   map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, "facts": facts})
 		return
 	}
 
@@ -420,10 +423,14 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 			return // her acts go as their receipt chunks: her reply is her words
 		}
 		if kind != "text" {
-			// A choice: the harness's own facts (the mind away, a cut, a
-			// stop) are sent as content, wrapped in newlines, so a person
-			// sees them.
-			tx = "\n" + tx + "\n"
+			// The harness's own facts (the mind away, a cut, a stop, a
+			// compaction) are never her reply's content: each goes as a
+			// chunk of its own with no choices, {"fact": "..."}, as the
+			// receipts do, for a client to show apart from her words.
+			b, _ := json.Marshal(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": "beekeeper",
+				"choices": []any{}, "fact": tx})
+			send(b)
+			return
 		}
 		send(chunk(map[string]string{"content": tx}, nil))
 	})
@@ -556,8 +563,9 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(os.Stderr, "[proof] %s answered by fingerprint (%s)\n", a.ID, a.By)
 			}
 		} else {
-			if known && !h.decl.Typed() {
-				// a fingerprint, or never: no typed word answers it
+			if known && a.Yes && !h.decl.Typed() {
+				// a fingerprint, or never: no typed yes answers it (a no
+				// needs no proof on any tier: it only refuses)
 				http.Error(w, "not taken: "+h.decl.Waits(), http.StatusForbidden)
 				return
 			}
@@ -581,11 +589,7 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 			word = "a fingerprint"
 		}
 		if t != nil {
-			args, _ := json.Marshal(rc.Call.Args)
-			line := fmt.Sprintf("[beeKeeper] The owner answered %s (%s %s) with %s: it %s.", a.ID, rc.Call.Act, args, word, rc.Outcome)
-			if rc.Said != "" {
-				line += " The hand says: " + rc.Said
-			}
+			line := keeper.Answered(a.ID, word, rc)
 			t.mu.Lock()
 			t.c.Tell(line)
 			t.mu.Unlock()
