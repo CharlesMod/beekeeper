@@ -32,7 +32,6 @@ It must not hold goals, remember, sense, act, say whether an act is allowed, or 
 | `engine/` | beeKeeper's side of a call on a mind: the chat shape, the share, `Away` ("the mind is away"), and a client of easyEngine (attach with a profile and `hold: true`, the proxy's streamed chat with `id_slot`, `cache_prompt`, `X-Easy-Client`, `X-Easy-Sampler`; with no attach route it reads a plain llama-server's served `n_ctx`), its look route for pictures, and its event stream to know when the mind is back. Standard library only. |
 | `keeper/` | The library: the window in three bands, the acts and the reading of an answer, loop control, clipping, the steward, the conversation and its thread, and the one-question role (`One`, with `Fits` for its shape). Standard library only. It declares for itself the small interfaces it needs of the other pieces (`keeper/ports.go`). |
 | `wire/bees.go` | The join to `~/bees`: the spine's gate as keeper's hands, centralComplex's store as its agenda, mushroomBody as its memory, ganglia's four system hands and a body's declared acts (`WorldActs`) as its offered acts. |
-| `wire/body.go` | A bee's body in another process, joined over the spine's wire as lines of JSON (below, "Running a bee"). |
 | `standin/engine/` | A scripted stand-in for easyEngine, for the examples and for trying the doors with no card and no model; `LoadScript` reads a script of answers from a file, each given to the first call whose last message holds its words. Not part of the library. |
 | `cmd/beekeeper-chat` | Door one: a terminal chat. |
 | `cmd/beekeeper-http` | Door two: an HTTP door that speaks the common chat-completions shape, streamed. |
@@ -99,56 +98,46 @@ It must:
 
 ### How it runs
 
-`cmd/beekeeper-run` loads the bee with `caste.Load` (her card for one role, read as the spine's card and as centralComplex's character, and her adapter's world). It starts her body as a process (`-body`) that speaks the spine's wire on standard input and output, plugs it into the spine under her card, opens centralComplex on her world and mushroomBody under `-dir`, and asks the engine for a share. Then it runs on events only, and nothing in it sleeps or ticks:
+`cmd/beekeeper-run` loads the bee with `caste.Load` (her steward card unless `-role` says another; a `conversation` role is a thread with a person and is not run here), narrows the card to her grant (`-grant`, a leash grant: its last link's acts and reach; a card with no reach takes the grant's), and starts her bodies from her adapters' `body.json` (or `-body`, which replaces them), each joined on the spine's lines (`PlugLinesWith`, its tap handing every reading to centralComplex in order). ganglia's hands are plugged beside them, under her card. Everything a flight keeps is under `-state`: `run.json` (any flag), `store/`, `memory/`, `keep/`, `holds.jsonl`, `inbox/`, `bin/`, `ended.json`. Then it runs on events only, and nothing in it sleeps or ticks:
 
-- **A reading arrives** from the body. At the next step boundary (before each step, at each peek, and right after each receipt) it is said to the spine, and if it is news, to centralComplex.
-- **A wake rule fires** in the spine. A boundary of the world is left to the store, which asks for a review. A reading an open goal's check reads is that goal's. Anything else, such as a letter that asks, is handed to the store as an order by the wake rule (`wake: a letter asks`), since the store has no other item for it (misfits, below).
-- **Code takes the next item** (`Next`), and the steward works it in a clean window until code ends it, or an event waits at a step boundary, or the mind is away. At most `-items` items a wake.
-- **What the mind proposes** goes to the store (a proposal, a review, or an act's prediction with `ProposeAct`), then through the gate to the body. The body's receipt comes back; the store takes it; then what the world said after it is said, so the check runs on the next reading. A verdict that lands goes to mushroomBody as a case (`Verdicts`, `SettleFrom`), and recall asks for the store's `Situation`.
-- **The run ends** when her body's stream has ended and nothing is waiting, or on Ctrl-C. Then the account.
+- **The keeper's words** come at start (`-order WORDS`, or `-order -` for standard input) and are said as `keeper.order` through the door `typed:keeper`; her world's `orders` makes the order. A woken flight's words come from tend's `record.json` (`asked`, `by`), through tend.
+- **A wake rule fires.** A boundary is the store's; a reading an open goal reads is that goal's; anything else goes to `WokenFor`, which returns the world's own order when its `orders` or `asks` name the reading, and raises one otherwise.
+- **Code takes the next item**, and the steward works it until code ends it, an event waits at a step boundary, or the mind is away.
+- **What the mind proposes** goes to the store, then through the gate. A held act goes to the owner's door: at a terminal she is asked, and her word goes through `WordThrough(hold, "typed:keeper")`; with nobody there the item is set down, the hold stays in `holds.jsonl`, and she rests.
+- **Acts from outside** reach her gate on tend's line (`-way`: a `call` up the line is answered with one receipt), on `-state/act.sock` when there is no line, and, while she rests, from `-state/inbox/*.json`, done when she is roused.
+- **The run ends** with her one task (the order she was asked, or the first a wake raised): over and done, 0 (landed); over and blocked, 1; and once nothing new woke her while she worked, with something owed or held, 75 (rests: an event rouses her). `Ended` is written to `ended.json` for tend to tell her waker.
 
-```
-beekeeper-run -bee DIR -body 'CMD ARGS' -standin SCRIPT.json      # offline: the stand-in answers from a script
-beekeeper-run -bee DIR -body 'CMD ARGS' -engine URL -token T      # a real engine (token default $EASY_ENGINE_TOKEN)
-```
-
-Other flags: `-role` (default her first card), `-adapter` (whose world; default the first with one), `-body-dir`, `-bridge FILE` (passed to the body as `RIMWORLD_BRIDGE_JSON`, or any `NAME=VALUE` as it is: the body's own way of finding its game), `-dir` (her state: `store/`, `memory/`, `kept/`; default `~/.local/share/beekeeper/bees/<bee>`), `-items`, `-results`, `-calls-as-text`, `-window` (print the whole window of the first call).
-
-### The offline flight
-
-The gamer, on a replay of the mod's recorded game state, with the stand-in following a script, from `~/bees` (`gamer/example/flight/`, all hers):
+At strictness `warden` the gate asks the warden: her rules from the bees' `warden/adapters/gate`, and with `-warden-model` the model's second answer through `keeper.One` (`wire.Warden`); the stricter wins.
 
 ```
-cd ~/bees && go build -o /some/bin/gamer-body ./gamer/adapters/rimworld/body
-cd ~/beekeeper && go build -o /some/bin/beekeeper-run ./cmd/beekeeper-run
-beekeeper-run -bee ~/bees/gamer -dir /some/fresh/dir \
-  -body "/some/bin/gamer-body -replay $HOME/bees/gamer/example/flight/replay.json" \
-  -standin ~/bees/gamer/example/flight/mind.json
+beekeeper-run -bee DIR -state DIR -order WORDS -standin SCRIPT.json   # offline
+beekeeper-run -bee DIR -state DIR -order - -engine URL -token T        # a real engine
+beekeeper-run -bee DIR -role R -state DIR -grant FILE -way SOCKET      # as tend starts her
 ```
 
-A fresh `-dir` each time: the store replays its record on open, so a second flight on the same state is another story. The story: food is low and the wake rule fires; the item is the food objective; she asks for a rice field and says what she expects (`zone_grows`), the store logs it, the receipt comes back, the next digest shows the zone and the prediction settles; she tries to finish and is refused with what is owed; she calls an act she was never offered (the script's mistake on purpose) and is refused with the acts that are; she names "Zed", refused by the hand with the colonists' names, then "ana", which the hand resolves; the next digest brings a letter, which wakes her and sets the food item down at the step boundary; she researches what is already researched ("already so") and adds a cooking bill; a new day brings a review (keep, drop, two adds); the letter's order gets its objective, she answers the letter loosely named, and the order is done.
+Other flags: `-adapter`, `-body` (repeatable), `-bridge`, `-items`, `-results`, `-calls-as-text`, `-window`, `-warden-model`.
+
+### The offline flights
+
+Each from its owner's flight, against bees master:
+
+- **The writer** (`writer/example/flight/fly.sh`): the brief wakes her; she proposes at least 150 words, writes a bad draft, is refused `done`, writes the whole note; her page body reads it back and the order is done. Exit 0.
+- **The artist** (`artist/example/flight/`): from the ask to a chosen picture, all five objectives backed. Exit 0.
+- **The queen's steward** (no flight of hers yet; the runner's in `~/.local/share/hive03-flight/runner-2/flights/queen`): a note asked, written, read back by her house body: 0. A `run` held with nobody there: 75, the hold kept. At strictness warden a piped download held by the warden's rules: 75.
+- **The gamer** (`gamer/example/flight/`): rests, 75. The bedrooms standing goal fails at the first digest and centralComplex raises an order to mend it before food; her script has no answer for it, and her replay has no `/act/room`.
 
 ### Not tried
 
 - **A real engine.** The flags are there (`-engine`, `-token`); nothing was sent to the engine on this machine, and its token was not read.
-- **A live game.** The gamer's body without `-replay` dials the bridge as her adapter does (`bridge.json`, `RIMWORLD_BRIDGE_JSON` first); it was not started against a game.
+- **A live game.** The gamer's body without `-replay` dials the bridge as her adapter does; it was not started against a game.
+- **tend.** Its line (`-way`) and `record.json` are read as its README says; tend itself was not run.
 
-### Where the pieces did not fit (the first time they met)
+### Still owed by others
 
-1. **A wake with no goal behind it has no item.** centralComplex's events are orders, breaches and boundaries; a letter that asks is none of these. The runner hands it to the store as an order by the wake rule. (The world now has `orders`, happenings that carry a person's order; a world's "happenings that ask" could live beside them.)
-2. **A held objective outranks an order with no objective.** After the letter's order is taken, the agenda says "stay on it" for the food objective, and the order is asked for an objective only after the next boundary's review lets go of what was held.
-3. **A proposal leaned on nothing.** keeper's `propose` had no `leans`, so a proposed objective weighed 0 and code never picked it over the card's. Added (`leans` on `propose` and on each review add).
-4. **Weights sum.** The freezer (food and growth, 3) outranked food for ten days (food, 2) while the colony had 2.4 days of food. The flight's card leans the freezer on food only.
-5. **A review's adds count against `max_objectives`.** With four the most, a review that kept two and added two left no room for the letter's objective (`few`); the flight's review drops one.
-6. **The spine's own line join (`PlugLines`) says readings only to the spine.** centralComplex never sees them, and its saying runs apart from the receipts, so a wake can come after the receipt it follows. The runner joins the body's lines itself (`wire/body.go`) and says each reading to both, in order, at step boundaries.
-7. **The receipt must reach the store before the next reading,** or the prediction cannot settle on it. The runner says the world's readings after `Agenda.Receipt`, not inside the hand.
-8. **Arguments have no kind in her acts.json,** so every world argument is offered as text, and `work`'s priorities (a map) arrived as a string. The gamer's adapter now reads it as text too. (The spine's `ArgDecl` has `kind` since `d2550ab`; her acts could declare it.)
-9. **Nothing says which checks an act can make hold.** The runner infers it from names: a check whose params are all arguments of the act. `room` (`purpose`) and `room_built` (`role`) do not meet by names.
-10. **A standing goal's verdict says "no act was made for it"** and memory keeps it as a case. The runner passes on only verdicts on objectives.
-11. **A breach is told and over.** The bedrooms going false makes an event that ends once taken; no one is asked to mend it.
-12. **The caste names adapters but not how to start a body.** The runner takes it as `-body`.
-13. **The ganglia kit lost `Home`** (`d2550ab`): `run` now needs its folder, so the doors' "a command with no folder runs where the door started" is gone; `PlugHands`'s home is unused.
-14. **Clocks left:** keeper's wait for the engine's `Retry-After` (`keeper/ask.go`, named there as a network timeout standing in for the engine's attach stream saying the share is back), and the gamer's live body's one slow ask of the bridge (30s), which offers no event it can hold.
+1. **`AskedFor` on the spine's call.** keeper fills `Call.AskedFor`; `contracts.Call` has no field for it, so the gate's warden gets it from the runner by hand (`Warden.AskedFor`).
+2. **The gamer's flight** against centralComplex-4: an answer for the breach order, and `/act/room` in the replay.
+3. **The card does not say when the warden's model answer is wanted**; the runner takes it as `-warden-model`.
+4. **Clocks left:** the gamer's live body's 30s ask of the bridge is hers to end.
 
 ## How the window is laid
 

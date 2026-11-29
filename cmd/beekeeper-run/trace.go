@@ -120,14 +120,13 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	}
 	fmt.Printf("ACT   %s %s%s -> the gate\n", c.Act, args, ex)
 	call := wire.ToCall(c)
-	// Where the call's text came from, for the warden: every argument is the
-	// model's; the door that asked is the order's, when a person gave one.
-	call.Sources = map[string]string{}
-	for k := range call.Args {
-		call.Sources[k] = "model"
-	}
+	// Where the call's text came from is keeper's to say (keeper.Sources);
+	// the door that asked is the order's this item serves, as the runner
+	// knows it.
 	if h.asked != nil {
-		call.Asked = h.asked(c.Item)
+		if d := h.asked(c.Item); d != "" {
+			call.Asked = d
+		}
 	}
 	for k, v := range call.Args {
 		// One line given for an argument declared a list is its words.

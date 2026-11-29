@@ -31,7 +31,8 @@ func (g Gate) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 // ToCall is keeper's call in the spine's contract.
 func ToCall(c keeper.Call) contracts.Call {
 	out := contracts.Call{ID: c.ID, Item: c.Item, Act: c.Act, Realm: contracts.Realm(c.Realm), Args: c.Args,
-		Why: c.Why, From: contracts.Mind}
+		Why: c.Why, From: contracts.Mind, Asked: c.Asked, Sources: c.Sources}
+	// c.AskedFor has no field on the spine's call yet: owed by the spine.
 	if c.Expect != nil {
 		out.Expect = &contracts.Check{Kind: c.Expect.Kind, Args: c.Expect.Args}
 	}
@@ -41,8 +42,8 @@ func ToCall(c keeper.Call) contracts.Call {
 // FromReceipt is the spine's receipt in keeper's terms.
 func FromReceipt(r contracts.Receipt) keeper.Receipt {
 	out := keeper.Receipt{Call: keeper.Call{ID: r.Call.ID, Item: r.Call.Item, Act: r.Call.Act, Realm: string(r.Call.Realm),
-		Args: r.Call.Args, Why: r.Call.Why},
-		Outcome: string(r.Outcome), Exit: r.Exit, HeldAs: r.HeldAs, Said: r.Said, Facts: r.Facts, At: r.At}
+		Args: r.Call.Args, Why: r.Call.Why, Asked: r.Call.Asked, Sources: r.Call.Sources},
+		Outcome: string(r.Outcome), Exit: r.Exit, HeldAs: r.HeldAs, HeldWhy: r.HeldWhy, Said: r.Said, Facts: r.Facts, At: r.At}
 	if r.Call.Expect != nil {
 		out.Call.Expect = &keeper.Check{Kind: r.Call.Expect.Kind, Args: r.Call.Expect.Args}
 	}
@@ -345,12 +346,11 @@ func PlugHands(sp *spine.Spine, keep, home string) error {
 	return ganglia.Plug(sp, k)
 }
 
-// PlugHandsWith plugs ganglia's hands with their keep under keep; with
-// commands, run says each command it ran as a "command" reading.
-func PlugHandsWith(sp *spine.Spine, keep string, commands bool) error {
+// PlugHandsWith plugs ganglia's hands with their keep under keep.
+func PlugHandsWith(sp *spine.Spine, keep string) error {
 	k, err := kit.New(keep)
 	if err != nil {
 		return err
 	}
-	return ganglia.PlugWith(sp, k, ganglia.Options{Commands: commands})
+	return ganglia.PlugWith(sp, k, ganglia.Options{})
 }
