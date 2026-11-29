@@ -261,17 +261,7 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 				// the present state alone is not a case.
 				continue
 			}
-			ev, err := mem.Record("centralComplex", "verdict", fmt.Sprintf("record line %d: %s %s by %s: %s", v.Seq, v.Objective, v.Result, v.Check, v.Came))
-			if err != nil {
-				fmt.Println("MEMORY did not take the verdict's event:", err)
-				continue
-			}
-			var sit mb.Situation
-			for _, p := range v.Situation {
-				sit = append(sit, mb.Field{Name: p.Name, Value: p.Value})
-			}
-			id, err := mem.Settle(mb.Verdict{Situation: sit, Did: v.Did, Came: v.Came, Result: mb.Result(v.Result),
-				Check: mb.Check(v.Check), Event: ev, Objective: v.Objective})
+			id, err := mem.SettleFrom(v)
 			if err != nil {
 				fmt.Printf("MEMORY not kept (%s %s): %v\n", v.Objective, v.Result, err)
 			} else {
@@ -362,7 +352,11 @@ func work(ctx context.Context, st *keeper.Steward, most int) (away bool) {
 			fmt.Println("      the steward:", err)
 			return false
 		}
-		fmt.Printf("ENDED %s after %d step(s): %s\n", it.ID, end.Steps, end.Status)
+		why := end.Status
+		if why == "" && end.Away != nil {
+			why = "the mind is away"
+		}
+		fmt.Printf("ENDED %s after %d step(s): %s\n", it.ID, end.Steps, why)
 		if end.Away != nil {
 			fmt.Println("      the mind is away; the next wake asks again")
 			return true

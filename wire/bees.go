@@ -302,6 +302,9 @@ var claims = map[string][]string{
 // ints are the arguments a hand reads as numbers.
 var ints = map[string]bool{"start": true, "lines": true, "wait": true}
 
+// doorActs are the hands the doors' card allows (Card).
+var doorActs = map[string]bool{"read": true, "write": true, "edit": true, "run": true}
+
 // lists are the arguments a hand takes as one line or as a list of words.
 var lists = map[string]bool{"words": true}
 
@@ -311,13 +314,19 @@ var lists = map[string]bool{"words": true}
 func SystemActs() []keeper.Act {
 	var out []keeper.Act
 	for _, d := range ganglia.Docs {
+		if !doorActs[d.Verb] {
+			continue // the doors' card allows the first four hands only
+		}
 		a := keeper.Act{Name: d.Verb, Says: d.What, Realm: string(d.Realm), Claims: claims[d.Verb]}
 		for _, x := range d.Args {
 			kind := "text"
 			if ints[x.Name] {
 				kind = "int"
 			}
-			if lists[x.Name] {
+			if x.Kind == "number" {
+				kind = "int"
+			}
+			if lists[x.Name] || x.Kind == "list" {
 				kind = "words"
 			}
 			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
@@ -334,8 +343,6 @@ func PlugHands(sp *spine.Spine, keep, home string) error {
 	if err != nil {
 		return err
 	}
-	if home != "" {
-		k.Home = home
-	}
+	_ = home // ganglia's kit no longer has a home: run now needs its folder (bees d2550ab)
 	return ganglia.Plug(sp, k)
 }
