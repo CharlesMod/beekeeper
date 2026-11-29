@@ -328,7 +328,14 @@ func held() {
 // mouthHands is a mouth: speak prints her words, as a room's speaker would.
 type mouthHands struct{}
 
+var cut bool // a person speaks over her next line
+
 func (mouthHands) Act(_ context.Context, c keeper.Call) keeper.Receipt {
+	if cut {
+		cut = false
+		fmt.Printf("    CUT OFF by a person speaking over her: %q\n", c.Args["words"])
+		return keeper.Receipt{Outcome: "failed", Said: "cut off by the spine after 1.95 s of sound: said 1 of 2 sentences"}
+	}
 	fmt.Printf("    SPOKEN by her mouth: %q\n", c.Args["words"])
 	return keeper.Receipt{Outcome: "ran", Said: "said it"}
 }
@@ -363,6 +370,15 @@ func mouth() {
 	reply, err = c.Say(context.Background(), "Is the tea ready?", show)
 	must(err)
 	fmt.Printf("    turn 2: her mind asked %d time(s); her reply %q\n", n, reply)
+	// A person speaks over her: her mouth's speak is cut off (failed), and
+	// the turn is over all the same; her mind is not asked to reply to it.
+	cut = true
+	eng.Script = append(eng.Script, standin.Step{Calls: []standin.Call{{Name: "speak", Args: j(map[string]string{"words": "Everest is the tallest. It stands 8,848 meters."})}}},
+		standin.Step{Say: "Never asked: her answer said again after the cut."})
+	n = 0
+	reply, err = c.Say(context.Background(), "What is the tallest mountain?", show)
+	must(err)
+	fmt.Printf("    turn 3 (cut off): her mind asked %d time(s); her reply %q\n", n, reply)
 	must(c.Close())
 }
 

@@ -300,9 +300,18 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 				out("act", firstLine(t.Text))
 			}
 			c.add(t)
-			if a := c.answers(p.Act); a != "" && r != nil && r.Worked() {
+			// Her answering act ends the turn once her mouth has taken it:
+			// it ran, or it failed partway (cut off by a person speaking
+			// over her): then that person's words are the next turn, and
+			// what she was saying is not said again. Held or refused, it
+			// was never said, and her mind is asked on.
+			if a := c.answers(p.Act); a != "" && r != nil && (r.Worked() || r.Outcome == "failed") {
 				if w, ok := p.Args[a].(string); ok {
-					answered = append(answered, strings.TrimSpace(w))
+					w = strings.TrimSpace(w)
+					if r.Outcome == "failed" {
+						w += " [beeKeeper: " + r.Said + "]"
+					}
+					answered = append(answered, w)
 				}
 			}
 		}
