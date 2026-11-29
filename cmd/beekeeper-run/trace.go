@@ -458,3 +458,15 @@ func clip(s string, n int) string {
 }
 
 func indent(s string) string { return "      " + strings.ReplaceAll(s, "\n", "\n      ") }
+
+// Look hands a look at pictures to the engine underneath, when it can look
+// (Easy does, by its look route or one chat call with the pictures).
+func (e traced) Look(ctx context.Context, q engine.Look) (engine.Reply, error) {
+	lk, ok := e.Engine.(engine.Looker)
+	if !ok {
+		return engine.Reply{}, fmt.Errorf("this engine cannot look at pictures")
+	}
+	fmt.Printf("LOOK  %d picture(s): %s\n", len(q.Pictures), clip(strings.ReplaceAll(q.Question, "\n", " "), 160))
+	return lk.Look(ctx, q)
+}
+var _ engine.Looker = traced{} // her eye looks through the trace
