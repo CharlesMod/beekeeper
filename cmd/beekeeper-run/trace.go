@@ -244,17 +244,9 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	}
 	rc := h.sp.Act(ctx, call)
 	if rc.Outcome == contracts.Ran {
-		// Every act's declaration: the spine's, above free; a free act's
-		// own effects where the spine gives none.
+		// Every act's declaration, as the spine attaches it (a free act's too).
 		if d := wire.Declaration(rc.Declaration, c.Why); d != nil {
 			fmt.Print(indent(keeper.DeclarationLines(d, "the keeper")))
-		} else {
-			does, _ := h.sp.Does(c.Act)
-			eff := strings.Join(does.Effects, "; ")
-			if eff == "" {
-				eff = "none declared"
-			}
-			fmt.Printf("      == Security declaration (a free act: the spine gives none; its own effects) ==\n      The act:      %s\n      Effects:      %s\n      High touch:   none\n", c.Act, eff)
 		}
 	}
 	if rc.Outcome == contracts.Ran && !h.t.reads[c.Act] {

@@ -110,7 +110,7 @@ func (s *Steward) setup() {
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
 				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"},
-				{Name: "last", Kind: "bool", Says: "only on an item that asks for an order's objectives: true on the order's last part, false while parts of it remain to propose"}}},
+				{Name: "last", Kind: "bool", Says: "only on an item that asks for an order's objectives: false while parts of the order remain to propose; true, or left out, on its last part"}}},
 		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and new objectives to add, each judged by the store as a proposal. Or say no change.",
 			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
@@ -629,7 +629,9 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: s.checkName(str(p.Args["check"], "")),
 			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
-		last := p.Args["last"] == true || str(p.Args["last"], "") == "true" // declared, so said: unsaid is false
+		// Unsaid is the last part (a mind that never says it ends the ask as
+		// before); false is what she says on purpose while parts remain.
+		last := p.Args["last"] != false && str(p.Args["last"], "") != "false"
 		pr.Last = &last
 		ignored := s.strayJudge(&pr)
 		if r := s.settledBy(pr); r != nil {
