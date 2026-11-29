@@ -163,7 +163,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			if pic == "" {
 				cv.Tell("[beeKeeper] What her senses show now: nothing.")
 			} else {
-				cv.Tell("[beeKeeper] What her senses show now (the board's picture, computed now from the world):\n- " + pic)
+				cv.Tell("[beeKeeper] What your eyes and ears tell you now, read just now from the house (answer from these when asked about it):\n- " + pic)
 			}
 			for _, l := range strings.Split(pic, "\n- ") {
 				fmt.Printf("      SEES  %s\n", nonEmptyLine(l, "nothing"))

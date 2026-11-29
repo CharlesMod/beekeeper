@@ -1182,7 +1182,9 @@ func run(c conf) (code int, err error) {
 			apply()
 			var pic []string
 			for _, l := range store.Board().Picture {
-				pic = append(pic, l.Shown)
+				if !strings.Contains(l.Shown, ".organ/") { // her organs' own health is not the room
+					pic = append(pic, l.Shown)
+				}
 			}
 			return pic
 		})
