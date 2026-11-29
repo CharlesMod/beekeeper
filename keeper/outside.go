@@ -19,7 +19,7 @@ type Origin struct {
 
 // Origins are the call's arguments by where their text came from
 // (Call.Sources), outside words first. owner is the name her own words go
-// by in the sources ("keeper"). An argument with no source is the model's.
+// by in the sources ("keeper"). An argument with no source is outside.
 func Origins(c Call, owner string) []Origin {
 	if owner == "" {
 		owner = "keeper"
@@ -28,7 +28,7 @@ func Origins(c Call, owner string) []Origin {
 	for arg, v := range c.Args {
 		from := c.Sources[arg]
 		if from == "" {
-			from = "model"
+			from = Unknown // a source not given is never clean
 		}
 		whose := "outside"
 		switch from {

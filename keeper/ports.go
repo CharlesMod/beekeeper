@@ -67,6 +67,10 @@ type Receipt struct {
 	Facts   map[string]any `json:"facts,omitempty"`
 	Settled string         `json:"settled,omitempty"` // the rung that checked it
 	At      time.Time      `json:"at"`
+	// Declaration is the gate's security declaration for a held act, when
+	// the spine writes one (the doors show it, and take no typed yes when
+	// its tier is fingerprint).
+	Declaration *Declaration `json:"declaration,omitempty"`
 }
 
 // Worked says whether the act is in the state it asked for.

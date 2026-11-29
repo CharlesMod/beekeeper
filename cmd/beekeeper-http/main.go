@@ -31,6 +31,7 @@ import (
 type held struct {
 	thread, why string
 	origins     []keeper.Origin // where each argument's words came from, outside words first
+	decl        *keeper.Declaration
 }
 
 type thread struct {
@@ -146,7 +147,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
 		if err := sp.Plug(contracts.Plug{Name: "http", Kind: "lobe", Where: "this door",
-			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}}}, nil); err != nil {
+			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}}}, nil); err != nil {
 			return err
 		}
 		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
@@ -325,6 +326,10 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	if !body.Stream {
 		var all strings.Builder
 		_, err := t.c.Say(r.Context(), words, func(kind, tx string) {
+			if kind == "acting" {
+				s.acting(r.Context(), tx, name)
+				return
+			}
 			if kind == "text" {
 				all.WriteString(tx)
 			} else {
@@ -354,6 +359,10 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	send(chunk(map[string]string{"role": "assistant", "content": ""}, nil))
 	_, err = t.c.Say(r.Context(), words, func(kind, tx string) {
+		if kind == "acting" {
+			s.acting(r.Context(), tx, name)
+			return
+		}
 		if kind != "text" {
 			// A choice: the harness's own lines (facts, acts) are sent as
 			// content, wrapped in newlines, so a person sees them.
@@ -382,7 +391,7 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	r := h.s.gate.Act(ctx, c)
 	if r.Outcome == "held" && r.HeldAs != "" {
 		h.s.mu.Lock()
-		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy, keeper.Origins(c, "keeper")}
+		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy, keeper.Origins(c, "keeper"), r.Declaration}
 		h.s.mu.Unlock()
 		fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true, \"saw\": <its held_why>}\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs)
 	}
@@ -392,7 +401,10 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 // owner is the owner's route, the door "http:owner": GET lists the acts
 // held, each with its held_why and where each argument's words came from
 // (origins: whose "yours", "the model's" or "outside", outside words
-// first); POST {"id", "yes", "saw"} answers one, saw being the held_why
+// first), and, when the gate wrote one, its declaration (declaration, and
+// laid: as the terminal shows it; typed_yes false and waits when its tier
+// is fingerprint, which no POST answers); POST {"id", "yes", "saw"}
+// answers one, saw being the held_why
 // she was shown (a yes is remembered only for that very reason; without
 // saw it runs once and is not remembered). It answers only on loopback,
 // and only a JSON body, so a page
@@ -415,7 +427,16 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{}
 		s.mu.Lock()
 		for id, act := range s.gate.Waiting() {
-			out[id] = map[string]any{"act": act, "held_why": s.holds[id].why, "origins": s.holds[id].origins}
+			h := s.holds[id]
+			one := map[string]any{"act": act, "held_why": h.why, "origins": h.origins, "typed_yes": h.decl.Typed()}
+			if h.decl != nil {
+				one["declaration"] = h.decl
+				one["laid"] = keeper.DeclarationLines(h.decl, "keeper")
+				if !h.decl.Typed() {
+					one["waits"] = h.decl.Waits()
+				}
+			}
+			out[id] = one
 		}
 		s.mu.Unlock()
 		json.NewEncoder(w).Encode(out)
@@ -431,6 +452,14 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.ID == "" {
 			http.Error(w, "send JSON: {\"id\": \"hold-1\", \"yes\": true}", http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		h, known := s.holds[a.ID]
+		s.mu.Unlock()
+		if known && !h.decl.Typed() {
+			// a fingerprint, or never: no typed word answers it
+			http.Error(w, "not taken: "+h.decl.Waits(), http.StatusForbidden)
 			return
 		}
 		var saw []string
@@ -469,4 +498,18 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 func order(door, by, words string) contracts.Reading {
 	return contracts.Reading{Name: "keeper.order", Kind: contracts.Happening, Says: map[string]any{"words": words, "by": by},
 		Known: contracts.Known{By: door, How: contracts.Told}, At: time.Now()}
+}
+
+// acting says the reading keeper.acting (act, thread) through the door:
+// her mind's first move this turn is an act and no words, before the act
+// runs, so a reflex can say something while it does.
+func (s *server) acting(ctx context.Context, act, thread string) {
+	if s.spine == nil {
+		return
+	}
+	rd := contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening, Says: map[string]any{"act": act, "thread": thread},
+		Known: contracts.Known{By: "http", How: contracts.Computed}, At: time.Now()}
+	if _, err := s.spine.Say(ctx, rd); err != nil {
+		fmt.Fprintln(os.Stderr, "[spine]", err)
+	}
 }

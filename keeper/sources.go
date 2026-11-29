@@ -114,35 +114,48 @@ func clipRunes(t string, n int) string {
 // Reset forgets what was laid: a new window.
 func (s *Sources) Reset() { s.pieces = nil }
 
-// Of says where each argument's text came from. Arguments that are not
-// text (numbers, yes or no) are left out.
+// Unknown is the source of an argument whose source cannot be told. It is
+// never clean: it reads as outside (its first word is no kind the warden
+// knows, so she counts it as someone else's).
+const Unknown = "outside (not known)"
+
+// Of says where each argument's text came from: every argument has one,
+// whatever its kind (a number or a yes is found by its text like any
+// other). With no record of what was laid (a nil or empty Sources),
+// every argument is Unknown, never the model's or the keeper's.
 func (s *Sources) Of(args map[string]any) map[string]string {
 	if len(args) == 0 {
 		return nil
 	}
 	out := map[string]string{}
 	for k, v := range args {
+		if s == nil || len(s.pieces) == 0 {
+			out[k] = Unknown
+			continue
+		}
 		t := textOf(v)
-		if t == "" {
+		if strings.TrimSpace(t) == "" {
+			out[k] = "model" // no words to have come from anywhere
 			continue
 		}
 		out[k] = s.of(t)
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	return out
 }
 
+// textOf is an argument's value as the text it would be found by.
 func textOf(v any) string {
 	switch x := v.(type) {
 	case string:
 		return x
-	case []any, []string, map[string]any:
-		b, _ := json.Marshal(x)
-		return string(b)
+	case nil:
+		return ""
 	}
-	return ""
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return string(b)
 }
 
 // of finds the newest piece that holds t, or a run of it. Read text wins
@@ -165,7 +178,7 @@ func (s *Sources) of(t string) string {
 				return true
 			}
 		}
-		return false
+		return strings.Contains(p.text, t[len(t)-run:]) // the last run, which the steps may pass
 	}
 	person := ""
 	for i := len(s.pieces) - 1; i >= 0; i-- {

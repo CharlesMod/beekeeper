@@ -87,8 +87,20 @@ func (o owner) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	if r.HeldWhy != "" {
 		why = " Held because: " + r.HeldWhy + "."
 	}
-	fmt.Printf("\n[held] %s %s waits for the owner's word (%s).%s\nWhere its words came from:\n%s\nYou are the owner here. Run it? [y/N] ",
-		c.Act, args, r.HeldAs, why, keeper.OriginLines(keeper.Origins(c, "keeper")))
+	if d := r.Declaration; d != nil {
+		// The gate's declaration, as code wrote it. A tier a typed yes
+		// cannot answer is shown and left held: nothing typed here lets it
+		// run.
+		fmt.Printf("\n[held] %s (%s).%s\n%s\n", c.Act, r.HeldAs, why, keeper.DeclarationLines(d, "keeper"))
+		if !d.Typed() {
+			fmt.Printf("[held] %s\n", d.Waits())
+			return r
+		}
+		fmt.Print("You are the owner here. Run it? [y/N] ")
+	} else {
+		fmt.Printf("\n[held] %s %s waits for the owner's word (%s).%s\nWhere its words came from:\n%s\nYou are the owner here. Run it? [y/N] ",
+			c.Act, args, r.HeldAs, why, keeper.OriginLines(keeper.Origins(c, "keeper")))
+	}
 	yes := false
 	select {
 	case l, ok := <-o.lines:
@@ -175,7 +187,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
 		if err := sp.Plug(contracts.Plug{Name: "typed:keeper", Kind: "lobe", Where: "this door",
-			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}}}, nil); err != nil {
+			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}}}, nil); err != nil {
 			return err
 		}
 		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
@@ -262,6 +274,15 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		}
 		_, err := c.Say(ctx, line, func(kind, text string) {
 			switch kind {
+			case "acting":
+				// her mind answered with an act and no words: a reflex may
+				// speak while it runs
+				if said != nil {
+					if _, err := said.Say(ctx, acting("typed:keeper", text, name)); err != nil {
+						fmt.Fprintln(os.Stderr, "[spine]", err)
+					}
+				}
+				fmt.Fprintf(os.Stderr, "%s[acting] %s: her first move is an act (keeper.acting)%s\n", dim, text, off)
 			case "text":
 				if !open {
 					fmt.Print("bee> ")
@@ -297,4 +318,12 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 func order(door, by, words string) contracts.Reading {
 	return contracts.Reading{Name: "keeper.order", Kind: contracts.Happening, Says: map[string]any{"words": words, "by": by},
 		Known: contracts.Known{By: door, How: contracts.Told}, At: time.Now()}
+}
+
+// acting is the reading keeper.acting (act, thread): her mind's first move
+// this turn is an act and no words, said before the act runs, so a reflex
+// can say something while it does. It claims nothing: the act has not run.
+func acting(door, act, thread string) contracts.Reading {
+	return contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening, Says: map[string]any{"act": act, "thread": thread},
+		Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()}
 }

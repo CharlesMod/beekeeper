@@ -24,7 +24,9 @@ How the work goes:
 // Out is where a conversation sends what the person should see, as it is
 // made: kind "text" is the reply's words, released a sentence at a time;
 // "fact" is the harness's own word to the person (the mind is away, a
-// compaction ran); "act" is an act done and its outcome.
+// compaction ran); "act" is an act done and its outcome; "acting", with
+// the act's name, is said once in a turn when her mind's first move is an
+// act and no words, before the act runs.
 type Out func(kind, text string)
 
 // Conversation talks with a person over many turns. Its thread is kept
@@ -232,6 +234,13 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: text})
 			c.last = append(msgs, engine.Message{Role: "assistant", Content: rep.Content})
 			return text, nil
+		}
+		if round == 1 && strings.TrimSpace(sent.String()) == "" {
+			// Her mind's first move this turn is an act, with no words
+			// before it: the door says so at once, before the act runs, so
+			// a reflex can say something while it does (Rocky's
+			// acknowledgements). Never a claim: the act has not run.
+			out("acting", ans.Proposals[0].Act)
 		}
 		c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: ans.Text, Calls: callsOf(ans)})
 		for _, p := range ans.Proposals {
