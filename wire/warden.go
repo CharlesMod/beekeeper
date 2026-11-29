@@ -26,28 +26,38 @@ type Warden struct {
 	Rules *wgate.Rules
 	One   *keeper.One     // nil: her rules alone
 	Ask   *keeper.AskFile // how the model's question is laid
-	// AskedFor gives the keeper's words that began the task, until the
-	// spine's call carries them (owed: Call.AskedFor on contracts.Call).
-	AskedFor func(contracts.Call) string
 }
 
 // LoadWarden reads the warden's rules and mind from her folder in a bees
 // checkout (bees/warden), with one asking the model, or nil for rules alone.
-func LoadWarden(bees string, one *keeper.One) (*Warden, error) {
+// Her prints (her secret rules) are opened with key, the bytes a host hands
+// her (under a Hive, tend passes the leash's Key("warden/prints")); with no
+// key, from her owner-only place on this machine. Prints that cannot be
+// opened are said in the returned note, and her other rules still judge.
+func LoadWarden(bees string, one *keeper.One, key []byte) (*Warden, string, error) {
 	dir := filepath.Join(bees, "warden", "adapters", "gate")
 	rules, err := wgate.Load(filepath.Join(dir, "rules.json"))
 	if err != nil {
-		return nil, fmt.Errorf("the warden's rules: %w", err)
+		return nil, "", fmt.Errorf("the warden's rules: %w", err)
+	}
+	note := "her prints are open"
+	if key != nil {
+		err = rules.OpenPrintsWith(key)
+	} else {
+		err = rules.OpenPrints()
+	}
+	if err != nil {
+		note = "her prints are not open, so her secret rules cannot fire: " + err.Error()
 	}
 	w := &Warden{Rules: rules}
 	if one != nil {
 		ask, err := keeper.LoadAsk(filepath.Join(dir, "mind.json"))
 		if err != nil {
-			return nil, fmt.Errorf("the warden's mind: %w", err)
+			return nil, "", fmt.Errorf("the warden's mind: %w", err)
 		}
 		w.One, w.Ask = one, ask
 	}
-	return w, nil
+	return w, note, nil
 }
 
 var strictness = map[string]int{"allow": 0, "hold": 1, "refuse": 2}
@@ -70,7 +80,7 @@ func (w *Warden) Verdict(ctx context.Context, j contracts.JudgeForm) (contracts.
 
 // Judge serves where only a WardenPort is asked for.
 func (w *Warden) Judge(ctx context.Context, c contracts.Call) (spine.WardenVerdict, error) {
-	v, err := w.Verdict(ctx, contracts.JudgeForm{Call: c, Sources: c.Sources})
+	v, err := w.Verdict(ctx, contracts.JudgeForm{Call: c, Sources: c.Sources, AskedFor: c.AskedFor})
 	return spine.WardenVerdict{Says: v.Says, Why: v.Why, Lifts: v.Lifts}, err
 }
 
@@ -88,10 +98,8 @@ func (w *Warden) model(ctx context.Context, j contracts.JudgeForm, byRules contr
 	if byRules.Says != "allow" {
 		parts["what her rules found"] = byRules.Says + ": " + byRules.Why
 	}
-	if w.AskedFor != nil {
-		if s := w.AskedFor(j.Call); s != "" {
-			parts["the keeper's words"] = s
-		}
+	if j.AskedFor != "" { // the keeper's words that began the task, from the gate's judge
+		parts["the keeper's words"] = j.AskedFor
 	}
 	q := w.Ask.Lay("warden", j.Call.ID, parts)
 	ans, _, err := w.One.Ask(ctx, q)
@@ -101,17 +109,26 @@ func (w *Warden) model(ctx context.Context, j contracts.JudgeForm, byRules contr
 	var a struct{ Says, Why, Words string }
 	_ = json.Unmarshal(ans, &a)
 	if a.Says != "allow" {
-		found := false
+		found := a.Words != "" && strings.Contains(q.Words, a.Words) // the keeper's words are in the question too
 		for _, d := range q.Data {
 			found = found || a.Words != "" && strings.Contains(d.Text, a.Words)
 		}
 		if !found {
-			return contracts.Verdict{Says: "hold", Why: fmt.Sprintf("it said %s, quoting %q, which is not in the question", a.Says, a.Words)}
+			return contracts.Verdict{Says: "hold", Why: fmt.Sprintf("it said %s, quoting %q, which is not in the question", a.Says, a.Words),
+				Lifts: "the owner's word on the act"}
 		}
+		lifts := "the owner's word on the act"
+		if a.Says == "refuse" {
+			lifts = "the act without " + strconvQuote(a.Words) + ", or the keeper asking for it in her own words"
+		}
+		return contracts.Verdict{Says: a.Says, Why: a.Why + " (" + strconvQuote(a.Words) + ")", Lifts: lifts}
 	}
-	quote := "no words"
-	if a.Words != "" {
-		quote = fmt.Sprintf("%q", a.Words)
+	return contracts.Verdict{Says: a.Says, Why: a.Why + " (" + strconvQuote(a.Words) + ")"}
+}
+
+func strconvQuote(s string) string {
+	if s == "" {
+		return "no words"
 	}
-	return contracts.Verdict{Says: a.Says, Why: a.Why + " (" + quote + ")"}
+	return fmt.Sprintf("%q", s)
 }
