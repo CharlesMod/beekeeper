@@ -106,7 +106,6 @@ func (s *Steward) setup() {
 		Act{Name: "propose", Own: true, Says: "Propose a goal for an item that asks for one. Pick its check from the world's list by name; code refuses a check not on it and lists what is. A goal only a judge can settle names the judge instead.",
 			Params: []Param{{Name: "says", Kind: "text", Says: "what the goal is, in words", Required: true, MaxLen: 200},
 				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list")},
-				{Name: "judge", Kind: "text", Says: "in place of a check: the judge that settles it by looking or reading", Valid: s.judges},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
 				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"}}},
@@ -116,11 +115,37 @@ func (s *Steward) setup() {
 				{Name: "add", Kind: "objects", Says: "new objectives to add, each judged by the store as a proposal, in order",
 					Items: []Param{{Name: "says", Kind: "text", Says: "the objective, in words", Required: true, MaxLen: 200},
 						{Name: "check", Kind: "text", Says: s.checkSays("its check: the name of a check on the world's list")},
-						{Name: "judge", Kind: "text", Says: "in place of a check: the judge that settles it by looking or reading", Valid: s.judges},
 						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
 						{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated"}}},
 				{Name: "no_change", Kind: "bool", Says: "true: the board stands as it is"}}},
 	)
+	// judge is offered only when she has judges: in place of a check, one
+	// of them (code holds a goal to one of the two).
+	for i, a := range s.acts {
+		if !a.Own || (a.Name != "propose" && a.Name != "review") {
+			continue
+		}
+		if len(s.Judges) == 0 {
+			if a.Name == "propose" {
+				a.Says = strings.TrimSuffix(a.Says, " A goal only a judge can settle names the judge instead.")
+			}
+			s.acts[i] = a
+			continue
+		}
+		j := Param{Name: "judge", Kind: "text", Says: "in place of a check, only where no check can tell: one of her judges, " + strings.Join(s.Judges, ", ") + "; leave it out when you name a check"}
+		if a.Name == "propose" {
+			a.Params = append(append(append([]Param{}, a.Params[:2]...), j), a.Params[2:]...)
+		} else {
+			ps := append([]Param{}, a.Params...)
+			for k := range ps {
+				if ps[k].Name == "add" {
+					ps[k].Items = append(append(append([]Param{}, ps[k].Items[:2]...), j), ps[k].Items[2:]...)
+				}
+			}
+			a.Params = ps
+		}
+		s.acts[i] = a
+	}
 	// An act that has checks on the world's list fitting it is offered
 	// "expect": the check the model predicts the act will make hold.
 	for i, a := range s.acts {
@@ -363,6 +388,17 @@ func (s *Steward) checkLines(r *Refusal) *Refusal {
 // settledBy refuses a proposal that names no way to be settled, or two,
 // or a judge she has not: a goal is settled by a check on the world's
 // list or by one of her judges, one of the two.
+// strayJudge drops a judge that is not one of hers from a proposal that
+// names a check: the check settles it. It says so, for the receipt.
+func (s *Steward) strayJudge(p *Proposal) string {
+	if p.Check == "" || p.Judge == "" || slices.Contains(s.Judges, p.Judge) {
+		return ""
+	}
+	j := p.Judge
+	p.Judge = ""
+	return fmt.Sprintf(" Its judge %q was let be: it is not one of her judges, and the check %s settles it.", j, p.Check)
+}
+
 func (s *Steward) settledBy(p Proposal) *Refusal {
 	switch {
 	case p.Check != "" && p.Judge != "":
@@ -564,6 +600,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: s.checkName(str(p.Args["check"], "")),
 			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
+		ignored := s.strayJudge(&pr)
 		if r := s.settledBy(pr); r != nil {
 			return refuse("propose", r)
 		}
@@ -574,7 +611,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		if ref != nil {
 			return refuse("propose", s.checkLines(ref))
 		}
-		t.Text = "[beeKeeper] the store accepted the proposal as goal " + g + "."
+		t.Text = "[beeKeeper] the store accepted the proposal as goal " + g + "." + ignored
 		t.Stub = t.Text
 		s.record = append(s.record, p.Signature()+" -> accepted as "+g)
 		return t, true, false
@@ -584,6 +621,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		adds, _ := p.Args["add"].([]map[string]any)
 		for _, a := range adds {
 			add := Proposal{Kind: "objective", Says: str(a["says"], ""), Check: s.checkName(str(a["check"], "")), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], "")), Judge: str(a["judge"], "")}
+			s.strayJudge(&add)
 			if r := s.settledBy(add); r != nil {
 				return refuse("review", r)
 			}

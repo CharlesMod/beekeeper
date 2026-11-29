@@ -874,8 +874,11 @@ func run(c conf) (int, error) {
 			}
 		}
 		if !claimed {
+			// keeper.acting too, said when a typed order comes, as the
+			// conversation's keyboard says it: her reflex may answer it.
 			if err := sp.Plug(contracts.Plug{Name: "door", Kind: "lobe",
-				Senses: []contracts.SenseDecl{{Name: keeperOrder(world).Reading, Kind: contracts.Happening}}}, nil); err != nil {
+				Senses: []contracts.SenseDecl{{Name: keeperOrder(world).Reading, Kind: contracts.Happening},
+					{Name: "keeper.acting", Kind: contracts.Happening}}}, nil); err != nil {
 				return Fell, err
 			}
 		}
@@ -1131,8 +1134,15 @@ func run(c conf) (int, error) {
 					Known: contracts.Known{By: "door", How: contracts.Told, Route: door}}
 				qmu.Lock()
 				own = append(own, r)
+				if door == "typed:keeper" {
+					own = append(own, contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening, At: time.Now(),
+						Says: map[string]any{"act": "order"}, Known: contracts.Known{By: "door", How: contracts.Told, Route: door}})
+				}
 				qmu.Unlock()
 				fmt.Printf("== asked, by %s, through %s: said as %s\n", by, door, o.Reading)
+				if door == "typed:keeper" {
+					fmt.Println("      keeper.acting: a typed order came")
+				}
 			} else {
 				id, err := store.Ordered(by, asked)
 				if err != nil {
