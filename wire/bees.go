@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
 	"github.com/CharlesMod/bees/anatomy/ganglia"
@@ -278,8 +279,7 @@ func (m Memory) Recall(f []keeper.Field, objective string) []keeper.Recalled {
 		items = m.Mem.RecallFor(objective, situation(f))
 	}
 	for _, it := range items {
-		out = append(out, keeper.Recalled{Kind: string(it.Kind), Text: it.Text, Check: string(it.Check),
-			Result: string(it.Result), Source: it.Source, Unchecked: it.Unchecked})
+		out = append(out, recalled(it))
 	}
 	return out
 }
@@ -364,3 +364,13 @@ func PlugHandsWith(sp *spine.Spine, keep string) error {
 	return ganglia.PlugWith(sp, k, ganglia.Options{})
 }
 
+// recalled is one of memory's items as keeper's: for words and said, who
+// said them (the person's name, from the ids memory keeps) and when.
+func recalled(it mb.Item) keeper.Recalled {
+	return keeper.Recalled{Kind: string(it.Kind), Text: it.Text, Check: string(it.Check),
+		Result: string(it.Result), Source: it.Source, Unchecked: it.Unchecked,
+		By: strings.Join(it.About, ", "), At: it.At}
+}
+
+// Recalled is recalled, for a host's own recall (by words).
+func Recalled(it mb.Item) keeper.Recalled { return recalled(it) }

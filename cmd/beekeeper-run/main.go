@@ -602,7 +602,13 @@ func run(c conf) (int, error) {
 		t.wakes++
 		wakes++
 		thing := thingOf(ev.Reading)
-		says, _ := json.Marshal(ev.Reading.Says)
+		laid := map[string]any{}
+		for k, v := range ev.Reading.Says {
+			if k != "printed" { // everything a command printed is for checks, never laid
+				laid[k] = v
+			}
+		}
+		says, _ := json.Marshal(laid)
 		fmt.Printf("\nWAKE  %s (severity %d), on %s %s\n", ev.Rule, ev.Severity, thing, clip(string(says), 120))
 		if len(ev.Leans) > 0 {
 			// Her wake says what it leans on: an order it raises weighs so.
@@ -886,7 +892,7 @@ func run(c conf) (int, error) {
 			cv.Card = card
 			fmt.Println("== her card:", p)
 		}
-		return converse(ctx, cv, c.State, mem, c.Order, in)
+		return converse(ctx, cv, sp, &card, c.State, mem, c.Order, in)
 	}
 	if c.Window {
 		windowOnce = true
