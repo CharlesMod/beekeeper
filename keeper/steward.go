@@ -41,9 +41,9 @@ type Steward struct {
 	// Shelf, if set, keeps clipped results whole.
 	Shelf *Shelf
 
-	acts   []Act
-	tools  []engine.Tool
-	guard  *Guard
+	acts     []Act
+	tools    []engine.Tool
+	guard    *Guard
 	record   []string
 	seq      int
 	accepted string

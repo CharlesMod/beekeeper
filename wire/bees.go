@@ -7,11 +7,10 @@ package wire
 import (
 	"context"
 
-
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
-	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/ganglia"
 	"github.com/CharlesMod/bees/anatomy/ganglia/kit"
+	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 
@@ -171,13 +170,14 @@ func (m Memory) Recall(f []keeper.Field, objective string) []keeper.Recalled {
 	return out
 }
 
-func (m Memory) Note(text string, f []keeper.Field) (string, error) { return m.Mem.Note(text, situation(f)) }
+func (m Memory) Note(text string, f []keeper.Field) (string, error) {
+	return m.Mem.Note(text, situation(f))
+}
 
 func (m Memory) Heard(words string) error {
 	_, err := m.Mem.Record(mb.ByPerson, "said", words)
 	return err
 }
-
 
 // --- ganglia: the starter kit of four system hands ---
 

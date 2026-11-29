@@ -17,12 +17,12 @@ import (
 // Call is one act carried down to the hands, in the spine's act contract
 // (bees anatomy/spine/contracts/act.md). The JSON names are the contract's.
 type Call struct {
-	ID     string         `json:"id"`
-	Item   string         `json:"item,omitempty"`
-	Act    string         `json:"act"`
-	Realm  string         `json:"realm"` // "world" or "system"
-	Args   map[string]any `json:"args,omitempty"`
-	Why    string         `json:"why,omitempty"`
+	ID    string         `json:"id"`
+	Item  string         `json:"item,omitempty"`
+	Act   string         `json:"act"`
+	Realm string         `json:"realm"` // "world" or "system"
+	Args  map[string]any `json:"args,omitempty"`
+	Why   string         `json:"why,omitempty"`
 	// Expect is the change predicted, as a check from the world's list,
 	// logged before the act and run after it by the goal store.
 	Expect *Check `json:"expect,omitempty"`
