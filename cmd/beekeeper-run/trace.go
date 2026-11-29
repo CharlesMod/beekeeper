@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +21,7 @@ import (
 
 // work takes items, at a step boundary each, and works each until code ends
 // it, until the agenda has nothing to do, the mind is away, or the bound.
-func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, hold func(context.CancelFunc)) (still bool) {
+func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, hold func(context.CancelFunc), judged func(keeper.Item) bool) (still bool) {
 	for n := 0; n < most && ctx.Err() == nil && !over(); n++ {
 		it, err := st.Agenda.Next()
 		if err != nil {
@@ -29,6 +31,16 @@ func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, h
 		if it.Kind == "rest" {
 			fmt.Printf("\nREST  %s: the mind is not asked\n", it.Says)
 			return true
+		}
+		if it.Kind == "judge" {
+			// An objective to be judged goes to her judge, not to the mind
+			// that made what is judged. Asked once a run: unchecked after it
+			// waits for an event.
+			fmt.Printf("\nITEM  %s: %s, to be judged\n", it.ID, it.Says)
+			if !judged(it) {
+				return true
+			}
+			continue
 		}
 		ictx, cancel := context.WithCancel(ctx)
 		hold(cancel)
@@ -104,12 +116,12 @@ func (m memory) Note(text string, _ []keeper.Field) (string, error) {
 type hands struct {
 	sp      *spine.Spine
 	t       *tally
-	lists   map[string]bool                                                        // "verb.arg" declared a list
-	after   func(keeper.Receipt)                                                   // what the runner does on a receipt, before the store takes it
-	becomes func(contracts.Reading)                                                // a receipt that is also a reading: said after the store takes it
-	record  func(string)                                                           // the receipt, to memory's record
-	asked   func(goal string) string                                               // the door whose words asked for the goal's order, if a person's
-	owner   func(ctx context.Context, hold, what string) (contracts.Receipt, bool) // the owner at a terminal, if one is there
+	kinds   map[string]string                                                           // "verb.arg" declared a list or a map
+	after   func(keeper.Receipt)                                                        // what the runner does on a receipt, before the store takes it
+	becomes func(contracts.Reading)                                                     // a receipt that is also a reading: said after the store takes it
+	record  func(by, what, words string)                                                // an event to memory's record
+	asked   func(goal string) string                                                    // the door whose words asked for the goal's order, if a person's
+	owner   func(ctx context.Context, hold, what, why string) (contracts.Receipt, bool) // the owner at a terminal, if one is there
 }
 
 func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
@@ -129,14 +141,43 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		}
 	}
 	for k, v := range call.Args {
-		// One line given for an argument declared a list is its words.
-		if s, ok := v.(string); ok && h.lists[c.Act+"."+k] {
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		switch h.kinds[c.Act+"."+k] {
+		case "list": // one line given for a list is its words
 			call.Args[k] = strings.Fields(s)
+		case "map": // a map given as JSON text, or as "name=value, name=value"
+			m := map[string]any{}
+			if json.Unmarshal([]byte(s), &m) == nil {
+				call.Args[k] = m
+				continue
+			}
+			for _, kv := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' }) {
+				if n, val, ok := strings.Cut(strings.TrimSpace(kv), "="); ok {
+					val = strings.TrimSpace(val)
+					if i, err := strconv.Atoi(val); err == nil {
+						m[strings.TrimSpace(n)] = i
+					} else {
+						m[strings.TrimSpace(n)] = val
+					}
+				}
+			}
+			call.Args[k] = m
 		}
 	}
 	rc := h.sp.Act(ctx, call)
+	if rc.Facts == nil {
+		rc.Facts = map[string]any{}
+	}
+	if _, ok := rc.Facts["args"]; !ok && rc.Call.Args != nil {
+		// The arguments as the gate and hand took them, so a logged
+		// prediction settles on them, not on the mind's words.
+		rc.Facts["args"] = rc.Call.Args
+	}
 	if rc.Outcome == contracts.Held && h.owner != nil {
-		if w, ok := h.owner(ctx, rc.HeldAs, fmt.Sprintf("%s %s", c.Act, args)); ok {
+		if w, ok := h.owner(ctx, rc.HeldAs, fmt.Sprintf("%s %s", c.Act, args), rc.HeldWhy); ok {
 			rc = w
 		}
 	}
@@ -145,7 +186,15 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		h.becomes(*rc.Becomes)
 	}
 	if h.record != nil {
-		h.record(fmt.Sprintf("%s %s -> %s: %s", c.Act, args, r.Outcome, clip(r.Said, 200)))
+		h.record("spine", "receipt", fmt.Sprintf("%s %s -> %s: %s", c.Act, args, r.Outcome, clip(r.Said, 200)))
+		if c.Act == "speak" && r.Outcome == string(contracts.Ran) {
+			// What she said aloud is her reply, as memory keeps it.
+			for _, k := range []string{"text", "words"} {
+				if w, ok := c.Args[k].(string); ok && w != "" {
+					h.record(mb.ByMind, "said", w)
+				}
+			}
+		}
 	}
 	h.t.outcomes[r.Outcome]++
 	line := fmt.Sprintf("      receipt: %s", r.Outcome)

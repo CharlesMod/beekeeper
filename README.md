@@ -117,27 +117,33 @@ beekeeper-run -bee DIR -role R -state DIR -grant FILE -way SOCKET      # as tend
 
 Other flags: `-adapter`, `-body` (repeatable), `-bridge`, `-items`, `-results`, `-calls-as-text`, `-window`, `-warden-model`.
 
+### Round three
+
+- **Memory.** Recall and notes both under the store's `Situation()`; a person's words recorded about who said them (`RecordAbout`, the keeper's order about "keeper", a heard reading about its `who`); her spoken replies (`speak`) and a conversation's replies as `by: mind, what: said`; receipts; her limits from her `memory.json` (`ReadOptions`); the count written to `-state/count.jsonl` at every end, and printed.
+- **The conversation role** (`-role conversation`): a turn a line (`-order WORDS` or standard input), through `keeper.Conversation`, her thread under `-state/thread`; recall adds `RecallWords` of the person's latest words (never the words just said). The thread is never closed: the run rests (75) when the words end.
+- **Her judge.** A `judge` item goes to her own judge ask (an ask file in her adapter's folder that `keeper.LoadAsk` takes: the writer's `reader.json`, the artist's `eye.json`) through `keeper.One`, never to her steward's mind; the answer is `JudgedAs(goal, <name>, "model", ...)`. An answer that does not fit leaves the objective unchecked.
+- **The spine's doors.** `AskedFor` on the call; the card's `warden_model`; the reason shown to the owner passed to `WordThrough`; a wake's leans to `WokenFor`; `-start NAME` for a body's `starts` (the gamer's `replay`); `$STATE` in `body.json` args and env; a map argument from JSON text or `name=value, ...`; tend's line joined with `LineOptions{Calls: true}` (each call from the door, through her gate); `LetGo` for every goal of an order that is over; `Unmet` said at the start; a grant's `strictness`, never looser than her card's; `facts.args` on every receipt; the warden's prints opened.
+
 ### The offline flights
 
-Each from its owner's flight, against bees master:
-
-- **The writer** (`writer/example/flight/fly.sh`): the brief wakes her; she proposes at least 150 words, writes a bad draft, is refused `done`, writes the whole note; her page body reads it back and the order is done. Exit 0.
-- **The artist** (`artist/example/flight/`): from the ask to a chosen picture, all five objectives backed. Exit 0.
-- **The queen's steward** (no flight of hers yet; the runner's in `~/.local/share/hive03-flight/runner-2/flights/queen`): a note asked, written, read back by her house body: 0. A `run` held with nobody there: 75, the hold kept. At strictness warden a piped download held by the warden's rules: 75.
-- **The gamer** (`gamer/example/flight/`): rests, 75. The bedrooms standing goal fails at the first digest and centralComplex raises an order to mend it before food; her script has no answer for it, and her replay has no `/act/room`.
+- **The writer** (her fly.sh, with the runner's copy of her script that answers her reader): 0, every objective backed, "it reads well" by her reader.
+- **The artist** (her fly.sh, her body from `body.json`): 0.
+- **The queen's steward** (`~/.local/share/hive03-flight/runner-3/flights/queen/fly.sh`): a note, 0; a held run, 75; at warden by her grant, 75.
+- **The queen in conversation** (`flights/queen-talk`): two turns on the stand-in, his words from her card's examples of manner; the second turn recalls the first by its words. Her card (`persona.json`) is not laid yet: keeper's reader is owed.
+- **The gamer** (`-start replay`): 75, as the landed runner with her leans line: the two orders her "work stuck" wakes raise have no answer in her script.
 
 ### Not tried
 
-- **A real engine.** The flags are there (`-engine`, `-token`); nothing was sent to the engine on this machine, and its token was not read.
-- **A live game.** The gamer's body without `-replay` dials the bridge as her adapter does; it was not started against a game.
-- **tend.** Its line (`-way`) and `record.json` are read as its README says; tend itself was not run.
+- **A real engine**, **a live game**, **tend itself** (its line is joined as its README says; tend was not run).
 
 ### Still owed by others
 
-1. **`AskedFor` on the spine's call.** keeper fills `Call.AskedFor`; `contracts.Call` has no field for it, so the gate's warden gets it from the runner by hand (`Warden.AskedFor`).
-2. **The gamer's flight** against centralComplex-4: an answer for the breach order, and `/act/room` in the replay.
-3. **The card does not say when the warden's model answer is wanted**; the runner takes it as `-warden-model`.
-4. **Clocks left:** the gamer's live body's 30s ask of the bridge is hers to end.
+1. **keeper:** the persona reader and the one function that lays the card's voice; recall lines for `words` ("a person said, when") and `said` ("you said, unchecked"), which show as pad notes today; `asked_for` carrying all of the keeper's words in a task, not only the first.
+2. **Sealing:** memory's `Options.Seal` takes a sealer; leash's `Sealer` has the same `Seal`/`Unseal` shape, but beeKeeper does not import leash, and nothing hands the runner one yet (tend's line, or the grant).
+3. **The spine:** a receipt for a call up tend's line is not tapped, so the store and memory do not see acts from outside; `spine.Whole` for `centralcomplex.WholePath`.
+4. **The caste:** one place naming a bee's judge asks; the writer's card wakes on `run`, which ganglia now says as `command`.
+5. **The warden's print key under a Hive** (tend's `Key("warden/prints")`): on one machine her owner-only place is read.
+6. **The gamer's script** for her stuck-work orders. Her live body's 30s bridge ask is her clock to end.
 
 ## How the window is laid
 

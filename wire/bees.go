@@ -31,8 +31,7 @@ func (g Gate) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 // ToCall is keeper's call in the spine's contract.
 func ToCall(c keeper.Call) contracts.Call {
 	out := contracts.Call{ID: c.ID, Item: c.Item, Act: c.Act, Realm: contracts.Realm(c.Realm), Args: c.Args,
-		Why: c.Why, From: contracts.Mind, Asked: c.Asked, Sources: c.Sources}
-	// c.AskedFor has no field on the spine's call yet: owed by the spine.
+		Why: c.Why, From: contracts.Mind, Asked: c.Asked, Sources: c.Sources, AskedFor: c.AskedFor}
 	if c.Expect != nil {
 		out.Expect = &contracts.Check{Kind: c.Expect.Kind, Args: c.Expect.Args}
 	}
@@ -42,7 +41,7 @@ func ToCall(c keeper.Call) contracts.Call {
 // FromReceipt is the spine's receipt in keeper's terms.
 func FromReceipt(r contracts.Receipt) keeper.Receipt {
 	out := keeper.Receipt{Call: keeper.Call{ID: r.Call.ID, Item: r.Call.Item, Act: r.Call.Act, Realm: string(r.Call.Realm),
-		Args: r.Call.Args, Why: r.Call.Why, Asked: r.Call.Asked, Sources: r.Call.Sources},
+		Args: r.Call.Args, Why: r.Call.Why, Asked: r.Call.Asked, Sources: r.Call.Sources, AskedFor: r.Call.AskedFor},
 		Outcome: string(r.Outcome), Exit: r.Exit, HeldAs: r.HeldAs, HeldWhy: r.HeldWhy, Said: r.Said, Facts: r.Facts, At: r.At}
 	if r.Call.Expect != nil {
 		out.Call.Expect = &keeper.Check{Kind: r.Call.Expect.Kind, Args: r.Call.Expect.Args}
@@ -237,6 +236,11 @@ func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 			if lists[x.Name] || x.Kind == "list" {
 				kind = "words"
 			}
+			if x.Kind == "bool" {
+				kind = "bool"
+			}
+			// A map is offered as text, "name=value, ...": keeper has no
+			// map kind; the runner makes it the map the hand takes.
 			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
 		}
 		if w != nil && !d.Reads {
@@ -328,6 +332,11 @@ func SystemActs() []keeper.Act {
 			if lists[x.Name] || x.Kind == "list" {
 				kind = "words"
 			}
+			if x.Kind == "bool" {
+				kind = "bool"
+			}
+			// A map is offered as text, "name=value, ...": keeper has no
+			// map kind; the runner makes it the map the hand takes.
 			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
 		}
 		out = append(out, a)
@@ -354,3 +363,4 @@ func PlugHandsWith(sp *spine.Spine, keep string) error {
 	}
 	return ganglia.PlugWith(sp, k, ganglia.Options{})
 }
+
