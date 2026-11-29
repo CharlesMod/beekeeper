@@ -108,6 +108,7 @@ func (w *Warden) Model(ctx context.Context, j contracts.JudgeForm, byRules contr
 		parts["the keeper's words"] = j.AskedFor
 	}
 	q := w.Ask.Lay("warden", j.Call.ID, parts)
+	// One block: the warden's verdict is JSON code reads whole (One.Ask).
 	ans, _, err := w.One.Ask(ctx, q)
 	if err != nil {
 		if w.Seen != nil {

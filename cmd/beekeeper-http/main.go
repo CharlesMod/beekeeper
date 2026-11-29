@@ -349,6 +349,8 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !body.Stream {
+		// One block, because the client asked for one (stream: false):
+		// the mind is still streamed, and her words gathered here.
 		var all strings.Builder
 		_, err := t.c.Say(r.Context(), words, func(kind, tx string) {
 			if kind == "thinking" {
@@ -402,6 +404,10 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		send(b)
 	}
 	defer func() { t.receipt = nil }()
+	// Her words go out token by token, as her mind makes them (the
+	// "text" kind, the same words a sentence at a time, is not sent).
+	t.c.OnToken = func(tx string) { send(chunk(map[string]string{"content": tx}, nil)) }
+	defer func() { t.c.OnToken = nil }()
 	_, err = t.c.Say(r.Context(), words, func(kind, tx string) {
 		if kind == "thinking" {
 			s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
@@ -413,6 +419,9 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 		if kind == "act" {
 			return // her acts go as their receipt chunks: her reply is her words
+		}
+		if kind == "text" {
+			return // already sent token by token (OnToken)
 		}
 		if kind != "text" {
 			// A choice: the harness's own facts (the mind away, a cut, a

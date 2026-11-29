@@ -272,6 +272,14 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 				fmt.Fprintln(os.Stderr, "[spine]", err)
 			}
 		}
+		// Her words are printed token by token, as her mind makes them.
+		c.OnToken = func(text string) {
+			if !open {
+				fmt.Print("bee> ")
+				open = true
+			}
+			fmt.Print(text)
+		}
 		_, err := c.Say(ctx, line, func(kind, text string) {
 			switch kind {
 			case "thinking":
@@ -291,11 +299,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 				}
 				fmt.Fprintf(os.Stderr, "%s[acting] %s: her first move is an act (keeper.acting)%s\n", dim, text, off)
 			case "text":
-				if !open {
-					fmt.Print("bee> ")
-					open = true
-				}
-				fmt.Print(text)
+				// already printed token by token (OnToken)
 			default:
 				if open {
 					fmt.Println()

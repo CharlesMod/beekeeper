@@ -161,7 +161,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			}
 		}
 		windowOnce = true // -window: the window of each turn's first call
-		reply, err := cv.Say(ctx, words, func(kind, text string) {
+		_, err := cv.Say(ctx, words, func(kind, text string) {
 			if kind == "thinking" {
 				// her mind is first asked this turn: a filler reflex may answer it
 				sp.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening, At: time.Now(),
@@ -175,13 +175,18 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				fmt.Printf("      keeper.acting: her first answer is the act %s\n", text)
 				return
 			}
-			if kind != "text" {
-				fmt.Printf("      [%s] %s\n", kind, text)
+			if kind == "text" {
+				// Her words are spoken a sentence at a time as her mind
+				// makes them (a voice cannot take half a word), each
+				// through her gate and her mouth like any act (keeper tells
+				// memory the whole reply was said).
+				if strings.TrimSpace(text) != "" {
+					speak(strings.TrimSpace(text), asked)
+				}
+				return
 			}
+			fmt.Printf("      [%s] %s\n", kind, text)
 		})
-		if strings.TrimSpace(reply) != "" {
-			speak(reply, asked) // through her gate and her mouth, like any act (keeper tells memory it was said)
-		}
 		return err
 	}
 	typed := func(words string) error {

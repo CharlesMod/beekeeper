@@ -35,6 +35,11 @@ type Mind struct {
 	OnCall func(CallReport)
 	// OnAway gets each "mind is away" fact as it happens.
 	OnAway func(*engine.Away)
+	// Again, when set, is asked about a call that failed (not an away
+	// fact): true asks the mind once more. tries counts the calls made so
+	// far. A door sets it for an answer it knows passes (Poe's mind being
+	// re-formed answers 404 "no mind of that name is ready" for a moment).
+	Again func(ctx context.Context, err error, tries int) bool
 }
 
 // ask makes one call. When the mind is away it says so as a fact and asks
@@ -50,8 +55,11 @@ func (m *Mind) ask(ctx context.Context, role, item string, step int, q engine.Re
 // numbers of ask; msgs and tools are what was laid, for the meter.
 func (m *Mind) do(ctx context.Context, role, item string, step int, msgs []engine.Message, tools []engine.Tool,
 	call func(context.Context) (engine.Reply, error)) (engine.Reply, error) {
-	for {
+	for tries := 1; ; tries++ {
 		rep, err := call(ctx)
+		if err != nil && m.Again != nil && m.Again(ctx, err, tries) {
+			continue
+		}
 		var away *engine.Away
 		if errors.As(err, &away) {
 			if m.OnAway != nil {

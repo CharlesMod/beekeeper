@@ -227,6 +227,9 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		}
 		s.lay(w, it, board, feedback)
 		feedback = nil
+		// Not passed on as it comes: the steward's answer is one required
+		// call, read whole once made, and no person reads it as it is made
+		// (the call to the mind still streams).
 		rep, err := s.Mind.ask(ctx, "steward", it.ID, steps, engine.Request{Messages: w.Messages(), Tools: s.tools,
 			ToolChoice: "required", Sampler: "structured", MaxTokens: s.Settings.ReplyTokens, Slot: s.Slot}, nil)
 		if err != nil {

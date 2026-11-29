@@ -73,6 +73,7 @@ func run(tokenFile, owner, gateway, api, url, etoken string, useStd bool, dir, r
 	}
 	d := &discord.Door{Mind: &keeper.Mind{Engine: eng, OnCall: func(r keeper.CallReport) { fmt.Fprintln(os.Stderr, r.String()) }},
 		Settings: keeper.Defaults(), Dir: dir, Owner: owner}
+	d.Mind.Again = d.Reforming
 	if cardPath != "" {
 		c, err := keeper.LoadCard(cardPath, "")
 		if err != nil {

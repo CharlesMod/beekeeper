@@ -50,6 +50,7 @@ type Door struct {
 	mu      sync.Mutex
 	threads map[string]*thread
 	holds   map[string]held
+	typing  map[*typist]bool // the turns under way, each showing her typing
 }
 
 type thread struct {
@@ -108,33 +109,12 @@ func (d *Door) Heard(ctx context.Context, m Message) {
 			fmt.Println("[spine]", err)
 		}
 	}
-	var facts []string
-	reply, err := t.c.Say(ctx, m.Content, func(kind, text string) {
-		switch kind {
-		case "thinking":
-			if d.Spine != nil && door == OwnerDoor {
-				d.Spine.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening,
-					Says: map[string]any{"thread": t.c.Name}, Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()})
-			}
-		case "acting":
-			if d.Spine != nil && door == OwnerDoor {
-				d.Spine.Say(ctx, contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening,
-					Says: map[string]any{"act": text, "thread": t.c.Name}, Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()})
-			}
-		case "act", "fact":
-			facts = append(facts, text)
-		}
-	})
+	reply, err := d.turn(ctx, m.ChannelID, t, door, func(out keeper.Out) (string, error) { return t.c.Say(ctx, m.Content, out) })
 	if err != nil {
 		d.say(ctx, m.ChannelID, "[beeKeeper] "+err.Error())
 		return
 	}
 	fmt.Printf("[discord] heard %s in %s: %q\n[discord] said: %q\n", speaker, m.ChannelID, m.Content, reply)
-	out := reply
-	if len(facts) > 0 {
-		out = strings.Join(facts, "\n") + "\n" + reply
-	}
-	d.say(ctx, m.ChannelID, out)
 }
 
 // Hello opens a direct message with the keeper and has her say hello
@@ -155,13 +135,145 @@ func (d *Door) Hello(ctx context.Context, why string) error {
 		fmt.Println("[discord] the DM with the keeper is", ch, "(no hello: the thread is under way)")
 		return nil
 	}
-	reply, err := t.c.Greet(ctx, why, nil)
+	reply, err := d.turn(ctx, ch, t, "", func(out keeper.Out) (string, error) { return t.c.Greet(ctx, why, out) })
 	if err != nil {
 		return err
 	}
 	fmt.Printf("[discord] hello in %s: %q\n", ch, reply)
-	d.say(ctx, ch, reply)
 	return nil
+}
+
+// turn is one answer of hers in a channel, said by say. From the moment
+// her mind is asked until her words are posted, the channel shows her
+// typing; her words are posted a paragraph at a time as each is made, as
+// a friend sends a long answer in a few messages, and she is seen typing
+// again while the next is coming. The acts and facts of the turn ride in
+// order with her words. door, when it is the keeper's own, has her
+// thinking and her first act said on the spine. The reply is returned
+// whole.
+func (d *Door) turn(ctx context.Context, channel string, t *thread, door string, say func(keeper.Out) (string, error)) (string, error) {
+	p := &typist{d: d, channel: channel}
+	d.mu.Lock()
+	if d.typing == nil {
+		d.typing = map[*typist]bool{}
+	}
+	d.typing[p] = true
+	d.mu.Unlock()
+	defer func() { d.mu.Lock(); delete(d.typing, p); d.mu.Unlock() }()
+	p.poke(ctx, "her mind is asked", true)
+	// Every piece of her words, as her mind makes it, is the event that
+	// keeps her typing.
+	t.c.OnToken = func(string) { p.poke(ctx, "her words are coming", false) }
+	defer func() { t.c.OnToken = nil }()
+	var buf strings.Builder
+	// post sends what is made up to its last paragraph's end, or all of it
+	// at the end of the turn.
+	post := func(all bool) {
+		s := buf.String()
+		if !all {
+			i := strings.LastIndex(s, "\n\n")
+			if i < 0 {
+				return
+			}
+			buf.Reset()
+			buf.WriteString(s[i+2:])
+			s = s[:i]
+		} else {
+			buf.Reset()
+		}
+		if s = strings.TrimSpace(s); s != "" {
+			d.say(ctx, channel, s)
+			p.posted()
+		}
+	}
+	spoken := d.Spine != nil && door == OwnerDoor
+	reply, err := say(func(kind, text string) {
+		switch kind {
+		case "thinking":
+			if spoken {
+				d.Spine.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening,
+					Says: map[string]any{"thread": t.c.Name}, Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()})
+			}
+		case "acting":
+			if spoken {
+				d.Spine.Say(ctx, contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening,
+					Says: map[string]any{"act": text, "thread": t.c.Name}, Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()})
+			}
+			p.poke(ctx, "she acts", false)
+		case "text":
+			buf.WriteString(text)
+			post(false)
+		case "act", "fact":
+			if buf.Len() > 0 && !strings.HasSuffix(buf.String(), "\n") {
+				buf.WriteString("\n")
+			}
+			buf.WriteString(text + "\n")
+			p.poke(ctx, "she acts", false)
+		}
+	})
+	post(true)
+	return reply, err
+}
+
+// typist keeps "Rocky is typing" up in one channel for one turn. Discord
+// shows it for about ten seconds from each POST, so it is sent again when
+// an event of the turn (a piece of her words, an act) comes eight seconds
+// or more after the last one: no clock of its own, the words arriving are
+// what keeps it up. A turn that ends with nothing to say posts nothing,
+// and the indicator lapses by itself (Discord has no route to stop it).
+type typist struct {
+	d       *Door
+	channel string
+	mu      sync.Mutex
+	last    time.Time
+}
+
+func (p *typist) poke(ctx context.Context, why string, force bool) {
+	p.mu.Lock()
+	if !force && !p.last.IsZero() && time.Since(p.last) < 8*time.Second {
+		p.mu.Unlock()
+		return
+	}
+	p.last = time.Now()
+	p.mu.Unlock()
+	if err := p.d.Bot.Typing(ctx, p.channel); err != nil {
+		fmt.Println("[discord]", err)
+		return
+	}
+	fmt.Printf("[discord] typing in %s (%s)\n", p.channel, why)
+}
+
+// posted: a message of hers is posted, which ends the indicator; the next
+// piece of her words shows it again.
+func (p *typist) posted() { p.mu.Lock(); p.last = time.Time{}; p.mu.Unlock() }
+
+// Reforming is the door's answer to a failed call to her mind (set as
+// keeper.Mind.Again): Poe's mind being re-formed answers 404 "no mind of
+// that name is ready" until it is up again, and then she is asked once
+// more, while her typing stays up. A clock, chosen by the design session
+// (2026-11-29) for this one answer: the re-forming sends this client no
+// event it may read (owed by easyEngine: a "mind ready" event on a route a
+// client may follow). Three seconds apart, forty times (two minutes).
+func (d *Door) Reforming(ctx context.Context, err error, tries int) bool {
+	if !strings.Contains(err.Error(), "no mind of that name is ready") || tries > 40 {
+		return false
+	}
+	fmt.Printf("[discord] her mind is being re-formed (no mind of that name is ready); asking again in 3s (try %d)\n", tries+1)
+	d.mu.Lock()
+	var ps []*typist
+	for p := range d.typing {
+		ps = append(ps, p)
+	}
+	d.mu.Unlock()
+	for _, p := range ps {
+		p.poke(ctx, "her mind is being re-formed", true)
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(3 * time.Second):
+		return true
+	}
 }
 
 func (d *Door) isHold(id string) bool {

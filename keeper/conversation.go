@@ -45,6 +45,12 @@ type Conversation struct {
 	// as Call.Asked ("typed:keeper" for the terminal); Speaker is who they
 	// are in Call.Sources ("keeper" if empty).
 	Door, Speaker string
+	// OnToken, when set, is given every piece of her answer's words as the
+	// mind makes it, token by token, before the sentence they belong to is
+	// released as "text". A door that shows words as they come (a chat's
+	// stream, "Rocky is typing" on Discord) reads it; the "text" kind stays
+	// whole sentences, for doors that pass words on a sentence at a time.
+	OnToken func(string)
 	// Owner says whether a door is the owner's, as the spine says
 	// (spine.Owner). The person's words of the turn go on each call as
 	// Call.AskedFor only when Door is: by the door, never by the speaker's
@@ -216,8 +222,12 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 		}
 		msgs := c.w.Messages()
 		capped := c.room(msgs)
+		feed := rel.feed
+		if tok := c.OnToken; tok != nil {
+			feed = func(s string) { tok(s); rel.feed(s) }
+		}
 		rep, err := c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
-			ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot}, rel.feed)
+			ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot}, feed)
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
 				out("fact", "[beeKeeper] "+a.Error())
@@ -603,6 +613,8 @@ Previous summary: %s`, firstKept, c.Settings.SectionBytes, pj)
 	q := engine.Request{Messages: append(append([]engine.Message{}, msgs...), engine.Message{Role: "user", Content: ask}),
 		Tools: c.tools, ToolChoice: "none", JSONSchema: summarySchema(c.Settings.SectionBytes), Sampler: "structured",
 		MaxTokens: c.Settings.SectionBytes * 5 / 3, Slot: c.Slot}
+	// Not passed on as it comes: the summary is JSON for the window, read
+	// whole once it is made, and no person sees it (the call still streams).
 	rep, err := c.Mind.ask(ctx, "summary", c.Name, 0, q, nil)
 	if err != nil {
 		return prev, false

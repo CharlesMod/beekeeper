@@ -212,6 +212,27 @@ func (b *Bot) Say(ctx context.Context, channel, words string) error {
 	return nil
 }
 
+// Typing shows "<bot> is typing" in a channel (POST
+// /channels/{id}/typing). Discord keeps it up for about ten seconds, or
+// until the bot posts there.
+func (b *Bot) Typing(ctx context.Context, channel string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.API+"/channels/"+channel+"/typing", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bot "+b.token)
+	resp, err := b.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("typing in channel %s: %w", channel, err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("typing in channel %s: %s", channel, resp.Status)
+	}
+	return nil
+}
+
 // DM opens (or finds) the direct-message channel with a user, and gives its
 // id (POST /users/@me/channels).
 func (b *Bot) DM(ctx context.Context, user string) (string, error) {

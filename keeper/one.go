@@ -135,6 +135,9 @@ func (o *One) Ask(ctx context.Context, q Question) (json.RawMessage, engine.Repl
 	} else {
 		req := engine.Request{Messages: []engine.Message{{Role: "system", Content: sys}, {Role: "user", Content: user}},
 			JSONSchema: q.Shape, Sampler: sampler, MaxTokens: max, Slot: o.Slot}
+		// Not passed on as it comes: one structured answer (a verdict, a
+		// reading) is JSON read whole by code, never words a person sees
+		// as they come (the call to the mind still streams).
 		rep, err = o.Mind.ask(ctx, q.Role, q.Item, 1, req, nil)
 	}
 	if err != nil {
