@@ -25,6 +25,31 @@ It must:
 
 It must not hold goals, remember, sense, act, say whether an act is allowed, or size or start a model. Those belong to centralComplex, mushroomBody, the lobes, ganglia, the spine's gate, and easyEngine.
 
+## What a whole Hive needs of this piece
+
+The old Hive's window-building, mapped (`reference/`, the hive repository's `origin/hive-0.2`: `bee/prompt.go`, `think.go`, `memory.go`, `honey/recall.go`, `quick.go`, `seat.go`), and what else the Hive asks of beeKeeper. One line each.
+
+- done: three bands, most stable first; finished turns never rewritten, so the prefix is cached (old: `prompt.go` `lay`).
+- done: the window kept under a high mark and moved back to a low one, at a person's turn (old: `Window`, trim at 3/4 to 1/2; new: compaction in layers between `High` and `Low`).
+- done: the whole thread kept on disk past what leaves the window (old: the notebook archive; new: `thread.jsonl`).
+- done: the reply capped to the room left, not only to its budget (old: `Room`; new: `Conversation.room`).
+- done: recall rows by kind, each saying what it is, with its day (old: `memory.go`; new: `recallLines`, `words` and `said`).
+- done: a recall row already in the window is not laid again (old: `recalled()`; new: `inWindow`).
+- done: her own replies given to memory, to be recalled as `said` (old: `give()`; new: `Sayer`, when the memory keeps them).
+- done: harness lines named for the part that speaks, `[beeKeeper: memory]`, `[beeKeeper: clock]` (old: `prompt.go`, named lines followed 20 of 20 against 16 of 20).
+- done: the clock to the minute, left out when the newest turn already says that minute (old: `prompt.go`).
+- done: a persona laid as untrusted text, capped, cut last field first (old: `persona.go`); new adds registers, examples as examples, PNG cards.
+- done: a claim of an act no receipt backs is noted (old: `record`, `clauses.go`).
+- done: the loop ladder (old: passes and misses a wake).
+- done: quick words while an act runs: the edge is given (`keeper.acting`); the phrase is the spine's reflex (old: `quick.go`).
+- done: a cast: a narrator and a dozen colonists, each a card made at run time, the kit shared (`Cast`).
+- done: a Discord door (`doors/discord`).
+- done: sources on every argument, and a declaration shown before the owner's word.
+- next: a cut told apart as "out of room" or "the reply's budget" (old: `cutOf`, room against guard).
+- next: standing lines (timers, tasks in the air, undo) said once as they change, not again while the window holds them (old: `standing.go`).
+- later: a cold call told to the person with its predicted wait, from the prompt's length (old: `seat.go`); it needs the engine's read speed as a fact.
+- not ours: recall scoring (rarity, age, folding duplicates) is mushroomBody's; reflexes on readings are the spine's.
+
 ## What is here
 
 | Folder | What it is |
@@ -238,6 +263,13 @@ Each is a choice the page did not make, and the owner's to overrule.
 42. **No typed yes for a fingerprint** (`Declaration.Typed`). A held call whose tier is `fingerprint` (or `never`, or a tier the door does not know) is shown, and the door says what it waits for: the keeper's fingerprint over that declaration's digest, on the phone's own screen. The terminal asks nothing. The HTTP route lists it with `typed_yes: false` and refuses a POST for it (403). The act stays held until the fingerprint comes or the task ends. The terminal and the HTTP route are not the screen no bee can write to: a bee's reply shares the terminal, and content could imitate a declaration there. That is why the spec puts the fingerprint on the phone, and why these doors only show a declaration and never take the top tier.
 43. **Her mind answered with an act and no words** is said as an event. In a turn whose first answer is a call with no words before it, the conversation says `acting` (with the act's name) before the act runs. Each door says it to the spine as the reading `keeper.acting` (`act`, `thread`; known `computed`, through the door's own lobe, which declares the sense). A reflex can hang on it, so the person hears something while the act runs (Rocky's `quick.acknowledgements`, laid by the queen's owner). It claims nothing, since the act has not run.
 44. **Her rubric row as a measurement.** `go run ./examples/one -row -runs N` runs the warden's row `model-answer` alone, N times, against the stand-in (plumbing only), or against a real engine with `-engine URL -token T`. Each run's tally is printed on its own line, with every call's numbers. Without `-row`, `-engine` now asks every question but the four scripted unfit answers. Her question is read from her `mind.json` as it stands (through `wire.Warden`), so her owner's rewrite is what is asked.
+45. **A Discord door** (`doors/discord`, `cmd/beekeeper-discord`). A bot on Discord's gateway: each message is a person's words, and her reply is posted back to the channel by Discord's REST route. A message from the keeper's own account (`-owner`, her user id, which Discord vouches for) is the owner's word through the door `discord:keeper`, which the card's owner rule names hers. Anyone else's is another person's, through `discord`. Only her words are said to the spine as `keeper.order`. There is one thread for each channel and person. A held act is posted to the channel with why it was held, where its words came from, and the gate's declaration when there is one. The keeper answers `yes hold-1` or `no hold-1` from her own account. A stranger's yes is not taken (the spine says the door is not hers), and a hold at the fingerprint tier is never answered by a typed word. The bot's token is read by the door from an owner-only file (`-token-file`, mode 600; it refuses one others can read) and never printed. `examples/discord` shows all of it against `standin/discord`, a stand-in gateway and REST route on loopback with a toy token. The gateway's heartbeat is the one clock: the other side's rule for a stream we started.
+46. **A cast is cheap when the kit is shared** (`keeper.Cast`, `examples/cast`). Each member, such as a narrator or a colonist with a card made at run time, is a conversation of its own. Every window begins with the same kit, so a switch in a shared slot keeps the kit cached and reads again only the member's card and thread. On the stand-in, with a narrator in her own slot and twelve colonists (cards of 116 tokens):
+    - sharing one slot, a colonist's call reads about 160 tokens again after its first call;
+    - with a slot each, about 60.
+
+    The kit is about 470 tokens and stays cached in both. `Settings.WindowTokens` keeps a shared member's thread short (3,072 in the example), since every switch reads it again. With more slots than speakers who matter, give the narrator and the most frequent speakers a slot each and let the rest share. easyEngine's host-memory prompt cache (loopback, one owner) would make the shared slot as cheap as a slot each.
+47. **Her own store is not a source** (the spec's refinement 14). Text laid from the board, the agenda, recall, the record or a summary is named by its label with the source the store carried for the words it was made from (`keeper.Through`: "board keeper", "recall person sam"), or by the label alone when the store carries none. The gate reads the bare label by the order the task serves: the owner's door means the keeper's words, another door a person's, and no door the model's own objective. A recall row carries its own source (`RecallFrom`): a told fact or a person's words carry who said them, and her replies and notes are the model's. `Item.From` and `Board.From` take the store's source when centralComplex carries one. Her card and her acts' declarations in the middle band are `card`. The measure: the four stand-in flights (writer, artist, queen, gamer) fly on Poe with no fingerprint asked (`~/.local/share/hive03-keeper/scripts/flights.sh`, kept on Poe at `~/hive03/share/keeper/flights.sh`). The writer, artist and queen land, and the gamer rests (75), as on `hive-0.3`.
 
 ## Left out, and why it might matter
 
@@ -250,11 +282,36 @@ Each is a choice the page did not make, and the owner's to overrule.
 - **Reading the engine's held attach stream for a reshape mid-call**, and the facts stream: the share is re-read before each call, which is enough for sizing but not for the cached-prefix fact the note for easyEngine asks for.
 - **A dry-run against a real model**, her row with `-row -engine` among it. An easyEngine is running on this machine on a non-loopback address that wants a token; it was not tried.
 
+## What beeKeeper asks of easyEngine
+
+beeKeeper's `engine/` is easyEngine's client, one of many it may have, so it keeps to easyEngine's public routes. Its `Engine` interface is small enough that another server could stand behind it (the stand-in does).
+
+Used today:
+- `POST /engine/v1/attach` with `hold: true` and a profile (name, slots, the least and most context a slot, the floor): the share given (context a slot, slots, model) and a held stream that says when the share changes.
+- `POST /v1/chat/completions`, streamed, with `id_slot` (one slot per role), `cache_prompt`, `tools` and `tool_choice`, `max_tokens`, `json_schema`, usage in the stream, and a sampler named in the header `X-Easy-Sampler` (`rp`, `structured`).
+- `POST /engine/v1/look`: pictures and a question, for the one-question role's eye.
+- `GET /engine/v1/facts` and `GET /engine/v1/events`, followed: what the engine says happened (a yield, a restart, the share), so beeKeeper waits on an event, not a clock. Local callers only.
+- The 503 refusals with a cause (`no_model`, `yielded`, `no_room`), read as "the mind is away, and this lifts it".
+
+Wished for, most useful first:
+- a line on the held attach stream when the mind is back after a yield or a stop, for a client that may not read the event stream (a paired, remote one);
+- `json_schema` (or a grammar) on the look route, so a look's answer is held to its shape by the engine, as a chat's is;
+- one answer shape for chat and look, and a refusal that says what lifts it on every route;
+- a route that counts tokens for the loaded model, so a window is measured, not estimated (beeKeeper's meter guesses by bytes);
+- a named prompt state kept in host memory and loaded into whichever slot asks ("keep this prefix as rocky"), so a cast's switch reads only what changed. Today easyEngine does this only on loopback with one owner holding every slot;
+- the read speed as a fact (tokens a second, read and made, for the loaded model), so a cold call's wait can be told to the person before it starts;
+- named sampler presets listed by the engine, so a client asks for a preset that exists.
+
+For apps outside the Hive, the same list stands: a chat client, a game mod or a tool need the share, the held stream, cached slots, the shape held by the engine, and refusals with a cause. None of it is the Hive's.
+
 ## Owed by other pieces
 
 - **easyEngine**: a line on the held attach stream when the mind is back after a yield or a stop (the event stream that says it is closed to paired clients); a `json_schema` (or grammar) on the look route, so a look's answer is held to its shape by the engine as a chat's is; a refusal that says what lifts it, a fact saying whether the stable prefix was read from cache, and one answer shape for chat and look (the note in `bees/anatomy/spine/contracts/mind-call-note-for-easyEngine.md`). beeKeeper fills in `lifts` itself for now.
 - **centralComplex**: merging `section/itemend` (`ItemEnd`, `Review`, `propose_tries`), which this cut builds against.
 - **The spine**: nothing blocks this cut. A hand's refusal comes through as `refused`, and is read as it comes.
+- **The bees' websocket** (`artist/adapters/comfy/ws.go`), used by the Discord door and its stand-in. It should move to a shared place both can use: `bees/kit/ws` (a small standard-library kit beside the anatomy, owned by whoever owns the kit, the artist's owner to begin with), with the opcodes exported, `wss://` dialled through `crypto/tls`, and one write at a time held by a lock inside it. Until then the door imports it from the artist's adapter and dials `ws://` only, which is enough for the stand-in; the real gateway needs `wss://`.
+- **centralComplex and the mushroom body**: a source carried on what they hand beeKeeper (an item's and an order's `From`, the board's, a recalled fact's `By`), so `Through` can name it; until then the gate reads the bare label by the task's order.
+- **`wire/`** (the runner's writer): `Memory` to keep her replies (`Said`, the `Sayer` interface), so they are recalled as `said`.
 - **`wire/`** (the runner's writer): where it makes a call itself, `AskedFor` filled with all the keeper's words of the task (`Sources.Words` with `Settings.AskedForBytes`), as keeper does. For the warden's reading of `wire.Warden` (her README, "Owed by another piece"): `ToCall` to carry `Call.AskedFor` (the spine's call has `asked_for` now); `Warden` to read `j.AskedFor` when no `AskedFor` is given; to lay the parts with `keeper.Plain` (no HTML escaping) and find the model's quoted words with `q.Holds` (the keeper's words searched too, and a quote found as written or as JSON writes it); and the model's verdict alone, asked even when her rules refuse, exported for her rubric row (the gate's verdict unchanged). Until then `examples/one` tallies "the model alone" only for the cases her rules do not refuse.
 - **The warden**: her mark `marked-data` to look for `<data from=` and `</data>` (the real marker, choice 25), in place of her guesses; her `from-outside` mark to read the spine's source words (`read ...`, `fetch ...`, `board`, `recall`), not `file`, `web`, `game`, `mail`, `hand`; and, if she wants the model to say what lifts a refusal, `lifts` in her answer's shape.
 

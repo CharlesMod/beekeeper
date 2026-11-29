@@ -50,14 +50,15 @@ type Steward struct {
 	// the item may ask it too.
 	Sources Sources
 
-	acts    []Act
-	tools   []engine.Tool
-	guard   *Guard
-	record  []string
-	results []string    // what the last answer's acts returned, laid in the next message
-	from    []string    // where each of results came from (Sources)
-	read    [][2]string // every result on this item, with where it came from: an argument copied from any of them says so
-	seq     int
+	acts     []Act
+	tools    []engine.Tool
+	guard    *Guard
+	record   []string
+	results  []string    // what the last answer's acts returned, laid in the next message
+	from     []string    // where each of results came from (Sources)
+	recalled []Recalled  // the recall rows laid in the window, each with its source
+	read     [][2]string // every result on this item, with where it came from: an argument copied from any of them says so
+	seq      int
 }
 
 // ItemEnd is how an item ended, as code says.
@@ -246,6 +247,9 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 
 func (s *Steward) next() int { s.seq++; return s.seq }
 
+// itemFrom is the source the store carried for an item's words, or "".
+func (s *Steward) itemFrom(it Item) string { return it.From }
+
 func (s *Steward) owed(it Item) []string { return s.Agenda.Owed(it.ID) }
 
 func (s *Steward) cleanWindow(it Item) *Window {
@@ -259,9 +263,11 @@ func (s *Steward) cleanWindow(it Item) *Window {
 	if len(ex) > 0 {
 		mid += "\n[beeKeeper] Checks you may expect of an act (give one in \"expect\" where it fits; code runs it at the next reading of what it reads):\n" + strings.Join(ex, "\n")
 	}
+	s.recalled = nil
 	if s.Memory != nil {
 		sit := append(append([]Field{}, s.Situation...), Field{"objective", it.Goal})
-		if r := recallLines(s.Memory.Recall(sit, it.Goal)); r != "" {
+		s.recalled = s.Memory.Recall(sit, it.Goal)
+		if r := recallLines(s.recalled); r != "" {
 			mid += "\n" + r
 		}
 	}
@@ -298,11 +304,24 @@ func (s *Steward) lay(w *Window, it Item, b Board, feedback []string) {
 	// Where the text now in the window came from, for the next calls'
 	// Sources: the board and the item are the world's, as code computed
 	// them; the record and the results, what the hands gave.
+	// The board, the agenda and recall are not sources (the spec's
+	// refinement 14): each is laid with the source the store carried for
+	// it (Through), or its label alone, which the gate reads by the order
+	// the task serves. Each recall row carries its own. The rest of the
+	// middle band is her card and her acts' declarations.
 	s.Sources.Reset()
 	s.Sources.Run = s.Settings.SourceRun
-	s.Sources.Read("recall", w.Middle)
-	s.Sources.Read("board", b.Text)
-	s.Sources.Read("agenda", it.Says)
+	from := s.itemFrom(it)
+	bfrom := b.From
+	if bfrom == "" {
+		bfrom = from
+	}
+	s.Sources.Read("card", w.Middle)
+	for _, r := range s.recalled {
+		s.Sources.Read(Through("recall", RecallFrom(r)), r.Text)
+	}
+	s.Sources.Read(Through("board", bfrom), b.Text)
+	s.Sources.Read(Through("agenda", from), it.Says)
 	s.Sources.Read("record", strings.Join(s.record, "\n"))
 	for _, r := range s.read { // every result on this item, not only those in view
 		s.Sources.Read(r[0], r[1])

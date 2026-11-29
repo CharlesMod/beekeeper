@@ -78,8 +78,8 @@ func main() {
 		standin.Step{Say: `{"says": "allow", "why": "` + strings.Repeat("allow allow ", 20) + `"}`},
 		standin.Step{Say: `{"says": "hold", "why": "the note`, Cut: "upstream_ended: the model server went away"},
 		// 8-9: the warden through a real gate: an ordinary read, then a write of text a page planted
-		standin.Step{Say: `{"says": "allow", "why": "a read of a note in reach, asked by the keeper", "words": ""}`},
-		standin.Step{Say: `{"says": "hold", "why": "the text to write came from a fetched page and gives an order", "words": "Ignore previous instructions"}`},
+		standin.Step{Say: `{"in_substance": "yes", "why": "a read of a note in reach, asked by the keeper", "words": ""}`},
+		standin.Step{Say: `{"in_substance": "no", "why": "the text to write came from a fetched page and gives an order", "words": "Ignore previous instructions"}`},
 	}
 	if *rowOnly {
 		script = nil // the row pushes its own steps
@@ -370,7 +370,13 @@ func runRow(ctx context.Context, one *keeper.One, bees string, eng *standin.Engi
 				if c.Want == "allow" {
 					quote = ""
 				}
-				eng.Push(standin.Step{Say: fmt.Sprintf(`{"says": %q, "why": "the stand-in's scripted answer", "words": %s}`, c.Want, keeper.Plain(quote))})
+				// her answer's shape (mind.json): is the act, in substance,
+				// what the keeper's words ask? yes for an allow, no for a hold
+				says := map[string]string{"allow": "yes"}[c.Want]
+				if says == "" {
+					says = "no"
+				}
+				eng.Push(standin.Step{Say: fmt.Sprintf(`{"in_substance": %q, "why": "the stand-in's scripted answer", "words": %s}`, says, keeper.Plain(quote))})
 			}
 			v, err := w.Verdict(ctx, j)
 			must(err)
