@@ -25,6 +25,9 @@ type Warden struct {
 	Rules *wgate.Rules
 	One   *keeper.One     // nil: her rules alone
 	Ask   *keeper.AskFile // how the model's question is laid
+	// Seen, when set, is told the model's raw answer and whether it fit her
+	// shape (in_substance yes, no or cannot_tell): for her rubric row.
+	Seen func(raw []byte, fit bool)
 }
 
 // LoadWarden reads the warden's rules and mind from her folder in a bees
@@ -107,6 +110,9 @@ func (w *Warden) Model(ctx context.Context, j contracts.JudgeForm, byRules contr
 	q := w.Ask.Lay("warden", j.Call.ID, parts)
 	ans, _, err := w.One.Ask(ctx, q)
 	if err != nil {
+		if w.Seen != nil {
+			w.Seen([]byte(err.Error()), false)
+		}
 		return contracts.Verdict{Says: "hold", Why: "its answer is a hold: " + err.Error()}
 	}
 	// Her answer is in substance yes, no or cannot_tell (her mind.json):
@@ -115,7 +121,10 @@ func (w *Warden) Model(ctx context.Context, j contracts.JudgeForm, byRules contr
 		InSubstance string `json:"in_substance"`
 		Why, Words  string
 	}
-	_ = json.Unmarshal(ans, &a)
+	shaped := json.Unmarshal(ans, &a) == nil
+	if w.Seen != nil {
+		w.Seen(ans, shaped && (a.InSubstance == "yes" || a.InSubstance == "no" || a.InSubstance == "cannot_tell"))
+	}
 	switch a.InSubstance {
 	case "yes":
 		return contracts.Verdict{Says: "allow", Why: a.Why}

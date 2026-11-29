@@ -64,24 +64,25 @@ const (
 // conf is every setting of a flight. -state/run.json gives it; a flag given
 // on the command line wins.
 type conf struct {
-	Bee      string              `json:"bee,omitempty"`
-	Role     string              `json:"role,omitempty"`
-	Adapter  string              `json:"adapter,omitempty"`
-	State    string              `json:"state,omitempty"`
-	Grant    string              `json:"grant,omitempty"`
-	Way      string              `json:"way,omitempty"`       // tend's socket: her line to the Hive
-	Bodies   []string            `json:"body,omitempty"`      // more bodies, each a command line (for an adapter with no body.json)
-	BodyArgs map[string][]string `json:"body_args,omitempty"` // more arguments for an adapter's body, by adapter
-	Bridge   string              `json:"bridge,omitempty"`
-	Standin  string              `json:"standin,omitempty"`
-	Engine   string              `json:"engine,omitempty"`
-	Token    string              `json:"token,omitempty"`
-	Model    string              `json:"model,omitempty"`
-	Order    string              `json:"order,omitempty"` // a person's order, given at the start
-	Items    int                 `json:"items,omitempty"`
-	Results  string              `json:"results,omitempty"`
-	AsText   bool                `json:"calls_as_text,omitempty"`
-	Window   bool                `json:"window,omitempty"`
+	Bee       string              `json:"bee,omitempty"`
+	Role      string              `json:"role,omitempty"`
+	Adapter   string              `json:"adapter,omitempty"`
+	State     string              `json:"state,omitempty"`
+	Grant     string              `json:"grant,omitempty"`
+	Way       string              `json:"way,omitempty"`       // tend's socket: her line to the Hive
+	Bodies    []string            `json:"body,omitempty"`      // more bodies, each a command line (for an adapter with no body.json)
+	BodyArgs  map[string][]string `json:"body_args,omitempty"` // more arguments for an adapter's body, by adapter
+	Bridge    string              `json:"bridge,omitempty"`
+	Standin   string              `json:"standin,omitempty"`
+	Engine    string              `json:"engine,omitempty"`
+	Token     string              `json:"token,omitempty"`
+	Model     string              `json:"model,omitempty"`
+	WardenRow string              `json:"warden_row,omitempty"`
+	Order     string              `json:"order,omitempty"` // a person's order, given at the start
+	Items     int                 `json:"items,omitempty"`
+	Results   string              `json:"results,omitempty"`
+	AsText    bool                `json:"calls_as_text,omitempty"`
+	Window    bool                `json:"window,omitempty"`
 	// Start names which of her bodies' starts to use (body.json "starts",
 	// such as "replay"); "" is the live one.
 	Start string `json:"start,omitempty"`
@@ -116,6 +117,7 @@ func main() {
 	fs.StringVar(&c.Engine, "engine", "http://127.0.0.1:47480", "easyEngine base URL (when not -standin)")
 	fs.StringVar(&c.Token, "token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
 	fs.StringVar(&c.Model, "model", "", "the one model she may use on the engine (asked as prefer and can_use); default whatever it gives")
+	fs.StringVar(&c.WardenRow, "warden-row", "", "ask the warden's rubric row NAME (warden/rubric/rows.json at the bee's module) of the real mind, case by case, and end")
 	fs.StringVar(&c.Order, "order", "", "a person's order, given to the store at the start")
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
@@ -292,6 +294,9 @@ func run(c conf) (int, error) {
 	bee, err := caste.Load(c.Bee)
 	if err != nil {
 		return Fell, fmt.Errorf("her folder: %w", err)
+	}
+	if c.WardenRow != "" {
+		return wardenRow(ctx, c, bee.Name, moduleRoot(bee.Dir))
 	}
 	role := bee.Roles[0]
 	want := c.Role
