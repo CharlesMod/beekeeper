@@ -18,6 +18,7 @@ import (
 
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
+	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 
 	"github.com/CharlesMod/beekeeper/engine"
 	"github.com/CharlesMod/beekeeper/keeper"
@@ -33,6 +34,7 @@ type thread struct {
 type server struct {
 	mind    *keeper.Mind
 	gate    *wire.Gate
+	spine   *spine.Spine
 	set     keeper.Settings
 	holds   map[string]string // hold id -> the thread whose act it is
 	acts    []keeper.Act
@@ -131,11 +133,17 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 			return err
 		}
 		sp := spine.New(card, nil, nil)
+		// The door is a sense of its own: it says the person's words as the
+		// reading keeper.order, through the door they came by.
+		if err := sp.Plug(contracts.Plug{Name: "http", Kind: "lobe", Where: "this door",
+			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}}}, nil); err != nil {
+			return err
+		}
 		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "[hands] read, write, edit and run, reaching %s\n", strings.Join(reach, ", "))
-		s.gate = &wire.Gate{Spine: sp}
+		s.gate, s.spine = &wire.Gate{Spine: sp}, sp
 		s.acts = wire.SystemActs()
 	}
 	if withMemory {
@@ -187,7 +195,10 @@ func (s *server) open(name string) (*thread, error) {
 		return t, nil
 	}
 	c := &keeper.Conversation{Mind: s.mind, Memory: s.memory, Acts: s.acts, Settings: s.set, Slot: 0,
-		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name}
+		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name,
+		// The HTTP door does not know who is at the other end: its words come
+		// through "http", and the card's owner rule says whose they are.
+		Door: "http", Speaker: "http:" + name}
 	if s.gate != nil {
 		c.Hands = holding{s, name}
 	}
@@ -293,6 +304,11 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		return b
 	}
 
+	if s.spine != nil {
+		if _, err := s.spine.Say(r.Context(), order("http", "http:"+name, words)); err != nil {
+			fmt.Fprintln(os.Stderr, "[spine]", err)
+		}
+	}
 	if !body.Stream {
 		var all strings.Builder
 		_, err := t.c.Say(r.Context(), words, func(kind, tx string) {
@@ -416,4 +432,11 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "GET or POST", http.StatusMethodNotAllowed)
 	}
+}
+
+// order is a person's typed words as the reading keeper.order (words, by),
+// told through door: the queen's world takes an order from it.
+func order(door, by, words string) contracts.Reading {
+	return contracts.Reading{Name: "keeper.order", Kind: contracts.Happening, Says: map[string]any{"words": words, "by": by},
+		Known: contracts.Known{By: door, How: contracts.Told}, At: time.Now()}
 }

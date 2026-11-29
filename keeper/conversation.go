@@ -38,6 +38,10 @@ type Conversation struct {
 	Slot      int
 	Situation []Field
 	Name      string // the thread's name, for reports
+	// Door is the door the person's words come through, set on every call
+	// as Call.Asked ("typed:keeper" for the terminal); Speaker is who they
+	// are in Call.Sources ("keeper" if empty).
+	Door, Speaker string
 
 	th      *Thread
 	w       Window
@@ -274,7 +278,12 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 		return t, nil
 	}
 	act, _ := find(c.acts, p.Act)
-	r := c.Hands.Act(ctx, Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request"})
+	speaker := c.Speaker
+	if speaker == "" {
+		speaker = "keeper"
+	}
+	r := c.Hands.Act(ctx, Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request",
+		Asked: c.Door, Sources: windowSources(c.w, speaker).Of(p.Args)})
 	if r.Refusal != nil {
 		c.guard.Refused(p, r.Refusal)
 	}

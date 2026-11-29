@@ -154,6 +154,9 @@ func receiptText(r Receipt) string {
 	}
 	if r.HeldAs != "" {
 		fmt.Fprintf(&b, "; held for the owner's word as %s", r.HeldAs)
+		if r.HeldWhy != "" {
+			fmt.Fprintf(&b, ", because %s", r.HeldWhy)
+		}
 	}
 	if r.Refusal != nil {
 		b.WriteString("\n" + RefusalText(r.Call.Act, r.Refusal))
