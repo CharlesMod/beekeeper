@@ -38,6 +38,9 @@ type held struct {
 type thread struct {
 	mu sync.Mutex // one Say at a time
 	c  *keeper.Conversation
+	// receipt, while a streamed turn runs, is told each act's receipt as the
+	// gate gives it, so the stream sends it in the order things happened.
+	receipt func(keeper.Call, keeper.Receipt)
 }
 
 type server struct {
@@ -214,14 +217,14 @@ func (s *server) open(name string) (*thread, error) {
 	if s.spine != nil {
 		c.Owner = func(door string) bool { by, _ := s.spine.Owner(door); return by.Owner }
 	}
+	t := &thread{c: c}
 	if s.gate != nil {
-		c.Hands = holding{s, name}
+		c.Hands = holding{s, name, t}
 		c.Standing = func() []string { return s.waiting(name) }
 	}
 	if err := c.Open(filepath.Join(s.dir, "threads", name)); err != nil {
 		return nil, err
 	}
-	t := &thread{c: c}
 	s.threads[name] = t
 	return t, nil
 }
@@ -364,6 +367,19 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	send(chunk(map[string]string{"role": "assistant", "content": ""}, nil))
+	// Beside the OpenAI-shaped chunks, one chunk of beeKeeper's own per
+	// receipt, as she acts: {"receipt": {"act", "outcome", "hold"}}, hold
+	// being the id /owner/holds answers, empty when the act was not held.
+	// A client that knows only OpenAI's chunks finds no choices in it.
+	t.receipt = func(c keeper.Call, rc keeper.Receipt) {
+		hold := ""
+		if rc.Outcome == "held" {
+			hold = rc.HeldAs
+		}
+		b, _ := json.Marshal(map[string]any{"receipt": map[string]string{"act": c.Act, "outcome": rc.Outcome, "hold": hold}})
+		send(b)
+	}
+	defer func() { t.receipt = nil }()
 	_, err = t.c.Say(r.Context(), words, func(kind, tx string) {
 		if kind == "thinking" {
 			s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
@@ -395,6 +411,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 type holding struct {
 	s    *server
 	name string
+	t    *thread
 }
 
 func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
@@ -404,6 +421,9 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy, keeper.Origins(c, "keeper"), r.Declaration}
 		h.s.mu.Unlock()
 		fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true, \"saw\": <its held_why>}\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs)
+	}
+	if h.t.receipt != nil {
+		h.t.receipt(c, r)
 	}
 	return r
 }
