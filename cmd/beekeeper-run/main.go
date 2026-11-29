@@ -76,6 +76,7 @@ type conf struct {
 	Standin  string              `json:"standin,omitempty"`
 	Engine   string              `json:"engine,omitempty"`
 	Token    string              `json:"token,omitempty"`
+	Model    string              `json:"model,omitempty"`
 	Order    string              `json:"order,omitempty"` // a person's order, given at the start
 	Items    int                 `json:"items,omitempty"`
 	Results  string              `json:"results,omitempty"`
@@ -114,6 +115,7 @@ func main() {
 	fs.StringVar(&c.Standin, "standin", "", "a stand-in engine answering from this script (no model)")
 	fs.StringVar(&c.Engine, "engine", "http://127.0.0.1:47480", "easyEngine base URL (when not -standin)")
 	fs.StringVar(&c.Token, "token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
+	fs.StringVar(&c.Model, "model", "", "the one model she may use on the engine (asked as prefer and can_use); default whatever it gives")
 	fs.StringVar(&c.Order, "order", "", "a person's order, given to the store at the start")
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
@@ -149,6 +151,7 @@ func main() {
 			pick("standin", &c.Standin, f.Standin)
 			pick("engine", &c.Engine, f.Engine)
 			pick("token", &c.Token, f.Token)
+			pick("model", &c.Model, f.Model)
 			pick("order", &c.Order, f.Order)
 			pick("results", &c.Results, f.Results)
 			if !set["body"] {
@@ -531,7 +534,7 @@ func run(c conf) (int, error) {
 		defer line.answered.Wait() // an outside act is answered before she ends
 		// Calls up the line are the spine's to gate and answer (Calls): each
 		// is from the door, and its one receipt goes back with its id.
-		lp, err := sp.PlugLinesWith(ctx, conn, line, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
+		lp, err := sp.PlugLinesWith(ctx, line.up(ctx, sp), line, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
 			switch {
 			case m.Reading != nil:
 				qmu.Lock()
@@ -625,7 +628,11 @@ func run(c conf) (int, error) {
 	} else {
 		eng = engine.NewEasy(c.Engine, c.Token)
 	}
-	share, err := eng.Attach(ctx, engine.Profile{Name: bee.Name, Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192})
+	prof := engine.Profile{Name: bee.Name, Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}
+	if c.Model != "" {
+		prof.Prefer, prof.CanUse = []string{c.Model}, []string{c.Model}
+	}
+	share, err := eng.Attach(ctx, prof)
 	if err != nil {
 		if a, ok := err.(*engine.Away); ok {
 			fmt.Println("== [fact]", a.Error())
