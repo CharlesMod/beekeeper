@@ -444,6 +444,14 @@ func run(c conf) (int, error) {
 	}
 
 	// --- her bodies, each a process on the spine's wire ---
+	// In her conversation, a body that hears (senses her persona arc's
+	// reading, heard.words) gives turns: its tap hands each such reading on.
+	heardName := "typed.words"
+	if a := card.PersonaArcs; a != nil && a.On != "" {
+		heardName = a.On
+	}
+	hq := newHearing()
+	talking := role.Name == "conversation"
 	var procs []*proc
 	movers := 0 // bodies whose stream is open: the world can still move
 	var moversMu sync.Mutex
@@ -486,6 +494,9 @@ func run(c conf) (int, error) {
 				qmu.Lock()
 				tapped = append(tapped, *m.Reading)
 				qmu.Unlock()
+				if talking && m.Reading.Name == heardName {
+					hq.push(*m.Reading)
+				}
 				nudge()
 			}
 		}})
@@ -496,11 +507,21 @@ func run(c conf) (int, error) {
 		moversMu.Lock()
 		movers++
 		moversMu.Unlock()
+		hears := false
+		for _, x := range lp.Plug.Senses {
+			hears = hears || talking && x.Name == heardName
+		}
+		if hears {
+			hq.opened(1)
+		}
 		go func() {
 			<-lp.Done
 			moversMu.Lock()
 			movers--
 			moversMu.Unlock()
+			if hears {
+				hq.opened(-1)
+			}
 			fmt.Printf("\n== %s's stream has ended\n", name)
 			nudge()
 		}()
@@ -1080,7 +1101,7 @@ func run(c conf) (int, error) {
 			cv.Card = card
 			fmt.Println("== her card:", p)
 		}
-		return converse(ctx, cv, sp, &card, c.State, mem, c.Order, in)
+		return converse(ctx, cv, sp, &card, c.State, mem, c.Order, in, hq)
 	}
 	if c.Window {
 		windowOnce = true

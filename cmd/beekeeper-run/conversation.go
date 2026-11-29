@@ -12,6 +12,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 
@@ -24,7 +25,13 @@ import (
 // recall finds what was said before by those words (RecallWords), and her
 // reply is recorded as hers, said and unchecked. The thread is never closed,
 // so the run ends resting (75) when the words end.
-func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, card *spine.Card, dir string, mem *mb.Memory, first string, in io.Reader) (int, error) {
+//
+// A body that hears (its plug senses her persona arc's reading, heard.words)
+// gives turns too: each such reading it says is a turn in the same thread,
+// taken in the order it came beside the typed lines. Its reflexes have
+// already had their chance on the spine as the body said it. The run ends
+// once standard input and every body that hears have ended.
+func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, card *spine.Card, dir string, mem *mb.Memory, first string, in io.Reader, hq *hearing) (int, error) {
 	// Typed words are said through her spine first, as the reading her
 	// card's arcs listen on (or typed.words, when she has none), so her
 	// reflexes have their chance; only what no arc answers goes to her mind.
@@ -91,9 +98,29 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		return answered
 	}
-	speak := func(reply string) {
+	// A body's reading has been said to the spine already, so its arcs are
+	// not asked again: an arc whose cue is the whole of the words and holds
+	// for this reading has answered the turn.
+	answeredOnSpine := func(r contracts.Reading) bool {
+		for _, x := range card.Reflexes {
+			if x.On != r.Name || (x.Key != "" && x.Key != r.Key) || !whole(card, x.Name) {
+				continue
+			}
+			holds := true
+			for _, c := range x.When {
+				h, k := contracts.Holds(r, c.Field, c.Op, c.Value)
+				holds = holds && h && k
+			}
+			if holds {
+				fmt.Printf("ARC   %s, by code (on the spine as the body said it)\n", x.Name)
+				return true
+			}
+		}
+		return false
+	}
+	speak := func(reply, asked string) {
 		rc := sp.Act(ctx, contracts.Call{ID: fmt.Sprintf("say-%d", time.Now().UnixNano()), Act: "speak", Realm: contracts.World,
-			From: contracts.Mind, Asked: "typed:keeper", Why: "her reply", Args: map[string]any{"words": reply},
+			From: contracts.Mind, Asked: asked, Why: "her reply", Args: map[string]any{"words": reply},
 			Sources: map[string]string{"words": "model"}})
 		if rc.Outcome != contracts.Ran {
 			fmt.Printf("      her reply did not pass her gate: %s %s\n", rc.Outcome, rc.Said)
@@ -110,9 +137,10 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		return Fell, fmt.Errorf("her thread: %w", err)
 	}
 	defer cv.Close()
-	turn := func(words string) error {
-		fmt.Printf("\nHEARD %s: %s\n", m.speaker, words)
-		if answeredByArc(words) {
+	// turn is one turn: the words, whether an arc has answered them, and the
+	// door they came by (typed:keeper, or voice for a body that hears).
+	turn := func(words string, answered bool, asked string) error {
+		if answered {
 			// A reflex answered; her mind is not asked. The words are still
 			// the person's, kept as such.
 			mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
@@ -138,26 +166,111 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			}
 		})
 		if strings.TrimSpace(reply) != "" {
-			speak(reply) // through her gate and her mouth, like any act (keeper tells memory it was said)
+			speak(reply, asked) // through her gate and her mouth, like any act (keeper tells memory it was said)
 		}
 		return err
 	}
+	typed := func(words string) error {
+		fmt.Printf("\nHEARD %s: %s\n", m.speaker, words)
+		return turn(words, answeredByArc(words), "typed:keeper")
+	}
 	if first != "" {
-		if err := turn(first); err != nil {
+		if err := typed(first); err != nil {
 			return Fell, err
 		}
-	} else {
+		fmt.Printf("\n== RESTS (%d): the words have ended; her thread is never closed, and the next words rouse her\n", Rests)
+		return Rests, nil
+	}
+	lines := make(chan string)
+	go func() {
 		sc := bufio.NewScanner(in)
-		for sc.Scan() && ctx.Err() == nil {
-			if w := strings.TrimSpace(sc.Text()); w != "" {
-				if err := turn(w); err != nil {
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	for ctx.Err() == nil {
+		got, open := hq.take()
+		for _, r := range got {
+			words := strings.TrimSpace(fmt.Sprint(r.Says[field]))
+			if words == "" {
+				continue
+			}
+			fmt.Printf("\nHEARD %s: %s (%s, by %s)\n", m.speaker, words, r.Name, r.Known.By)
+			if err := turn(words, answeredOnSpine(r), "voice"); err != nil {
+				return Fell, err
+			}
+		}
+		if len(got) > 0 {
+			continue
+		}
+		if lines == nil && !open {
+			break // standard input and every body that hears have ended
+		}
+		select {
+		case w, ok := <-lines:
+			if !ok {
+				lines = nil
+				if open {
+					fmt.Println("\n== her standard input has ended; a body still hears")
+				}
+				continue
+			}
+			if w = strings.TrimSpace(w); w != "" {
+				if err := typed(w); err != nil {
 					return Fell, err
 				}
 			}
+		case <-hq.wake:
+		case <-ctx.Done():
 		}
 	}
 	fmt.Printf("\n== RESTS (%d): the words have ended; her thread is never closed, and the next words rouse her\n", Rests)
 	return Rests, nil
+}
+
+// hearing carries what her bodies hear to her conversation: each reading of
+// her persona arc's name a body says (pushed by its line's tap), and how many
+// bodies that hear still have their stream open. wake is poked on each.
+type hearing struct {
+	mu    sync.Mutex
+	heard []contracts.Reading
+	open  int
+	wake  chan struct{}
+}
+
+func newHearing() *hearing { return &hearing{wake: make(chan struct{}, 1)} }
+
+func (h *hearing) poke() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (h *hearing) push(r contracts.Reading) {
+	h.mu.Lock()
+	h.heard = append(h.heard, r)
+	h.mu.Unlock()
+	h.poke()
+}
+
+// opened counts a body that hears in (1) or out (-1).
+func (h *hearing) opened(n int) {
+	h.mu.Lock()
+	h.open += n
+	h.mu.Unlock()
+	h.poke()
+}
+
+// take gives what was heard since the last take, and whether a body that
+// hears is still open.
+func (h *hearing) take() ([]contracts.Reading, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := h.heard
+	h.heard = nil
+	return out, h.open > 0
 }
 
 // talkMemory is memory for a conversation: a person's words are recorded
