@@ -1127,10 +1127,13 @@ func run(c conf) (int, error) {
 			work(ctx, st, c.Items, func() bool { return !c.Serve && mine != "" && orderOver(store, mine) },
 				func(cancel context.CancelFunc) { cancelItem = cancel },
 				func(it keeper.Item) bool {
-					if judgedOnce[it.Goal] {
+					// once for each no: after a no and a mend, the store gives
+					// the same goal to be judged again, and her reader is asked again
+					key := fmt.Sprintf("%s#%d", it.Goal, mended[it.Goal])
+					if judgedOnce[key] {
 						return false
 					}
-					judgedOnce[it.Goal] = true
+					judgedOnce[key] = true
 					judgeItem(ctx, judgeOne, judges, store, it, lastMade)
 					apply()
 					return true

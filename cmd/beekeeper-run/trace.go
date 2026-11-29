@@ -22,6 +22,10 @@ import (
 
 // work takes items, at a step boundary each, and works each until code ends
 // it, until the agenda has nothing to do, the mind is away, or the bound.
+// mended counts, for each goal, the mend items she has taken: her judge is
+// asked once for each, the store giving the same goal to be judged again.
+var mended = map[string]int{}
+
 func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, hold func(context.CancelFunc), judged func(keeper.Item) bool) (still bool) {
 	for n := 0; n < most && ctx.Err() == nil && !over(); n++ {
 		it, err := st.Agenda.Next()
@@ -35,13 +39,16 @@ func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, h
 		}
 		if it.Kind == "judge" {
 			// An objective to be judged goes to her judge, not to the mind
-			// that made what is judged. Asked once a run: unchecked after it
-			// waits for an event.
+			// that made what is judged. Asked once, and once again after each
+			// mend: unchecked after it waits for an event.
 			fmt.Printf("\nITEM  %s: %s, to be judged\n", it.ID, it.Says)
 			if !judged(it) {
 				return true
 			}
 			continue
+		}
+		if it.Kind == "mend" {
+			mended[strings.TrimPrefix(it.ID, "mend-")]++
 		}
 		ictx, cancel := context.WithCancel(ctx)
 		hold(cancel)
