@@ -43,6 +43,7 @@ import (
 	"unsafe"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
+	"github.com/CharlesMod/bees/anatomy/ganglia/named"
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
@@ -601,7 +602,16 @@ func run(c conf) (int, error) {
 	// --- ganglia's hands, under her flight's folder ---
 	// A run becomes a "run" reading, once, by its receipt's Becomes, which
 	// the hands say through the spine.
-	if err := wire.PlugHandsWith(sp, filepath.Join(c.State, "keep")); err != nil {
+	// The narrow hands the keeper named: her folder's named.json and each
+	// adapter's, each command its own verb.
+	var cmds []named.Command
+	for _, p := range append([]string{filepath.Join(bee.Dir, "named.json")}, adapterFiles(bee.Dir, "named.json")...) {
+		if cs, err := named.Load(p); err == nil && len(cs) > 0 {
+			cmds = append(cmds, cs...)
+			fmt.Printf("== named commands from %s: %d\n", p, len(cs))
+		}
+	}
+	if err := wire.PlugHandsWith(sp, filepath.Join(c.State, "keep"), cmds...); err != nil {
 		return Fell, err
 	}
 
@@ -1475,4 +1485,11 @@ func objectivesOf(v any) any {
 // filled; with none given, it is empty, and the body asks no secret.
 func leashFill(c conf, x string) string {
 	return strings.NewReplacer("$LEASH_SOCK", c.LeashSock, "$LEASH_KEY", c.LeashKey, "$LEASH_GRANT", c.Grant).Replace(x)
+}
+
+// adapterFiles is name in each of her adapters' folders, where it is.
+func adapterFiles(dir, name string) []string {
+	ps, _ := filepath.Glob(filepath.Join(dir, "adapters", "*", name))
+	sort.Strings(ps)
+	return ps
 }

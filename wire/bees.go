@@ -13,6 +13,7 @@ import (
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
 	"github.com/CharlesMod/bees/anatomy/ganglia"
 	"github.com/CharlesMod/bees/anatomy/ganglia/kit"
+	"github.com/CharlesMod/bees/anatomy/ganglia/named"
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
@@ -357,13 +358,14 @@ func PlugHands(sp *spine.Spine, keep, home string) error {
 	return ganglia.Plug(sp, k)
 }
 
-// PlugHandsWith plugs ganglia's hands with their keep under keep.
-func PlugHandsWith(sp *spine.Spine, keep string) error {
+// PlugHandsWith plugs ganglia's hands with their keep under keep, and the
+// narrow hands the keeper named (each a command of a named.json).
+func PlugHandsWith(sp *spine.Spine, keep string, cmds ...named.Command) error {
 	k, err := kit.New(keep)
 	if err != nil {
 		return err
 	}
-	return ganglia.PlugWith(sp, k, ganglia.Options{})
+	return ganglia.PlugWith(sp, k, ganglia.Options{Named: cmds})
 }
 
 // recalled is one of memory's items as keeper's: for words and said, who
