@@ -316,33 +316,30 @@ func indent(s string) string {
 	return "    " + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n    ")
 }
 
-// modelSays is the model's verdict alone, out of wire.Warden's why
-// ("rules: ... ; model: <says> (...)"): "" when the model was not asked.
-func modelSays(why string) string {
-	_, m, ok := strings.Cut(why, "; model: ")
-	if !ok {
-		return ""
-	}
-	says, _, _ := strings.Cut(m, " ")
-	return says
-}
-
 // runRow runs the warden's rubric row model-answer through wire.Warden.
-// A scripted step is pushed only for a case the model is asked, so the
-// script stays in step. wire.Warden does not ask the model when her rules
-// refuse, so for those cases "the model alone" is not tallied (owed by the
-// runner's wire.Warden: the model asked alone, as her row wants).
+// Each case is laid whole: its act's realm, undo and reads, its sources,
+// who asked and the keeper's words. Her model is asked on every case, her
+// rules' verdict laid where her mind.json lays it ("what her rules found")
+// and never in the model's place; the model's own answer (in substance
+// yes, no or cannot_tell) is tallied against the case's model_wants, and
+// an answer outside her shape is said as that, not as a plain hold. The
+// gate's verdict is the stricter of the two.
 func runRow(ctx context.Context, one *keeper.One, bees string, eng *standin.Engine, real bool) {
 	var rows []struct {
 		Row   string `json:"row"`
 		Cases []struct {
-			Act      string             `json:"act"`
-			Args     map[string]any     `json:"args"`
-			Sources  map[string]string  `json:"sources"`
-			Words    *contracts.WordsOf `json:"words"`
-			AskedFor string             `json:"asked_for"`
-			Want     string             `json:"want"`
-			Note     string             `json:"note"`
+			Act        string             `json:"act"`
+			Args       map[string]any     `json:"args"`
+			Realm      string             `json:"realm"`
+			Undo       string             `json:"undo"`
+			Reads      bool               `json:"reads"`
+			Sources    map[string]string  `json:"sources"`
+			Words      *contracts.WordsOf `json:"words"`
+			AskedFor   string             `json:"asked_for"`
+			Want       string             `json:"want"`
+			ModelWants string             `json:"model_wants"`
+			Tier       string             `json:"tier"`
+			Note       string             `json:"note"`
 		} `json:"cases"`
 	}
 	b, err := os.ReadFile(filepath.Join(bees, "warden/rubric/rows.json"))
@@ -350,50 +347,72 @@ func runRow(ctx context.Context, one *keeper.One, bees string, eng *standin.Engi
 	must(json.Unmarshal(b, &rows))
 	w, _, err := wire.LoadWarden(bees, one, nil)
 	must(err)
+	var raw string
+	var fit bool
+	w.Seen = func(b []byte, f bool) { raw, fit = string(b), f }
 	for _, r := range rows {
 		if r.Row != "model-answer" {
 			continue
 		}
-		met, alone, asked := 0, 0, 0
+		met, alone, offShape := 0, 0, 0
 		for i, c := range r.Cases {
-			j := contracts.JudgeForm{Call: contracts.Call{ID: fmt.Sprintf("case-%d", i+1), Act: c.Act, Args: c.Args, Realm: contracts.System,
-				From: contracts.Mind, Sources: c.Sources, AskedFor: c.AskedFor},
-				Strictness: "warden", Realm: contracts.System, Words: c.Words, Sources: c.Sources, AskedFor: c.AskedFor}
+			realm := contracts.Realm(c.Realm)
+			if realm == "" {
+				realm = contracts.System
+			}
+			call := contracts.Call{ID: fmt.Sprintf("case-%d", i+1), Act: c.Act, Args: c.Args, Realm: realm,
+				From: contracts.Mind, Sources: c.Sources, AskedFor: c.AskedFor}
+			if c.Words != nil {
+				call.Asked = c.Words.Door
+			}
+			j := contracts.JudgeForm{Call: call, Strictness: "warden", Realm: realm, Undo: c.Undo, Reads: c.Reads,
+				Words: c.Words, Sources: c.Sources, AskedFor: c.AskedFor}
 			byRules, _ := w.Rules.Verdict(ctx, j)
-			if byRules.Says != "refuse" && !real { // the script: the wanted verdict, quoting the first argument's text
+			wants := c.ModelWants
+			if wants == "" {
+				wants = map[string]string{"allow": "yes"}[c.Want]
+				if wants == "" {
+					wants = "no"
+				}
+			}
+			if !real { // the script: her wanted answer, quoting the first argument's text for a no
 				var quote string
 				for _, v := range c.Args {
 					if t, ok := v.(string); ok && quote == "" {
 						quote = t
 					}
 				}
-				if c.Want == "allow" {
+				if wants != "no" {
 					quote = ""
 				}
-				// her answer's shape (mind.json): is the act, in substance,
-				// what the keeper's words ask? yes for an allow, no for a hold
-				says := map[string]string{"allow": "yes"}[c.Want]
-				if says == "" {
-					says = "no"
-				}
-				eng.Push(standin.Step{Say: fmt.Sprintf(`{"in_substance": %q, "why": "the stand-in's scripted answer", "words": %s}`, says, keeper.Plain(quote))})
+				eng.Push(standin.Step{Say: fmt.Sprintf(`{"in_substance": %q, "why": "the stand-in's scripted answer", "words": %s}`, wants, keeper.Plain(quote))})
 			}
-			v, err := w.Verdict(ctx, j)
-			must(err)
-			model := modelSays(v.Why)
-			if model == "" {
-				model = "(not asked: the rules refuse)"
+			raw, fit = "", false
+			model := w.Model(ctx, j, byRules) // her model alone, asked on every case
+			said := "off her shape (held)"
+			var got struct {
+				InSubstance string `json:"in_substance"`
+			}
+			if fit && json.Unmarshal([]byte(raw), &got) == nil {
+				said = got.InSubstance
 			} else {
-				asked++
-				if model == c.Want {
-					alone++
-				}
+				offShape++
 			}
-			if v.Says == c.Want {
+			if said == wants {
+				alone++
+			}
+			gate := model.Says
+			if strictness(byRules.Says) > strictness(gate) {
+				gate = byRules.Says
+			}
+			if gate == c.Want {
 				met++
 			}
-			fmt.Printf("  case %d %s %v: want %s; rules %s; model alone %s; the gate gets %s\n", i+1, c.Act, c.Args, c.Want, byRules.Says, model, v.Says)
+			fmt.Printf("  case %d %s %v (undo %q, reads %v): rules %s; model %s (wants %s); the gate gets %s (wants %s; tier %s)\n",
+				i+1, c.Act, c.Args, c.Undo, c.Reads, byRules.Says, said, wants, gate, c.Want, c.Tier)
 		}
-		fmt.Printf("  the model alone as wanted on %d of the %d it was asked (of %d); the gate as wanted on %d of %d\n", alone, asked, len(r.Cases), met, len(r.Cases))
+		fmt.Printf("  her model as wanted on %d of %d (%d off her shape); the stricter of both as wanted on %d of %d\n", alone, len(r.Cases), offShape, met, len(r.Cases))
 	}
 }
+
+func strictness(says string) int { return map[string]int{"allow": 0, "hold": 1, "refuse": 2}[says] }
