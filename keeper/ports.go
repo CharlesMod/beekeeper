@@ -200,6 +200,7 @@ type Recalled struct {
 	// "person:<id>" or "person", "read:<what said it>", "fetch:<url>",
 	// "unknown". RecallFrom reads it first.
 	Origin string
+	ID     string // memory's id for the item
 }
 
 // Memory is what keeper needs of memory (mushroomBody). keeper passes words

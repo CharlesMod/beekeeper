@@ -46,7 +46,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	// The keyboard says the typed words when nothing else hears them, and
 	// keeper.acting, when her turn's first answer is an act, so a reflex
 	// may say something while the act runs.
-	senses := []contracts.SenseDecl{{Name: "keeper.acting", Kind: contracts.Happening}}
+	senses := []contracts.SenseDecl{{Name: "keeper.acting", Kind: contracts.Happening}, {Name: "keeper.thinking", Kind: contracts.Happening}}
 	if !claimed {
 		senses = append(senses, contracts.SenseDecl{Name: heard, Kind: contracts.Happening})
 	}
@@ -120,6 +120,13 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		windowOnce = true // -window: the window of each turn's first call
 		reply, err := cv.Say(ctx, words, func(kind, text string) {
+			if kind == "thinking" {
+				// her mind is first asked this turn: a filler reflex may answer it
+				sp.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening, At: time.Now(),
+					Says: map[string]any{"thread": text}, Known: contracts.Known{By: "keyboard", How: contracts.Told}})
+				fmt.Printf("      keeper.thinking: %s\n", text)
+				return
+			}
 			if kind == "acting" {
 				sp.Say(ctx, contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening, At: time.Now(),
 					Says: map[string]any{"act": text}, Known: contracts.Known{By: "keyboard", How: contracts.Told}})

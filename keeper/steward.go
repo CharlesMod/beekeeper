@@ -68,6 +68,7 @@ type Steward struct {
 	from     []string    // where each of results came from (Sources)
 	recalled []Recalled  // the recall rows laid in the window, each with its source
 	answered Turn        // her last answer, laid as the next step's assistant turn
+	noted    bool        // a note was taken and no act on the world since
 	heard    string      // what the last hand's act gave from the world (worldText)
 	read     [][2]string // every result on this item, with where it came from: an argument copied from any of them says so
 	seq      int
@@ -102,7 +103,7 @@ func (s *Steward) setup() {
 		Act{Name: "done", Own: true, Says: "Ask code to check whether the item you hold is done. Code answers; your word does not end it.",
 			Params: []Param{{Name: "why", Kind: "text", Says: "what you believe is now so", MaxLen: 300}}},
 		Act{Name: "note", Own: true, Says: "Write a short note on your pad for later. It is kept unchecked.",
-			Params: []Param{{Name: "text", Kind: "text", Says: "the note", Required: true, MaxLen: 240}}},
+			Params: []Param{{Name: "text", Kind: "text", Says: "the note", Required: true, MaxLen: 600}}},
 		Act{Name: "propose", Own: true, Says: "Propose a goal for an item that asks for one. Pick its check from the world's list by name; code refuses a check not on it and lists what is. A goal only a judge can settle names the judge instead.",
 			Params: []Param{{Name: "says", Kind: "text", Says: "what the goal is, in words", Required: true, MaxLen: 200},
 				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list")},
@@ -213,6 +214,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		return end, nil
 	}
 	w := s.cleanWindow(it)
+	s.noted = false
 	s.say("item %s taken (%s): %s; a clean window", it.ID, it.Tier, it.Says)
 	steps := 0
 	var feedback []string
@@ -341,7 +343,7 @@ func (s *Steward) checkSays(lead string) string {
 	for _, c := range s.Checks {
 		ls = append(ls, s.line(c))
 	}
-	return lead + "; one of: " + strings.Join(ls, "; ") + ". Its params go in params, by these names"
+	return lead + ", the name alone (such as " + s.Checks[0].Name + "); one of: " + strings.Join(ls, "; ") + ". Its params go in params, by these names, never inside the name"
 }
 
 // checkName reads a check named with its own signature, "file_holds(path,
@@ -588,6 +590,13 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			Lifts: "change the world so the check holds", Owed: owed, Count: 1})
 	case "note":
 		text, _ := p.Args["text"].(string)
+		if s.noted {
+			// A note, then reads and notes and no act on the world: what she
+			// said she would do, she does.
+			return refuse("note", &Refusal{Rule: "noted", Why: "you have noted what you will do, and done nothing on the world since",
+				Lifts: "do what the note says, with an act that changes the world", Count: 1, Owed: s.owed(it)})
+		}
+		s.noted = true
 		if s.Memory != nil {
 			if _, err := s.Memory.Note(text, append(append([]Field{}, s.Situation...), Field{"objective", it.Goal})); err != nil {
 				return refuse("note", &Refusal{Rule: "memory", Why: err.Error(), Lifts: "a shorter note", Count: 1})
@@ -669,6 +678,11 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			return refuse(p.Act, ref)
 		}
 		s.say("prediction logged with the store: %s expects %s %v", p.Act, expect.Kind, expect.Args)
+	}
+	for _, a := range s.acts {
+		if a.Name == p.Act && !a.Reads {
+			s.noted = false // an act on the world since her note
+		}
 	}
 	r := s.Hands.Act(ctx, call)
 	if r.At.IsZero() {

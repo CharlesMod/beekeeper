@@ -78,6 +78,9 @@ type conf struct {
 	Token     string              `json:"token,omitempty"`
 	Model     string              `json:"model,omitempty"`
 	WardenRow string              `json:"warden_row,omitempty"`
+	MemoryOff bool                `json:"memory_off,omitempty"`
+	LeashSock string              `json:"leash_sock,omitempty"`
+	LeashKey  string              `json:"leash_key,omitempty"`
 	Order     string              `json:"order,omitempty"` // a person's order, given at the start
 	Items     int                 `json:"items,omitempty"`
 	Results   string              `json:"results,omitempty"`
@@ -121,6 +124,12 @@ func main() {
 	fs.StringVar(&c.Token, "token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
 	fs.StringVar(&c.Model, "model", "", "the one model she may use on the engine (asked as prefer and can_use); default whatever it gives")
 	fs.StringVar(&c.WardenRow, "warden-row", "", "ask the warden's rubric row NAME (warden/rubric/rows.json at the bee's module) of the real mind, case by case, and end")
+	fs.Func("memory", "off: her memory recalls nothing in this flight (an on/off pair from one bee folder)", func(v string) error {
+		c.MemoryOff = v == "off"
+		return nil
+	})
+	fs.StringVar(&c.LeashSock, "leash-sock", "", "the frame's secrets socket, handed to her bodies as $LEASH_SOCK (never a secret)")
+	fs.StringVar(&c.LeashKey, "leash-key", "", "her key (an Ed25519 seed file), handed to her bodies as $LEASH_KEY; her grant (-grant) as $LEASH_GRANT")
 	fs.StringVar(&c.Order, "order", "", "a person's order, given to the store at the start")
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
@@ -158,6 +167,8 @@ func main() {
 			pick("engine", &c.Engine, f.Engine)
 			pick("token", &c.Token, f.Token)
 			pick("model", &c.Model, f.Model)
+			pick("leash-sock", &c.LeashSock, f.LeashSock)
+			pick("leash-key", &c.LeashKey, f.LeashKey)
 			pick("order", &c.Order, f.Order)
 			pick("results", &c.Results, f.Results)
 			if !set["body"] {
@@ -501,7 +512,7 @@ func run(c conf) (int, error) {
 			continue // -body, when given, starts her bodies in place of body.json
 		}
 		fill := func(x string) string { // her flight's folder, and the bridge a game was started with
-			return strings.NewReplacer("$STATE", c.State, "$BRIDGE", c.Bridge).Replace(x)
+			return leashFill(c, strings.NewReplacer("$STATE", c.State, "$BRIDGE", c.Bridge).Replace(x))
 		}
 		var argv []string
 		var dir string
@@ -535,7 +546,11 @@ func run(c conf) (int, error) {
 		}
 	}
 	for i, b := range c.Bodies {
-		if err := start(fmt.Sprintf("body %d", i+1), strings.Fields(b), "", nil); err != nil {
+		argv := strings.Fields(b)
+		for k := range argv {
+			argv[k] = leashFill(c, argv[k])
+		}
+		if err := start(fmt.Sprintf("body %d", i+1), argv, "", nil); err != nil {
 			return Fell, err
 		}
 	}
@@ -617,6 +632,10 @@ func run(c conf) (int, error) {
 	if err != nil {
 		return Fell, err
 	}
+	if c.MemoryOff {
+		mem.SetOff(true) // recall hands back nothing; verdicts are still counted
+		fmt.Println("== her memory is off (-memory off): recall hands back nothing")
+	}
 	defer mem.Close()
 	// What an ended flight of hers left her, and what this one leaves.
 	if f, err := os.Open(filepath.Join(c.State, "bequest.json")); err == nil {
@@ -640,9 +659,14 @@ func run(c conf) (int, error) {
 			return
 		}
 		mem.WriteCount(f)
+		// the flight's mind, on the same file: one JSON line
+		tb, _ := json.Marshal(map[string]any{"flight": map[string]any{"wakes": t.wakes, "calls": t.calls,
+			"tokens_read": t.read, "cache_n": t.cached, "prompt_n": t.read - t.cached, "made": t.made,
+			"on_the_mind_s": t.took.Seconds(), "memory_off": c.MemoryOff}})
+		f.Write(append(tb, '\n'))
 		f.Close()
 		tally, rows := mem.Count()
-		tb, _ := json.Marshal(tally)
+		tb, _ = json.Marshal(tally)
 		fmt.Printf("== memory's count (%d recall rows): %s\n", len(rows), tb)
 	}()
 
@@ -876,9 +900,11 @@ func run(c conf) (int, error) {
 		if !claimed {
 			// keeper.acting too, said when a typed order comes, as the
 			// conversation's keyboard says it: her reflex may answer it.
-			if err := sp.Plug(contracts.Plug{Name: "door", Kind: "lobe",
-				Senses: []contracts.SenseDecl{{Name: keeperOrder(world).Reading, Kind: contracts.Happening},
-					{Name: "keeper.acting", Kind: contracts.Happening}}}, nil); err != nil {
+			senses := []contracts.SenseDecl{{Name: keeperOrder(world).Reading, Kind: contracts.Happening}}
+			if role.Name != "conversation" { // the conversation's keyboard says it there
+				senses = append(senses, contracts.SenseDecl{Name: "keeper.acting", Kind: contracts.Happening})
+			}
+			if err := sp.Plug(contracts.Plug{Name: "door", Kind: "lobe", Senses: senses}, nil); err != nil {
 				return Fell, err
 			}
 		}
@@ -987,7 +1013,23 @@ func run(c conf) (int, error) {
 		}
 		cv := &keeper.Conversation{Mind: mind, Hands: st.Hands, Memory: st.Memory, Acts: st.Acts,
 			Settings: set, Situation: st.Situation, Name: bee.Name + "/conversation",
-			Door: "typed:keeper", Speaker: "keeper"}
+			Door: "typed:keeper", Speaker: "keeper",
+			// her wake phrases come off a spoken turn before it is laid or kept
+			Wake: []string{"hey hive", "hey " + strings.ToLower(bee.Name)},
+			// what stands in the house: tasks in the air, and acts held for the keeper
+			Standing: func() []string {
+				var out []string
+				for _, o := range store.Board().Orders {
+					if !store.Ended(o.ID).Over {
+						out = append(out, fmt.Sprintf("a task in the air: %q, from %s (%s)", o.Words, o.By, o.State))
+					}
+				}
+				for hold, call := range sp.Waiting() {
+					out = append(out, fmt.Sprintf("held for the keeper's word: %s (%s)", call.Act, hold))
+				}
+				sort.Strings(out)
+				return out
+			}}
 		if p := filepath.Join(bee.Dir, "persona.json"); bee.Persona != nil && fileThere(p) {
 			// Her character card: her voice laid in the window, as keeper
 			// lays it (name, description and anchor once; examples as manner;
@@ -1109,7 +1151,7 @@ func run(c conf) (int, error) {
 					if brief == nil {
 						brief = map[string]any{}
 					}
-					brief[f] = rec.Objectives // her order comes with them: no model picks them
+					brief[f] = objectivesOf(rec.Objectives) // her order comes with them: no model picks them
 				}
 			}
 			if rec.By != "" {
@@ -1134,13 +1176,13 @@ func run(c conf) (int, error) {
 					Known: contracts.Known{By: "door", How: contracts.Told, Route: door}}
 				qmu.Lock()
 				own = append(own, r)
-				if door == "typed:keeper" {
+				if door == "typed:keeper" && role.Name != "conversation" {
 					own = append(own, contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening, At: time.Now(),
 						Says: map[string]any{"act": "order"}, Known: contracts.Known{By: "door", How: contracts.Told, Route: door}})
 				}
 				qmu.Unlock()
 				fmt.Printf("== asked, by %s, through %s: said as %s\n", by, door, o.Reading)
-				if door == "typed:keeper" {
+				if door == "typed:keeper" && role.Name != "conversation" {
 					fmt.Println("      keeper.acting: a typed order came")
 				}
 			} else {
@@ -1378,4 +1420,53 @@ func bodyEnv() []string {
 		}
 	}
 	return out
+}
+
+// objectivesOf reads a waker's objectives as her store takes them, each
+// {says, check: {kind, args}}: an objective a mind wrote as one line,
+// "says=..., check=name, params=a=x, b=y", is read into that form; one
+// already in it is left as it is.
+func objectivesOf(v any) any {
+	list, ok := v.([]any)
+	if !ok {
+		return v
+	}
+	out := make([]any, 0, len(list))
+	for _, x := range list {
+		line, ok := x.(string)
+		if !ok {
+			out = append(out, x)
+			continue
+		}
+		g := map[string]any{"says": line}
+		says, rest, _ := strings.Cut(line, ", check=")
+		g["says"] = strings.TrimPrefix(strings.TrimSpace(says), "says=")
+		if rest != "" {
+			name, params, _ := strings.Cut(rest, ", params=")
+			name, _, _ = strings.Cut(name, "(") // a name with its own signature
+			args := map[string]string{}
+			last := ""
+			for _, part := range strings.Split(params, ",") {
+				k, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+				if ok && !strings.Contains(strings.TrimSpace(k), " ") {
+					last = strings.TrimSpace(k)
+					args[last] = strings.TrimSpace(val)
+				} else if last != "" {
+					args[last] += "," + part
+				}
+			}
+			g["check"] = map[string]any{"kind": strings.TrimSpace(name), "args": args}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// leashFill hands a body what it asks the frame's secrets socket with: the
+// socket's path, her key and her grant (her card lists secret:NAME among her
+// acts, and her grant carries it), never the secret itself. An argument
+// "$LEASH_SOCK", "$LEASH_KEY" or "$LEASH_GRANT" in body.json or -body is
+// filled; with none given, it is empty, and the body asks no secret.
+func leashFill(c conf, x string) string {
+	return strings.NewReplacer("$LEASH_SOCK", c.LeashSock, "$LEASH_KEY", c.LeashKey, "$LEASH_GRANT", c.Grant).Replace(x)
 }

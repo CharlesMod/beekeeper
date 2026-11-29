@@ -35,6 +35,7 @@ type Act struct {
 	Name   string
 	Says   string
 	Realm  string // world or system, for an act the hands do
+	Reads  bool   // it only reads: it changes nothing in the world
 	Params []Param
 	// Claims are words that, in a reply to a person, claim this act was
 	// done ("wrote", "saved"). A clause that says one is held until the

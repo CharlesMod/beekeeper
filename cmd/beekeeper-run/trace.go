@@ -159,7 +159,11 @@ func (m memory) situation() []keeper.Field {
 }
 
 func (m memory) Recall(_ []keeper.Field, objective string) []keeper.Recalled {
-	return m.Memory.Recall(m.situation(), objective)
+	rs := m.Memory.Recall(m.situation(), objective)
+	for _, r := range rs {
+		fmt.Printf("RECALL %s %s %s: %s\n", r.Kind, r.Origin, r.ID, clip(strings.ReplaceAll(r.Text, "\n", " "), 80))
+	}
+	return rs
 }
 
 // Note keeps a pad note under the same situation recall asks for, so it

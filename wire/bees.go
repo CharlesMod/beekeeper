@@ -228,7 +228,7 @@ func (a Agenda) ProposeAct(c keeper.Call) (*keeper.Refusal, error) {
 func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 	var out []keeper.Act
 	for _, d := range does {
-		a := keeper.Act{Name: d.Verb, Says: d.What, Realm: string(d.Realm)}
+		a := keeper.Act{Name: d.Verb, Says: d.What, Realm: string(d.Realm), Reads: d.Reads}
 		takes := map[string]bool{}
 		for _, x := range d.Args {
 			takes[x.Name] = true
@@ -371,7 +371,7 @@ func PlugHandsWith(sp *spine.Spine, keep string) error {
 func recalled(it mb.Item) keeper.Recalled {
 	return keeper.Recalled{Kind: string(it.Kind), Text: it.Text, Check: string(it.Check),
 		Result: string(it.Result), Source: it.Source, Unchecked: it.Unchecked,
-		By: strings.Join(it.About, ", "), At: it.At}
+		By: strings.Join(it.About, ", "), At: it.At, ID: it.ID, Origin: it.Origin}
 }
 
 // Recalled is recalled, for a host's own recall (by words).
@@ -386,8 +386,12 @@ func GateSource(s string) string {
 		return s
 	case s == "code":
 		return "card"
+	case s == "person:keeper":
+		return "keeper" // the keeper's own words, by his id
 	case strings.HasPrefix(s, "person:"):
 		return "person " + strings.TrimPrefix(s, "person:")
+	case strings.HasPrefix(s, "read:"):
+		return "read " + strings.TrimPrefix(s, "read:")
 	case strings.HasPrefix(s, "outside:"):
 		return "read " + strings.TrimPrefix(s, "outside:")
 	}
