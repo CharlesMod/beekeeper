@@ -148,8 +148,12 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		switch h.kinds[c.Act+"."+k] {
 		case "list": // one line given for a list is its words
 			call.Args[k] = strings.Fields(s)
-		case "map": // "name=value, name=value" given for a map is its pairs
+		case "map": // a map given as JSON text, or as "name=value, name=value"
 			m := map[string]any{}
+			if json.Unmarshal([]byte(s), &m) == nil {
+				call.Args[k] = m
+				continue
+			}
 			for _, kv := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' }) {
 				if n, val, ok := strings.Cut(strings.TrimSpace(kv), "="); ok {
 					val = strings.TrimSpace(val)

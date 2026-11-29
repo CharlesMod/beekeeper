@@ -108,6 +108,7 @@ func judgeItem(ctx context.Context, one *keeper.One, js []judge, store *cc.Store
 		Holds bool
 		Why   string
 		Sees  string
+		Words string // the words of what was judged it rests on
 	}
 	if err := json.Unmarshal(ans, &a); err != nil {
 		fmt.Printf("      no verdict (%v): %s stays unchecked\n", err, it.Goal)
@@ -116,6 +117,9 @@ func judgeItem(ctx context.Context, one *keeper.One, js []judge, store *cc.Store
 	why := a.Why
 	if a.Sees != "" {
 		why += " (sees: " + a.Sees + ")"
+	}
+	if a.Words != "" {
+		why += fmt.Sprintf(" (on %q)", a.Words)
 	}
 	if err := store.JudgedAs(it.Goal, j.name, "model", a.Holds, why); err != nil {
 		fmt.Printf("      the store did not take the verdict: %v\n", err)

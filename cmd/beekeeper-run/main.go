@@ -632,12 +632,15 @@ func run(c conf) (int, error) {
 		}
 		// A task that is over lets go of its holds, so a later yes finds
 		// nothing to run.
+		// (By the order's end, never a goal's: a goal reads as over between
+		// a judge's noes.)
 		for _, g := range store.Board().Goals {
-			if !letGo[g.ID] && store.Ended(g.ID).Over {
-				letGo[g.ID] = true
-				for _, r := range sp.LetGo(g.ID) {
-					fmt.Printf("      %s let go: %s\n", r.HeldAs, r.Refusal.Why)
-				}
+			if letGo[g.ID] || g.Order == "" || !store.Ended(g.Order).Over {
+				continue
+			}
+			letGo[g.ID] = true
+			for _, r := range sp.LetGo(g.ID) {
+				fmt.Printf("      %s let go: %s\n", r.HeldAs, r.Refusal.Why)
 			}
 		}
 		if len(names) > 0 {

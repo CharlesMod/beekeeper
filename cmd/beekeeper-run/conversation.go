@@ -33,6 +33,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, dir string, mem *mb.
 	defer cv.Close()
 	turn := func(words string) error {
 		fmt.Printf("\nHEARD %s: %s\n", m.speaker, words)
+		windowOnce = true // -window: the window of each turn's first call
 		reply, err := cv.Say(ctx, words, func(kind, text string) {
 			if kind != "text" {
 				fmt.Printf("      [%s] %s\n", kind, text)
@@ -70,11 +71,13 @@ type talkMemory struct {
 	base    keeper.Memory
 	speaker string
 	last    string
+	lastAt  int // the record's line of the words just heard, never recalled to themselves
 }
 
 func (m *talkMemory) Heard(words string) error {
 	m.last = words
-	_, err := m.mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
+	seq, err := m.mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
+	m.lastAt = seq
 	return err
 }
 
@@ -88,6 +91,9 @@ func (m *talkMemory) Recall(s []keeper.Field, objective string) []keeper.Recalle
 		return out
 	}
 	for _, it := range m.mem.RecallWords(m.last) {
+		if it.Pointer != nil && it.Pointer.Event == m.lastAt {
+			continue // the words just said, not something said before
+		}
 		r := keeper.Recalled{Kind: string(it.Kind), Text: it.Text, Source: it.Source, Unchecked: it.Unchecked}
 		switch it.Kind {
 		case mb.KindWords: // a person said it, when
