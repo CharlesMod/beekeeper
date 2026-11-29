@@ -45,6 +45,34 @@ type thread struct {
 	// receipt, while a streamed turn runs, is told each act's receipt as the
 	// gate gives it, so the stream sends it in the order things happened.
 	receipt func(keeper.Call, keeper.Receipt)
+	// live is the thread's chat stream while one is open (guarded by the
+	// server's mu): an answer to one of its holds is said on it at once.
+	live *tap
+}
+
+// tap is one open event stream; send may be called from any goroutine.
+type tap struct {
+	mu sync.Mutex
+	w  http.ResponseWriter
+	fl http.Flusher
+}
+
+func newTap(w http.ResponseWriter) *tap {
+	fl, _ := w.(http.Flusher)
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	return &tap{w: w, fl: fl}
+}
+
+// send writes one event; a client that has gone is not an error to her.
+func (p *tap) send(b []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fmt.Fprintf(p.w, "data: %s\n\n", b)
+	if p.fl != nil {
+		p.fl.Flush()
+	}
 }
 
 type server struct {
@@ -59,27 +87,35 @@ type server struct {
 	mu      sync.Mutex
 	threads map[string]*thread
 	n       atomic.Int64
+	// card is her voice (-card), worn in every thread.
+	card *keeper.Card
+	// life is the conversations' own context: a turn runs on it, so a
+	// client that goes does not cut her off.
+	life context.Context
+	// taps are the owner's open /owner/events streams.
+	taps map[*tap]bool
 }
 
 func main() {
 	var (
-		addr    = flag.String("addr", "127.0.0.1:8088", "listen address")
-		url     = flag.String("engine", "http://127.0.0.1:47480", "easyEngine base URL")
-		token   = flag.String("token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token")
-		useStd  = flag.Bool("standin", false, "use the stand-in engine (echoes; no model)")
-		dirFlag = flag.String("dir", "", "base dir (default ~/.local/share/beekeeper)")
-		hands   = flag.Bool("hands", true, "offer hands (read, write, edit, run)")
-		memory  = flag.Bool("memory", true, "use memory")
-		reach   = flag.String("reach", "", "folders the hands may reach, comma separated (default: the folder the door was started in)")
-		results = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid for this model: user (in the next user message) or tool (native tool-role messages)")
-		notes   = flag.Bool("claim-notes", true, "add a note to a reply when a sentence seems to claim an act no receipt backs")
-		asText  = flag.Bool("calls-as-text", false, "with -results user, lay an earlier answer's calls as text in its turn, not as native tool calls (to be measured)")
-		keyFile = flag.String("keeper-key", "", "the owner's public key, as a bee.json's keeper_key ({\"kind\", \"key\": base64 DER}): a hold at the fingerprint tier is answered on /owner/holds by a signature it checks")
+		addr     = flag.String("addr", "127.0.0.1:8088", "listen address")
+		url      = flag.String("engine", "http://127.0.0.1:47480", "easyEngine base URL")
+		token    = flag.String("token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token")
+		useStd   = flag.Bool("standin", false, "use the stand-in engine (echoes; no model)")
+		dirFlag  = flag.String("dir", "", "base dir (default ~/.local/share/beekeeper)")
+		hands    = flag.Bool("hands", true, "offer hands (read, write, edit, run)")
+		memory   = flag.Bool("memory", true, "use memory")
+		reach    = flag.String("reach", "", "folders the hands may reach, comma separated (default: the folder the door was started in)")
+		results  = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid for this model: user (in the next user message) or tool (native tool-role messages)")
+		notes    = flag.Bool("claim-notes", true, "add a note to a reply when a sentence seems to claim an act no receipt backs")
+		asText   = flag.Bool("calls-as-text", false, "with -results user, lay an earlier answer's calls as text in its turn, not as native tool calls (to be measured)")
+		cardPath = flag.String("card", "", "a character card (JSON or PNG) for her voice (her bee folder's persona.json makes her the Messenger)")
+		keyFile  = flag.String("keeper-key", "", "the owner's public key, as a bee.json's keeper_key ({\"kind\", \"key\": base64 DER}): a hold at the fingerprint tier is answered on /owner/holds by a signature it checks")
 	)
 	flag.Parse()
 	set := keeper.Defaults()
 	set.Results, set.ClaimNotes, set.CallsAsText = *results, *notes, *asText
-	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory, folders(*reach), set, *keyFile); err != nil {
+	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory, folders(*reach), set, *keyFile, *cardPath); err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-http:", err)
 		os.Exit(1)
 	}
@@ -104,7 +140,7 @@ func folders(flag string) []string {
 	return out
 }
 
-func run(addr, url, token string, useStd bool, dir string, withHands, withMemory bool, reach []string, set keeper.Settings, keyFile string) error {
+func run(addr, url, token string, useStd bool, dir string, withHands, withMemory bool, reach []string, set keeper.Settings, keyFile, cardPath string) error {
 	home, _ := os.UserHomeDir()
 	if dir == "" {
 		dir = filepath.Join(home, ".local", "share", "beekeeper")
@@ -133,7 +169,15 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		fmt.Fprintf(os.Stderr, "[engine] context %d, model %s: %s\n", share.Context, share.Model, share.Why)
 	}
 
-	s := &server{dir: dir, threads: map[string]*thread{}, set: set, holds: map[string]held{}}
+	s := &server{dir: dir, threads: map[string]*thread{}, set: set, holds: map[string]held{}, life: life, taps: map[*tap]bool{}}
+	if cardPath != "" {
+		c, err := keeper.LoadCard(cardPath, "")
+		if err != nil {
+			return err
+		}
+		s.card = c
+		fmt.Fprintln(os.Stderr, "[http] wearing the card of", c.Name)
+	}
 	s.mind = &keeper.Mind{Engine: eng,
 		OnCall: func(r keeper.CallReport) { fmt.Fprintln(os.Stderr, r.String()) },
 		OnAway: func(a *engine.Away) { fmt.Fprintln(os.Stderr, "[away]", a.Error()) },
@@ -194,6 +238,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 	mux.HandleFunc("/v1/chat/completions", s.chat)
 	mux.HandleFunc("/owner/holds", s.owner)
 	mux.HandleFunc("/owner/holds/", s.owner) // /owner/holds/<id>: that one hold
+	mux.HandleFunc("/owner/events", s.events)
 	fmt.Fprintln(os.Stderr, "[http] listening on", addr)
 	err = http.ListenAndServe(addr, mux)
 	s.mu.Lock()
@@ -233,7 +278,7 @@ func (s *server) open(name string) (*thread, error) {
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name,
 		// The HTTP door does not know who is at the other end: its words come
 		// through "http", and the card's owner rule says whose they are.
-		Door: "http", Speaker: "http:" + name}
+		Door: "http", Speaker: "http:" + name, Card: s.card}
 	if s.spine != nil {
 		c.Owner = func(door string) bool { by, _ := s.spine.Owner(door); return by.Owner }
 	}
@@ -344,7 +389,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.spine != nil {
-		if _, err := s.spine.Say(r.Context(), order("http", "http:"+name, words)); err != nil {
+		if _, err := s.spine.Say(s.life, order("http", "http:"+name, words)); err != nil {
 			fmt.Fprintln(os.Stderr, "[spine]", err)
 		}
 	}
@@ -353,13 +398,13 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		// the mind is still streamed, and her words gathered here.
 		var all strings.Builder
 		facts := []string{}
-		_, err := t.c.Say(r.Context(), words, func(kind, tx string) {
+		_, err := t.c.Say(s.life, words, func(kind, tx string) {
 			if kind == "thinking" {
-				s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
+				s.edge(s.life, "keeper.thinking", map[string]any{"thread": name})
 				return
 			}
 			if kind == "acting" {
-				s.acting(r.Context(), tx, name)
+				s.acting(s.life, tx, name)
 				return
 			}
 			if kind == "text" {
@@ -381,16 +426,12 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fl, _ := w.(http.Flusher)
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	send := func(b []byte) {
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		if fl != nil {
-			fl.Flush()
-		}
-	}
+	live := newTap(w)
+	send := live.send
+	s.mu.Lock()
+	t.live = live
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); t.live = nil; s.mu.Unlock() }()
 	send(chunk(map[string]string{"role": "assistant", "content": ""}, nil))
 	// Beside the OpenAI-shaped chunks, one chunk of beeKeeper's own per
 	// receipt, as she acts: {"receipt": {"act", "outcome", "hold"}}, hold
@@ -410,13 +451,13 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	// Her words go out as they come, a sentence at a time (the "text"
 	// kind), not token by token: each sentence is read first, so no line
 	// of the harness's own that she echoes is ever passed on.
-	_, err = t.c.Say(r.Context(), words, func(kind, tx string) {
+	_, err = t.c.Say(s.life, words, func(kind, tx string) {
 		if kind == "thinking" {
-			s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
+			s.edge(s.life, "keeper.thinking", map[string]any{"thread": name})
 			return
 		}
 		if kind == "acting" {
-			s.acting(r.Context(), tx, name)
+			s.acting(s.life, tx, name)
 			return
 		}
 		if kind == "act" {
@@ -438,10 +479,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 		send(chunk(map[string]string{"content": "\n[error] " + err.Error() + "\n"}, nil))
 	}
 	send(chunk(map[string]string{}, "stop"))
-	fmt.Fprint(w, "data: [DONE]\n\n")
-	if fl != nil {
-		fl.Flush()
-	}
+	send([]byte("[DONE]"))
 }
 
 // holding is the gate for one thread: a held act is remembered as that
@@ -557,7 +595,7 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 			// The owner's fingerprint, through her own door: the spine
 			// checks it against her key and the hold's challenge, and runs
 			// the very act once; one that does not check leaves it held.
-			sr, err = s.spine.ProofThrough(r.Context(), a.ID, "http:owner", contracts.Proof{Hold: a.ID, Sig: a.Sig})
+			sr, err = s.spine.ProofThrough(s.life, a.ID, "http:owner", contracts.Proof{Hold: a.ID, Sig: a.Sig})
 			a.Yes = err == nil
 			if err == nil {
 				fmt.Fprintf(os.Stderr, "[proof] %s answered by fingerprint (%s)\n", a.ID, a.By)
@@ -573,7 +611,7 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 			if a.Saw != "" {
 				saw = []string{a.Saw}
 			}
-			sr, err = s.spine.WordThrough(r.Context(), a.ID, "http:owner", a.Yes, saw...)
+			sr, err = s.spine.WordThrough(s.life, a.ID, "http:owner", a.Yes, saw...)
 		}
 		rc := wire.FromReceipt(sr)
 		if err != nil {
@@ -588,6 +626,7 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 		if len(a.Sig) > 0 {
 			word = "a fingerprint"
 		}
+		s.answered(t, a.ID, word, rc)
 		if t != nil {
 			line := keeper.Answered(a.ID, word, rc)
 			t.mu.Lock()
@@ -657,4 +696,45 @@ func (s *server) edge(ctx context.Context, name string, says map[string]any) {
 	}
 	s.spine.Say(ctx, contracts.Reading{Name: name, Kind: contracts.Happening, Says: says,
 		Known: contracts.Known{By: "http", How: contracts.Computed}, At: time.Now()})
+}
+
+// answered says an owner's answer to a hold (a word, a no or a proof) on
+// the open streams at once: the hold's thread's chat stream, if one is
+// open, and every /owner/events stream. Its chunk has no choices, as the
+// receipts' does: {"answered": {hold, word, outcome, said}}.
+func (s *server) answered(t *thread, hold, word string, rc keeper.Receipt) {
+	fmt.Fprintf(os.Stderr, "[answered] %s with %s: %s\n", hold, word, rc.Outcome)
+	b, _ := json.Marshal(map[string]any{"object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "beekeeper", "choices": []any{},
+		"answered": map[string]string{"hold": hold, "word": word, "outcome": rc.Outcome, "said": rc.Said}})
+	s.mu.Lock()
+	var to []*tap
+	if t != nil && t.live != nil {
+		to = append(to, t.live)
+	}
+	for p := range s.taps {
+		to = append(to, p)
+	}
+	s.mu.Unlock()
+	for _, p := range to {
+		p.send(b)
+	}
+}
+
+// events is the owner's own open stream (GET /owner/events, loopback
+// only, as the holds route): each answer to a hold, as it is given.
+func (s *server) events(w http.ResponseWriter, r *http.Request) {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		http.Error(w, "the owner's route answers on loopback only", http.StatusForbidden)
+		return
+	}
+	p := newTap(w)
+	s.mu.Lock()
+	s.taps[p] = true
+	s.mu.Unlock()
+	p.send([]byte(`{"open": true}`))
+	<-r.Context().Done() // the client going is the event this stream ends on
+	s.mu.Lock()
+	delete(s.taps, p)
+	s.mu.Unlock()
 }
