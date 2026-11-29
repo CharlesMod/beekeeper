@@ -50,6 +50,7 @@ func FromReceipt(r contracts.Receipt) keeper.Receipt {
 	if r.Settled != 0 {
 		out.Settled = r.Settled.String()
 	}
+	out.Declaration = Declaration(r.Declaration, r.Call.Why)
 	if f := r.Refusal; f != nil { // a gate's refusal, or a hand's own, which the spine keeps as refused
 		out.Refusal = &keeper.Refusal{Rule: f.Rule, Why: f.Why, Lifts: f.Lifts, Count: f.Count, Valid: f.Valid, Owed: f.Owed}
 	}

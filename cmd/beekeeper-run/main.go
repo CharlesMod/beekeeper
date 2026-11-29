@@ -84,6 +84,9 @@ type conf struct {
 	// Start names which of her bodies' starts to use (body.json "starts",
 	// such as "replay"); "" is the live one.
 	Start string `json:"start,omitempty"`
+	// Serve keeps her up for as long as her bodies are (a game's session):
+	// nothing owed that can move is no end, only a wait for the next event.
+	Serve bool `json:"serve,omitempty"`
 }
 
 type list []string
@@ -111,6 +114,7 @@ func main() {
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
 	fs.BoolVar(&c.AsText, "calls-as-text", false, "with -results user, lay an earlier answer's calls as text, not native")
+	fs.BoolVar(&c.Serve, "serve", false, "stay up while her bodies are, waiting on events (a game's session), instead of resting with 75")
 	fs.StringVar(&c.Start, "start", "", "which start of her bodies' body.json (such as replay); default the live one")
 	fs.BoolVar(&c.Window, "window", false, "print the whole window of each item's first call")
 	flag.Parse()
@@ -151,6 +155,7 @@ func main() {
 			c.BodyArgs = f.BodyArgs
 			c.AsText = c.AsText || f.AsText
 			pick("start", &c.Start, f.Start)
+			c.Serve = c.Serve || f.Serve
 			c.Window = c.Window || f.Window
 		}
 	}
@@ -457,7 +462,9 @@ func run(c conf) (int, error) {
 		if body == nil || len(c.Bodies) > 0 {
 			continue // -body, when given, starts her bodies in place of body.json
 		}
-		fill := func(x string) string { return strings.ReplaceAll(x, "$STATE", c.State) } // her flight's folder
+		fill := func(x string) string { // her flight's folder, and the bridge a game was started with
+			return strings.NewReplacer("$STATE", c.State, "$BRIDGE", c.Bridge).Replace(x)
+		}
 		var argv []string
 		var dir string
 		if body.Go != "" {
@@ -496,6 +503,8 @@ func run(c conf) (int, error) {
 	}
 
 	// --- tend's line, before her memory: tend seals it ---
+	var tend *tendLine // her line to tend, when tend started her
+	var recID string   // her flight, as tend's record names it
 	if c.Way != "" {
 		// Her line to the Hive: tend is a plug on her spine (its first line
 		// is its plug, then readings; her "wake" goes to it), and a call it
@@ -505,10 +514,13 @@ func run(c conf) (int, error) {
 		if err != nil {
 			return Fell, fmt.Errorf("tend's line: %w", err)
 		}
+		line := &tendLine{conn: conn}
+		tend = line
 		defer conn.Close()
+		defer line.answered.Wait() // an outside act is answered before she ends
 		// Calls up the line are the spine's to gate and answer (Calls): each
 		// is from the door, and its one receipt goes back with its id.
-		lp, err := sp.PlugLinesWith(ctx, conn, conn, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
+		lp, err := sp.PlugLinesWith(ctx, conn, line, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
 			switch {
 			case m.Reading != nil:
 				qmu.Lock()
@@ -516,6 +528,7 @@ func run(c conf) (int, error) {
 				qmu.Unlock()
 				nudge()
 			case m.Call != nil:
+				line.asked(m.Call.ID)
 				fmt.Printf("\nOUTSIDE act %s %v, from %s by tend's line -> her gate\n", m.Call.Act, m.Call.Args, m.Call.From)
 			}
 		}})
@@ -524,6 +537,8 @@ func run(c conf) (int, error) {
 		}
 		fmt.Printf("== tend's line is up: %q plugged in\n", lp.Plug.Name)
 	}
+
+	// (tend is nil with no line.)
 
 	// --- ganglia's hands, under her flight's folder ---
 	// A run becomes a "run" reading, once, by its receipt's Becomes, which
@@ -549,7 +564,12 @@ func run(c conf) (int, error) {
 	// (host plumbing, no act of hers: neither her gate nor the spine's wire),
 	// once tend's README says that socket's protocol. Until then, and with
 	// no tend, it stays plain.
-	fmt.Println("== her memory is plain: no seal socket from tend (its protocol is not written down yet)")
+	if seal := sealSocket(c.State, "memory/memory.jsonl"); seal != nil {
+		mopt.Seal = seal
+		fmt.Println("== her memory is sealed by tend, through her seal socket")
+	} else {
+		fmt.Println("== her memory is plain: no seal socket in her folder")
+	}
 	mem, err := mb.Open(filepath.Join(c.State, "memory"), mopt)
 	if err != nil {
 		return Fell, err
@@ -750,6 +770,14 @@ func run(c conf) (int, error) {
 				why = ", because " + r.HeldWhy
 			}
 			fmt.Printf("HELD  %s %s as %s%s: it waits for the owner's word\n", r.Call.Act, args, r.HeldAs, why)
+			if r.Declaration != nil {
+				fmt.Print(indent(keeper.DeclarationLines(r.Declaration, "the keeper")))
+				fmt.Println()
+			}
+			if tend != nil {
+				// Up her line for the keeper; holds.jsonl keeps it past her end.
+				tend.held(r, recID)
+			}
 			heldNow = r.HeldAs
 			if cancelItem != nil {
 				cancelItem() // nobody to give the word: the item is set down, held
@@ -980,8 +1008,9 @@ func run(c conf) (int, error) {
 		rec = filepath.Join(c.State, "flight.json") // its first name
 	}
 	if b, err := os.ReadFile(rec); err == nil {
-		var rec struct{ Asked, By string }
+		var rec struct{ ID, Asked, By string }
 		json.Unmarshal(b, &rec)
+		recID = rec.ID
 		if rec.Asked != "" {
 			asked, by, door = rec.Asked, "tend", "tend"
 			if rec.By != "" {
@@ -1014,6 +1043,10 @@ func run(c conf) (int, error) {
 					return Fell, err
 				}
 				fmt.Printf("== asked, by %s: %q (order %s)\n", by, asked, id)
+				// The order is the event: with no world reading for it, it
+				// wakes her itself, a body plugged or not.
+				t.wakes++
+				wakes++
 			}
 		}
 	}
@@ -1042,12 +1075,12 @@ func run(c conf) (int, error) {
 	code := Landed
 	for ctx.Err() == nil {
 		apply()
-		if mine != "" && orderOver(store, mine) {
+		if mine != "" && orderOver(store, mine) && !c.Serve {
 			break
 		}
 		if wakes > 0 {
 			wakes = 0
-			work(ctx, st, c.Items, func() bool { return mine != "" && orderOver(store, mine) },
+			work(ctx, st, c.Items, func() bool { return !c.Serve && mine != "" && orderOver(store, mine) },
 				func(cancel context.CancelFunc) { cancelItem = cancel },
 				func(it keeper.Item) bool {
 					if judgedOnce[it.Goal] {
@@ -1058,19 +1091,28 @@ func run(c conf) (int, error) {
 					apply()
 					return true
 				})
-			if heldNow != "" {
+			if heldNow != "" && !c.Serve {
 				fmt.Printf("== %s is held for the owner's word, and nobody is here to give it: she waits\n", heldNow)
 				break
 			}
+			if heldNow != "" {
+				// Serving: the hold waits for the owner's word; she waits for
+				// the next event, and the session goes on.
+				fmt.Printf("== %s waits for the owner's word; the session goes on\n", heldNow)
+				heldNow, wakes = "", 0
+			}
 			apply()
-			if wakes == 0 {
+			if wakes == 0 && !c.Serve {
 				// She worked what woke her and nothing new woke her while she
 				// did: what is still owed waits for an event, and she rests
 				// (tend rouses her with it). A body's stream still open is no
 				// reason to stay.
 				break
 			}
-			continue
+			if wakes > 0 {
+				continue
+			}
+			// Serving: what is owed waits for the next event, here.
 		}
 		moversMu.Lock()
 		m := movers
