@@ -204,6 +204,29 @@ func receiptText(r Receipt) string {
 	return b.String()
 }
 
+// worldText is what a hand gave from the world in a receipt: its words
+// and its facts (not those for checks). A refusal, its valid values and
+// the receipt's own headline are code's words, never read from the world,
+// so they are not a source an argument can come from.
+func worldText(r Receipt) string {
+	var b strings.Builder
+	if r.Said != "" {
+		b.WriteString(r.Said + "\n")
+	}
+	for k, v := range r.Facts {
+		if ForChecks[k] {
+			continue
+		}
+		if t, ok := v.(string); ok {
+			b.WriteString(t + "\n")
+		} else {
+			j, _ := json.Marshal(v)
+			b.Write(append(j, '\n'))
+		}
+	}
+	return b.String()
+}
+
 // ForChecks are the facts a hand gives for code's checks only, never laid
 // in a window: "printed", everything a command printed (up to 64 KB),
 // whose end is "output", which is laid.

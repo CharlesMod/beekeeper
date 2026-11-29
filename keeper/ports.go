@@ -125,6 +125,10 @@ type Proposal struct {
 	Order  string            `json:"order,omitempty"`
 	Parent string            `json:"parent,omitempty"`
 	Leans  []string          `json:"leans,omitempty"` // the world's values it leans on; the card weighs them
+	// Judge, in place of a check, names the judge role that settles it by
+	// one question to a model (her look by eye, the writer's reader): a goal
+	// only a judge can see is unchecked in the store until judged.
+	Judge string `json:"judge,omitempty"`
 }
 
 // Review is the steward's answer to a boundary review, in the store's

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,6 +46,11 @@ type Steward struct {
 	// agenda's item came from, as the host knows it; AskedFor, the keeper's
 	// own words that began it (Call.AskedFor), when the host has them.
 	Door, AskedFor string
+	// Judges are the judge roles she has, each settling a goal by one
+	// question to a model (keeper.One): "eye" for the artist's look,
+	// "reader" for the writer's. A proposal may name one in place of a
+	// check. None: every goal names a check.
+	Judges []string
 	// Sources is where the text of the window last laid came from; every
 	// call's Sources is worked out from it. A host making its own calls on
 	// the item may ask it too.
@@ -57,6 +63,7 @@ type Steward struct {
 	results  []string    // what the last answer's acts returned, laid in the next message
 	from     []string    // where each of results came from (Sources)
 	recalled []Recalled  // the recall rows laid in the window, each with its source
+	heard    string      // what the last hand's act gave from the world (worldText)
 	read     [][2]string // every result on this item, with where it came from: an argument copied from any of them says so
 	seq      int
 }
@@ -91,9 +98,10 @@ func (s *Steward) setup() {
 			Params: []Param{{Name: "why", Kind: "text", Says: "what you believe is now so", MaxLen: 300}}},
 		Act{Name: "note", Own: true, Says: "Write a short note on your pad for later. It is kept unchecked.",
 			Params: []Param{{Name: "text", Kind: "text", Says: "the note", Required: true, MaxLen: 240}}},
-		Act{Name: "propose", Own: true, Says: "Propose a goal for an item that asks for one. Pick its check from the world's list by name; code refuses a check not on it and lists what is.",
+		Act{Name: "propose", Own: true, Says: "Propose a goal for an item that asks for one. Pick its check from the world's list by name; code refuses a check not on it and lists what is. A goal only a judge can settle names the judge instead.",
 			Params: []Param{{Name: "says", Kind: "text", Says: "what the goal is, in words", Required: true, MaxLen: 200},
-				{Name: "check", Kind: "text", Says: "the name of a check on the world's list", Required: true},
+				{Name: "check", Kind: "text", Says: "the name of a check on the world's list"},
+				{Name: "judge", Kind: "text", Says: "in place of a check: the judge that settles it by looking or reading", Valid: s.judges},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
 				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"}}},
@@ -102,7 +110,8 @@ func (s *Steward) setup() {
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
 				{Name: "add", Kind: "objects", Says: "new objectives to add, each judged by the store as a proposal, in order",
 					Items: []Param{{Name: "says", Kind: "text", Says: "the objective, in words", Required: true, MaxLen: 200},
-						{Name: "check", Kind: "text", Says: "its check: the name of a check on the world's list", Required: true},
+						{Name: "check", Kind: "text", Says: "its check: the name of a check on the world's list"},
+						{Name: "judge", Kind: "text", Says: "in place of a check: the judge that settles it by looking or reading", Valid: s.judges},
 						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
 						{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated"}}},
 				{Name: "no_change", Kind: "bool", Says: "true: the board stands as it is"}}},
@@ -209,7 +218,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 			res, stop, again := s.one(ctx, it, p)
 			s.results = append(s.results, fmt.Sprintf("[beeKeeper] %s:\n%s", p.Signature(), res.Text))
 			s.from = append(s.from, readFrom(Call{Act: p.Act, Args: p.Args}))
-			s.read = append(s.read, [2]string{readFrom(Call{Act: p.Act, Args: p.Args}), resultText(Call{Act: p.Act, Args: p.Args}, res.Text)})
+			s.read = append(s.read, [2]string{readFrom(Call{Act: p.Act, Args: p.Args}), resultText(Call{Act: p.Act, Args: p.Args}, s.heard)})
 			if again {
 				fresh = true
 			}
@@ -246,6 +255,24 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 }
 
 func (s *Steward) next() int { s.seq++; return s.seq }
+
+func (s *Steward) judges() []string { return s.Judges }
+
+// settledBy refuses a proposal that names no way to be settled, or two,
+// or a judge she has not: a goal is settled by a check on the world's
+// list or by one of her judges, one of the two.
+func (s *Steward) settledBy(p Proposal) *Refusal {
+	switch {
+	case p.Check != "" && p.Judge != "":
+		return &Refusal{Rule: "settled", Why: "a goal names a check or a judge, not both", Lifts: "drop one of the two", Count: 1}
+	case p.Check == "" && p.Judge == "":
+		r := &Refusal{Rule: "settled", Why: "a goal names how it is settled: a check from the world's list, or a judge", Lifts: "name a check, or a judge where only looking or reading can tell", Count: 1, Valid: s.Judges}
+		return r
+	case p.Judge != "" && !slices.Contains(s.Judges, p.Judge):
+		return &Refusal{Rule: "settled", Why: p.Judge + " is not one of her judges", Lifts: "name one of hers", Count: 1, Valid: s.Judges}
+	}
+	return nil
+}
 
 // itemFrom is the source the store carried for an item's words, or "".
 func (s *Steward) itemFrom(it Item) string { return it.From }
@@ -349,6 +376,7 @@ func callsOf(a Answer) []engine.ToolCall {
 // this answer's acts, and whether the window must start afresh.
 func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, bool) {
 	t := Turn{Seq: s.next(), Role: "tool", CallID: p.CallID, Act: p.Act}
+	s.heard = "" // what a hand gives from the world, if this is a hand's act
 	refuse := func(what string, r *Refusal) (Turn, bool, bool) {
 		s.guard.Refused(p, r)
 		t.Text = RefusalText(what, r)
@@ -404,7 +432,10 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		return t, false, false
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: str(p.Args["check"], ""),
-			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], ""))}
+			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
+		if r := s.settledBy(pr); r != nil {
+			return refuse("propose", r)
+		}
 		g, ref, err := s.Agenda.Propose(pr)
 		if err != nil {
 			return refuse("propose", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
@@ -421,7 +452,11 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		rv.NoChange, _ = p.Args["no_change"].(bool)
 		adds, _ := p.Args["add"].([]map[string]any)
 		for _, a := range adds {
-			rv.Add = append(rv.Add, Proposal{Kind: "objective", Says: str(a["says"], ""), Check: str(a["check"], ""), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], ""))})
+			add := Proposal{Kind: "objective", Says: str(a["says"], ""), Check: str(a["check"], ""), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], "")), Judge: str(a["judge"], "")}
+			if r := s.settledBy(add); r != nil {
+				return refuse("review", r)
+			}
+			rv.Add = append(rv.Add, add)
 		}
 		added, ref, err := s.Agenda.Review(rv)
 		if err != nil {
@@ -481,6 +516,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		s.guard.Refused(p, r.Refusal)
 	}
 	body := receiptText(r)
+	s.heard = worldText(r)
 	where := ""
 	if len(body) > s.Settings.ClipBytes {
 		where = s.shelfKeep(p.Act, body)

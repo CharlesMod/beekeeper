@@ -124,7 +124,17 @@ func main() {
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{'bed': 'tomatoes',}`}}},
 		// The next item asks for idle work: the store ends it when it accepts a proposal.
 		standin.Step{Calls: []standin.Call{{Name: "propose", Args: `{"says": "the herbs bed is watered", "check": "bed_wet", "params": "bed=herbs", "kind": "idle"}`}}},
+		// Then the keeper's order, a drawing: a goal only an eye can settle names
+		// her judge in place of a check; first with neither, refused.
+		standin.Step{Calls: []standin.Call{{Name: "propose", Args: `{"says": "a drawing of the garden at dusk that looks like dusk", "kind": "objective"}`}}},
+		standin.Step{Calls: []standin.Call{{Name: "propose", Args: `{"says": "a drawing of the garden at dusk that looks like dusk", "judge": "eye", "kind": "objective"}`}}},
 	)
+	// The script's end is the run's last event: a spent script is the mind
+	// away with nothing coming (the stand-in's WaitBack says so), and the
+	// steward hands its item back.
+	eng.Spent = func(engine.Request) standin.Step {
+		return standin.Step{Away: &engine.Away{Code: "script-spent", Why: "the stand-in's script is spent", Lifts: "a new script"}}
+	}
 	var laid []engine.Message
 	seen := 0
 	eng.Seen = func(q engine.Request) {
@@ -155,6 +165,7 @@ func main() {
 	st := &keeper.Steward{Mind: mind, Agenda: wire.Agenda{Store: store, Bee: "gardener"}, Hands: wire.Gate{Spine: sp},
 		Memory: wire.Memory{Mem: mem}, Acts: acts, Settings: keeper.Defaults(), Shelf: &keeper.Shelf{Dir: filepath.Join(dir, "kept")},
 		Situation: []keeper.Field{{Name: "world", Value: "garden"}},
+		Judges:    []string{"eye"}, // her look by eye, through keeper.One
 		OnStep:    func(s string) { fmt.Println("--", s) }}
 
 	step := 0
@@ -175,6 +186,12 @@ func main() {
 
 	ends, err := st.Work(ctx, 2)
 	must(err)
+	// Then the keeper asks for a drawing: only an eye can say it is done.
+	_, err = store.Ordered("keeper", "draw me the garden at dusk")
+	must(err)
+	more, err := st.Work(ctx, 2)
+	must(err)
+	ends = append(ends, more...)
 	for _, e := range ends {
 		fmt.Printf("\n=== the item %s ended after %d steps; the store says: %s (code's word, not the model's)\n", e.Item.ID, e.Steps, e.Status)
 	}

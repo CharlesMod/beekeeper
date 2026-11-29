@@ -404,7 +404,7 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 		c.guard.Refused(p, r.Refusal)
 	}
 	body := receiptText(r)
-	c.src.Result(call, body) // kept for the thread's life, past any compaction
+	c.src.Result(call, worldText(r)) // what the hand gave, kept for the thread's life, past any compaction
 	where := ""
 	if len(body) > c.Settings.ClipBytes {
 		where = c.shelf.Keep(p.Act, body)
