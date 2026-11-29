@@ -198,7 +198,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 		}
 		msgs := c.w.Messages()
 		rep, err := c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
-			ToolChoice: "auto", Sampler: "rp", MaxTokens: c.Settings.ReplyTokens, Slot: c.Slot}, rel.feed)
+			ToolChoice: "auto", Sampler: "rp", MaxTokens: c.room(msgs), Slot: c.Slot}, rel.feed)
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
 				out("fact", "[beeKeeper] "+a.Error())
@@ -233,6 +233,9 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			}
 			c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: text})
 			c.last = append(msgs, engine.Message{Role: "assistant", Content: rep.Content})
+			if m, ok := c.Memory.(Sayer); ok && text != "" {
+				_ = m.Said(text)
+			}
 			return text, nil
 		}
 		if round == 1 && strings.TrimSpace(sent.String()) == "" {
@@ -281,8 +284,18 @@ func (c *Conversation) add(t Turn) error {
 func (c *Conversation) bottom(words string) string {
 	var parts []string
 	if c.Memory != nil {
-		if r := recallLines(c.Memory.Recall(c.Situation, "")); r != "" {
-			parts = append(parts, r)
+		// A row already in the window (recalled for an earlier turn still
+		// in view, or said in it) is not laid again.
+		var fresh []Recalled
+		for _, r := range c.Memory.Recall(c.Situation, "") {
+			if !c.inWindow(r.Text) {
+				fresh = append(fresh, r)
+			}
+		}
+		if r := recallLines(fresh); r != "" {
+			// named for the part of the harness that speaks (the old
+			// Hive's lesson: a line that says who it is from is followed)
+			parts = append(parts, strings.Replace(r, "[beeKeeper] Recalled", "[beeKeeper: memory] Recalled", 1))
 		}
 	}
 	parts = append(parts, c.pending...)
@@ -293,8 +306,46 @@ func (c *Conversation) bottom(words string) string {
 			parts = append(parts, l)
 		}
 	}
-	parts = append(parts, "[beeKeeper] It is "+time.Now().Format("Monday 2 January 2006, 15:04")+". The person says:")
+	// The clock, to the minute, unless the window's newest turn already
+	// says this minute.
+	now := "[beeKeeper: clock] It is " + time.Now().Format("Monday 2 January 2006, 15:04") + "."
+	if c.inLastTurn(now) {
+		parts = append(parts, "[beeKeeper] The person says:")
+	} else {
+		parts = append(parts, now+" The person says:")
+	}
 	return strings.Join(parts, "\n")
+}
+
+// inWindow says whether text is already laid in the window's turns.
+func (c *Conversation) inWindow(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	for _, t := range c.w.Turns {
+		if strings.Contains(t.Extra, text) || strings.Contains(t.Text, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// inLastTurn says whether the newest user turn in the window holds line.
+func (c *Conversation) inLastTurn(line string) bool {
+	for i := len(c.w.Turns) - 1; i >= 0; i-- {
+		if c.w.Turns[i].Role == "user" {
+			return strings.Contains(c.w.Turns[i].Extra, line)
+		}
+	}
+	return false
+}
+
+// Sayer is a memory that keeps her own replies too (recalled later as
+// "said", unchecked). A Memory that is one is told each reply she ends a
+// turn with.
+type Sayer interface {
+	Said(words string) error
 }
 
 func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
@@ -622,4 +673,19 @@ func (r *releaser) settle(worked map[string]bool, tried map[string]string) {
 		r.out(fmt.Sprintf("\n[beeKeeper: note: %q seems to claim an act, and %s.]", h.text, came))
 	}
 	r.claims = nil
+}
+
+// room is the most the reply may run to: the reply's budget, or what is
+// left of the context after the window, if that is less (the old Hive's
+// room-aware cap), never under 64.
+func (c *Conversation) room(msgs []engine.Message) int {
+	left := c.Mind.Engine.Share().Context - c.Mind.Meter.Tokens(msgs, c.tools) - 16
+	n := c.Settings.ReplyTokens
+	if left < n {
+		n = left
+	}
+	if n < 64 {
+		n = 64
+	}
+	return n
 }
