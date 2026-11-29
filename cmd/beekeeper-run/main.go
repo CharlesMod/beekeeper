@@ -868,7 +868,8 @@ func run(c conf) (code int, err error) {
 			// A person's words a body heard are an event of memory's, about
 			// who said them (the id her ears give as "who"). The runner's own
 			// door has recorded the keeper's already.
-			if w, ok := r.Says["words"].(string); ok && w != "" && r.Known.By != "door" {
+			// In her conversation the turn keeps them (talkMemory.Heard).
+			if w, ok := r.Says["words"].(string); ok && w != "" && r.Known.By != "door" && !(talking && r.Name == heardName) {
 				var about []string
 				for _, f := range []string{"who", "by"} {
 					if who, ok := r.Says[f].(string); ok && who != "" && about == nil {
@@ -1143,7 +1144,16 @@ func run(c conf) (code int, err error) {
 			cv.Card = card
 			fmt.Println("== her card:", p)
 		}
-		return converse(ctx, cv, sp, &card, c.State, mem, c.Order, in, hq)
+		return converse(ctx, cv, sp, &card, c.State, mem, c.Order, in, hq, func() []string {
+			// Before each answer, what her bodies said so far goes to her
+			// store, and its picture is what she sees now.
+			apply()
+			var pic []string
+			for _, l := range store.Board().Picture {
+				pic = append(pic, l.Shown)
+			}
+			return pic
+		})
 	}
 	if c.Window {
 		windowOnce = true

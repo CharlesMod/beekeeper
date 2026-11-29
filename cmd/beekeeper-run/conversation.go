@@ -31,7 +31,7 @@ import (
 // taken in the order it came beside the typed lines. Its reflexes have
 // already had their chance on the spine as the body said it. The run ends
 // once standard input and every body that hears have ended.
-func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, card *spine.Card, dir string, mem *mb.Memory, first string, in io.Reader, hq *hearing) (int, error) {
+func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, card *spine.Card, dir string, mem *mb.Memory, first string, in io.Reader, hq *hearing, look func() []string) (int, error) {
 	// Typed words are said through her spine first, as the reading her
 	// card's arcs listen on (or typed.words, when she has none), so her
 	// reflexes have their chance; only what no arc answers goes to her mind.
@@ -137,6 +137,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		return Fell, fmt.Errorf("her thread: %w", err)
 	}
 	defer cv.Close()
+	seen := "" // the picture last laid
 	// turn is one turn: the words, whether an arc has answered them, and the
 	// door her reply names: typed:keeper for typed words; none for words a
 	// body heard, as her reply is her own words to whoever is in the room
@@ -148,6 +149,16 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			// the person's, kept as such.
 			mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
 			return nil
+		}
+		// What her senses show now: the board's picture, laid when it has
+		// changed since her last turn (her window keeps what was laid).
+		if pic := strings.Join(look(), "\n- "); pic != seen {
+			seen = pic
+			if pic == "" {
+				cv.Tell("[beeKeeper] What her senses show now: nothing.")
+			} else {
+				cv.Tell("[beeKeeper] What her senses show now (the board's picture, computed now from the world):\n- " + pic)
+			}
 		}
 		windowOnce = true // -window: the window of each turn's first call
 		reply, err := cv.Say(ctx, words, func(kind, text string) {
