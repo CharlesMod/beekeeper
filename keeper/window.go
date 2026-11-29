@@ -1,0 +1,220 @@
+package keeper
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/CharlesMod/beekeeper/engine"
+)
+
+// Turn is one message of a window's history.
+type Turn struct {
+	Seq   int               `json:"seq"`  // its place in the whole record
+	Role  string            `json:"role"` // user, assistant, tool
+	Text  string            `json:"text,omitempty"`
+	Calls []engine.ToolCall `json:"calls,omitempty"` // an assistant turn's acts
+	// A user turn's bottom band: state laid before the question, only while
+	// this is the newest user turn. Superseded, it becomes Stale.
+	Extra string `json:"extra,omitempty"`
+	Stale string `json:"stale,omitempty"`
+	// A tool turn: which call it answers, the act, and the one-line stub it
+	// is cleared to. The stub names the act, the outcome, and where the
+	// whole result is kept.
+	CallID  string `json:"call_id,omitempty"`
+	Act     string `json:"act,omitempty"`
+	Stub    string `json:"stub,omitempty"`
+	Cleared bool   `json:"cleared,omitempty"`
+}
+
+// Window is a window in three bands. The top band never changes. The
+// middle band changes rarely, and in one step. The history follows; and the
+// bottom band, which changes every call, rides on the newest user turn,
+// with the question last. Nothing that moves sits above anything that
+// does not.
+type Window struct {
+	Top    string // the fixed kit
+	Middle string // changes rarely and in one step
+	Turns  []Turn
+}
+
+// Messages lays the window as chat messages.
+func (w *Window) Messages() []engine.Message {
+	sys := w.Top
+	if w.Middle != "" {
+		sys += "\n\n" + w.Middle
+	}
+	out := []engine.Message{{Role: "system", Content: sys}}
+	last := -1
+	for i, t := range w.Turns {
+		if t.Role == "user" {
+			last = i
+		}
+	}
+	for i, t := range w.Turns {
+		switch t.Role {
+		case "user":
+			c := t.Text
+			switch {
+			case i == last && t.Extra != "":
+				c = t.Extra + "\n\n" + t.Text
+			case i != last && t.Stale != "":
+				c = t.Stale + "\n\n" + t.Text
+			}
+			out = append(out, engine.Message{Role: "user", Content: c})
+		case "assistant":
+			out = append(out, engine.Message{Role: "assistant", Content: t.Text, ToolCalls: t.Calls})
+		case "tool":
+			c := t.Text
+			if t.Cleared {
+				c = t.Stub
+			}
+			out = append(out, engine.Message{Role: "tool", Content: c, ToolCallID: t.CallID, Name: t.Act})
+		}
+	}
+	return out
+}
+
+// Meter turns text into an estimate of tokens. It starts at a guess and is
+// corrected from what the engine reports it read.
+type Meter struct{ CharsPerToken float64 }
+
+func (m *Meter) Tokens(msgs []engine.Message, tools []engine.Tool) int {
+	n := 0
+	for _, x := range msgs {
+		n += len(x.Content) + 8
+		for _, c := range x.ToolCalls {
+			n += len(c.Function.Name) + len(c.Function.Arguments) + 8
+		}
+	}
+	for _, t := range tools {
+		n += len(t.Function.Name) + len(t.Function.Description) + len(t.Function.Parameters) + 16
+	}
+	cpt := m.CharsPerToken
+	if cpt <= 0 {
+		cpt = 3.5
+	}
+	return int(float64(n)/cpt) + 1
+}
+
+// Learn corrects the meter from a call's real count.
+func (m *Meter) Learn(msgs []engine.Message, tools []engine.Tool, read int) {
+	if read <= 0 {
+		return
+	}
+	old := m.CharsPerToken
+	m.CharsPerToken = 1
+	chars := m.Tokens(msgs, tools)
+	m.CharsPerToken = float64(chars) / float64(read)
+	if old > 0 {
+		m.CharsPerToken = (old + m.CharsPerToken) / 2
+	}
+}
+
+// Budget is a window's room, from what the engine gave.
+type Budget struct {
+	Context int // tokens per slot given by the engine
+	Reply   int // kept back for the answer
+	High    int // the high-water mark: the start of the window moves past it
+	Low     int // the low mark it moves back to
+	Tail    int // the recent turns kept word for word
+}
+
+// BudgetFor works out the marks from the share given, never from a model's
+// advertised length.
+func BudgetFor(given int, s Settings) Budget {
+	room := given - s.ReplyTokens
+	if room < 0 {
+		room = 0
+	}
+	return Budget{Context: given, Reply: s.ReplyTokens, High: int(float64(room) * s.High),
+		Low: int(float64(room) * s.Low), Tail: int(float64(room) * s.TailShare)}
+}
+
+// tailStart is the index of the first turn of the recent tail: the newest
+// turns that fit in tail tokens, cut at a user turn so a cut never falls
+// between a call and its result.
+func (w *Window) tailStart(m *Meter, tail int) int {
+	start := len(w.Turns)
+	for i := len(w.Turns) - 1; i >= 0; i-- {
+		if w.Turns[i].Role != "user" {
+			continue
+		}
+		part := Window{Turns: w.Turns[i:]}
+		if m.Tokens(part.Messages()[1:], nil) > tail && start < len(w.Turns) {
+			break
+		}
+		start = i
+	}
+	return start
+}
+
+// clearOld clears every tool result before the tail to its stub, in one
+// step. It says how many it cleared.
+func (w *Window) clearOld(m *Meter, tail int) int {
+	end := w.tailStart(m, tail)
+	n := 0
+	for i := 0; i < end; i++ {
+		if w.Turns[i].Role == "tool" && !w.Turns[i].Cleared {
+			w.Turns[i].Cleared = true
+			n++
+		}
+	}
+	return n
+}
+
+// Settings hold every threshold. Each is a setting, never a constant: the
+// policy rankings reverse between models.
+type Settings struct {
+	ReplyTokens  int     // kept back for the answer
+	High, Low    float64 // marks, as shares of the room left after the reply
+	TailShare    float64 // the tail kept word for word, as a share of the room
+	ClipBytes    int     // a result larger than this is clipped where it enters
+	PreviewBytes int     // the preview kept of a clipped result
+	Nudge        int     // identical calls before a nudge
+	Withdraw     int     // identical calls before the act is withdrawn
+	Fresh        int     // identical calls (or a withdrawn act proposed) before a clean window
+	MaxSteps     int     // steps in one window before it starts afresh
+	MaxRounds    int     // tool rounds in one conversation turn
+	SectionBytes int     // the bound on each section of a summary
+}
+
+// Defaults are first guesses, to be replaced by measurement.
+func Defaults() Settings {
+	return Settings{ReplyTokens: 768, High: 0.75, Low: 0.5, TailShare: 0.3, ClipBytes: 6000, PreviewBytes: 1600,
+		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400}
+}
+
+// Outline is a short picture of a window, for a person to read.
+func (w *Window) Outline(m *Meter, tools []engine.Tool) string {
+	var b strings.Builder
+	msgs := w.Messages()
+	fmt.Fprintf(&b, "  top    kit: %d tokens (fixed)\n", m.Tokens([]engine.Message{{Content: w.Top}}, tools))
+	if w.Middle != "" {
+		fmt.Fprintf(&b, "  middle: %d tokens: %s\n", m.Tokens([]engine.Message{{Content: w.Middle}}, nil), firstLine(w.Middle))
+	}
+	for i, t := range w.Turns {
+		x := msgs[i+1]
+		fmt.Fprintf(&b, "  #%-3d %-9s %5d tok  %s\n", t.Seq, t.Role, m.Tokens([]engine.Message{x}, nil), firstLine(oneLine(x)))
+	}
+	fmt.Fprintf(&b, "  total: %d tokens\n", m.Tokens(msgs, tools))
+	return b.String()
+}
+
+func oneLine(m engine.Message) string {
+	s := m.Content
+	for _, c := range m.ToolCalls {
+		s += " -> " + c.Function.Name + c.Function.Arguments
+	}
+	return s
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i] + " ..."
+	}
+	if len(s) > 90 {
+		s = s[:87] + "..."
+	}
+	return s
+}

@@ -1,0 +1,138 @@
+// Package engine is beeKeeper's side of a call on a mind: the chat shape it
+// sends, the answer it reads back, the share it is given, and the one kind of
+// refusal that is not a failure, "the mind is away".
+//
+// beeKeeper is a client of the engine and nothing more. It never sizes a
+// model, never starts one, and never assumes a window: the window it lays is
+// sized from Share.Context, which is what the engine says it gave.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+// Message is one message of the common chat-completions shape.
+type Message struct {
+	Role       string     `json:"role"` // system, user, assistant, tool
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
+}
+
+// ToolCall is one native tool call in an assistant message.
+type ToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"` // "function"
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"` // raw text, as the model wrote it
+	} `json:"function"`
+}
+
+// Tool is one native tool definition.
+type Tool struct {
+	Type     string `json:"type"` // "function"
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+// Request is one chat call.
+type Request struct {
+	Messages []Message
+	Tools    []Tool
+	// ToolChoice is "auto", "required" or "none"; "" leaves it out.
+	ToolChoice string
+	// JSONSchema holds the whole answer to a shape, where the engine allows
+	// (used for the summary call).
+	JSONSchema json.RawMessage
+	MaxTokens  int
+	// Sampler names the engine's sampler profile: "structured", "rp",
+	// "official", or one the profile added. The engine replaces the sampler
+	// fields; it never touches grammar, json_schema, max_tokens or the slot.
+	Sampler string
+	// Slot is the client's own slot number, from 0. One slot per role.
+	Slot int
+}
+
+// Numbers are what one call cost, as the engine reported them.
+type Numbers struct {
+	Prompt     int           // prompt tokens read
+	Cached     int           // of those, served from the cache; -1 when not known
+	Completion int           // tokens made
+	Took       time.Duration // wall time of the call
+}
+
+func (n Numbers) String() string {
+	c := "unknown"
+	if n.Cached >= 0 {
+		c = fmt.Sprint(n.Cached)
+	}
+	return fmt.Sprintf("read %d tokens, %s from cache, made %d, in %s", n.Prompt, c, n.Completion, n.Took.Round(time.Millisecond))
+}
+
+// Reply is the model's raw answer. Only beeKeeper reads it; nothing raw goes
+// further than keeper's reading of it.
+type Reply struct {
+	Content   string
+	Reasoning string
+	ToolCalls []ToolCall
+	Finish    string // "stop", "tool_calls", "length", or "stopped" when cut off by the caller
+	Numbers   Numbers
+}
+
+// Profile is what beeKeeper asks for at attach: a share, never a size.
+type Profile struct {
+	Name      string // the client's name, sent as X-Easy-Client
+	Slots     int    // wanted
+	MinSlots  int    // the least it can work with
+	CtxMax    int    // context per slot, at most
+	CtxFloor  int    // context per slot, the least it can work with
+	Reasoning string // "on", "off" or "auto"; "" leaves it to the engine
+	Prefer    []string
+	CanUse    []string
+}
+
+// Share is what the engine says it gave. It may change while attached.
+type Share struct {
+	Slots   int    // given
+	Context int    // context per slot given, in tokens
+	Asked   int    // context per slot asked
+	Model   string // the model that serves
+	Usable  bool   // whether that model is one the profile can use
+	Pending bool   // a reshape is coming; requests wait at the door
+	Why     string // why the share is what it is, when the engine says
+}
+
+// Away is the engine's refusal that means the mind is away: no model can
+// answer now, the card was handed to another program, or there is no room.
+// It is a fact with a cause and what lifts it, never a failed call.
+type Away struct {
+	Code       string        // e.g. "no_model", "yielded", "no_room", "loading"
+	Why        string        // the engine's words
+	Lifts      string        // what lifts it, in words
+	RetryAfter time.Duration // when to ask again; 0 when nothing is coming
+}
+
+func (a *Away) Error() string {
+	return fmt.Sprintf("the mind is away (%s): %s; it lifts when %s", a.Code, a.Why, a.Lifts)
+}
+
+// Engine is a call on a mind.
+type Engine interface {
+	// Attach asks for a share and says what was given.
+	Attach(ctx context.Context, p Profile) (Share, error)
+	// Share is the newest share the engine has said.
+	Share() Share
+	// Chat makes one call. onDelta, if not nil, is given the answer's text
+	// as it is made. Cancelling ctx stops the answer: the reply then holds
+	// what was made so far, with Finish "stopped". An *Away error means the
+	// mind is away.
+	Chat(ctx context.Context, r Request, onDelta func(text string)) (Reply, error)
+}

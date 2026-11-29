@@ -1,0 +1,403 @@
+package keeper
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/CharlesMod/beekeeper/engine"
+)
+
+// Param is one argument of an act, held to a shape.
+type Param struct {
+	Name     string
+	Kind     string // text, int, bool
+	Says     string
+	Required bool
+	MaxLen   int // for text; 0 is no bound
+	// Valid lists the values accepted, where the argument is a choice. It is
+	// asked in code when a call is read and never laid in the tool's
+	// definition, so a world's names never sit in a definition and a
+	// changed name never moves the cached prefix.
+	Valid func() []string
+}
+
+// Act is one act offered to the model. A few are offered; their
+// definitions do not change while a window lives.
+type Act struct {
+	Name   string
+	Says   string
+	Realm  string // world or system, for an act the hands do
+	Params []Param
+	// Claims are words that, in a reply to a person, claim this act was
+	// done ("wrote", "saved"). A clause that says one is held until the
+	// act's receipt.
+	Claims []string
+	// Own marks keeper's own acts (the pad, the finish claim, a proposal),
+	// which never go to the hands.
+	Own bool
+}
+
+// Tool is the act's native definition, with its arguments held to a JSON
+// schema the engine can turn into a grammar.
+func (a Act) Tool() engine.Tool {
+	props := map[string]any{}
+	req := []string{}
+	for _, p := range a.Params {
+		s := map[string]any{"description": p.Says}
+		switch p.Kind {
+		case "int":
+			s["type"] = "integer"
+		case "bool":
+			s["type"] = "boolean"
+		default:
+			s["type"] = "string"
+			if p.MaxLen > 0 {
+				s["maxLength"] = p.MaxLen
+			}
+		}
+		props[p.Name] = s
+		if p.Required {
+			req = append(req, p.Name)
+		}
+	}
+	schema := map[string]any{"type": "object", "properties": props, "required": req, "additionalProperties": false}
+	b, _ := json.Marshal(schema)
+	var t engine.Tool
+	t.Type = "function"
+	t.Function.Name = a.Name
+	t.Function.Description = a.Says
+	t.Function.Parameters = b
+	return t
+}
+
+// Proposed is one act the model proposed, read from its raw answer. Raw
+// text goes no further than this.
+type Proposed struct {
+	CallID   string
+	Act      string
+	Args     map[string]any
+	Repaired string   // what the repair pass did, if anything
+	Refused  *Refusal // the call was malformed or did not fit; the act is not done
+}
+
+// Signature is the act with its arguments in canonical order: the identity
+// that loop control counts.
+func (p Proposed) Signature() string {
+	keys := make([]string, 0, len(p.Args))
+	for k := range p.Args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(p.Act + "(")
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		v, _ := json.Marshal(p.Args[k])
+		b.WriteString(k + "=" + string(v))
+	}
+	b.WriteString(")")
+	return b.String()
+}
+
+// Answer is the model's answer read into typed proposals.
+type Answer struct {
+	Text      string     // words for a person (conversation) or a plain finish claim (steward)
+	Proposals []Proposed // acts, in the order proposed
+	Cut       bool       // the answer hit its token cap
+	Stopped   bool       // the caller stopped it
+}
+
+var (
+	tagCall   = regexp.MustCompile(`(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>`)
+	fenceJSON = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	trailing  = regexp.MustCompile(`,\s*([}\]])`)
+	leaked    = regexp.MustCompile(`(?s)<think>.*?</think>|<\|[a-z_]+\|>`)
+)
+
+// Read reads a raw reply into an Answer against the acts offered. Native
+// tool calls are read first; with none, a call written into the text in a
+// known form is salvaged, for an offered name only.
+func Read(rep engine.Reply, acts []Act) Answer {
+	ans := Answer{Cut: rep.Finish == "length", Stopped: rep.Finish == "stopped"}
+	text := leaked.ReplaceAllString(rep.Content, "")
+	calls := rep.ToolCalls
+	if len(calls) == 0 {
+		var salvaged []engine.ToolCall
+		text, salvaged = salvage(text, acts)
+		calls = salvaged
+	}
+	ans.Text = strings.TrimSpace(text)
+	for i, c := range calls {
+		id := c.ID
+		if id == "" {
+			id = fmt.Sprintf("call_%d", i)
+		}
+		p := Proposed{CallID: id, Act: strings.TrimSpace(c.Function.Name)}
+		if ans.Cut || ans.Stopped {
+			p.Refused = &Refusal{Rule: "cut", Why: "the answer was cut off before this call was complete, so its arguments may be truncated",
+				Lifts: "propose the call again, whole", Count: 1}
+			ans.Proposals = append(ans.Proposals, p)
+			continue
+		}
+		act, ok := find(acts, p.Act)
+		if !ok {
+			p.Refused = &Refusal{Rule: "act", Why: fmt.Sprintf("%q is not an act offered here", p.Act),
+				Lifts: "use one of the acts offered", Valid: names(acts), Count: 1}
+			ans.Proposals = append(ans.Proposals, p)
+			continue
+		}
+		args, how, err := repairArgs(c.Function.Arguments)
+		p.Repaired = how
+		if err != nil {
+			p.Refused = &Refusal{Rule: "shape", Why: "the arguments are not a JSON object: " + err.Error(),
+				Lifts: "write the arguments as one JSON object", Valid: paramNames(act), Count: 1}
+			ans.Proposals = append(ans.Proposals, p)
+			continue
+		}
+		p.Args, p.Refused = fit(act, args)
+		ans.Proposals = append(ans.Proposals, p)
+	}
+	return ans
+}
+
+func find(acts []Act, name string) (Act, bool) {
+	for _, a := range acts {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	for _, a := range acts { // forgiving: case and separators
+		if norm(a.Name) == norm(name) {
+			return a, true
+		}
+	}
+	return Act{}, false
+}
+
+func norm(s string) string {
+	return strings.NewReplacer("-", "_", " ", "_").Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
+func names(acts []Act) []string {
+	out := make([]string, len(acts))
+	for i, a := range acts {
+		out[i] = a.Name
+	}
+	return out
+}
+
+func paramNames(a Act) []string {
+	out := []string{}
+	for _, p := range a.Params {
+		out = append(out, p.Name)
+	}
+	return out
+}
+
+// salvage finds calls written into the text: <tool_call>{...}</tool_call>,
+// a fenced JSON block, or a bare {"name": ..., "arguments": ...}. It keeps
+// only those naming an offered act, and takes them out of the text.
+func salvage(text string, acts []Act) (string, []engine.ToolCall) {
+	var out []engine.ToolCall
+	try := func(js string) bool {
+		var c struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+			Params    json.RawMessage `json:"parameters"`
+		}
+		if json.Unmarshal([]byte(js), &c) != nil || c.Name == "" {
+			return false
+		}
+		if _, ok := find(acts, c.Name); !ok {
+			return false
+		}
+		args := c.Arguments
+		if len(args) == 0 {
+			args = c.Params
+		}
+		var tc engine.ToolCall
+		tc.Type = "function"
+		tc.ID = fmt.Sprintf("salvaged_%d", len(out))
+		tc.Function.Name = c.Name
+		tc.Function.Arguments = string(args)
+		out = append(out, tc)
+		return true
+	}
+	for _, re := range []*regexp.Regexp{tagCall, fenceJSON} {
+		text = re.ReplaceAllStringFunc(text, func(m string) string {
+			if try(re.FindStringSubmatch(m)[1]) {
+				return ""
+			}
+			return m
+		})
+	}
+	if len(out) == 0 {
+		if i := strings.Index(text, `{"name"`); i >= 0 {
+			if js, end := balanced(text[i:]); end > 0 && try(js) {
+				text = text[:i] + text[i+end:]
+			}
+		}
+	}
+	return text, out
+}
+
+// balanced returns the first balanced JSON object at the start of s, aware
+// of strings and escapes.
+func balanced(s string) (string, int) {
+	depth, in, esc := 0, false, false
+	for i, r := range s {
+		switch {
+		case esc:
+			esc = false
+		case r == '\\' && in:
+			esc = true
+		case r == '"':
+			in = !in
+		case in:
+		case r == '{':
+			depth++
+		case r == '}':
+			depth--
+			if depth == 0 {
+				return s[:i+1], i + 1
+			}
+		}
+	}
+	return "", 0
+}
+
+// repairArgs reads arguments as a JSON object, repairing the common faults
+// of small models: fences, prose around the object, trailing commas, single
+// quotes, and an object encoded twice. It says what it repaired.
+func repairArgs(raw string) (map[string]any, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "null" {
+		return map[string]any{}, "", nil
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) == nil {
+		return m, "", nil
+	}
+	var fixes []string
+	var inner string
+	if json.Unmarshal([]byte(s), &inner) == nil { // encoded twice
+		s = inner
+		fixes = append(fixes, "decoded a string holding the object")
+		if json.Unmarshal([]byte(s), &m) == nil {
+			return m, strings.Join(fixes, "; "), nil
+		}
+	}
+	if i := strings.Index(s, "{"); i >= 0 {
+		if js, end := balanced(s[i:]); end > 0 {
+			if js != s {
+				fixes = append(fixes, "took the object out of the text around it")
+			}
+			s = js
+		} else {
+			s = s[i:] + strings.Repeat("}", strings.Count(s[i:], "{")-strings.Count(s[i:], "}"))
+			fixes = append(fixes, "closed an unclosed object")
+		}
+	}
+	if t := trailing.ReplaceAllString(s, "$1"); t != s {
+		s = t
+		fixes = append(fixes, "dropped trailing commas")
+	}
+	if json.Unmarshal([]byte(s), &m) == nil {
+		return m, strings.Join(fixes, "; "), nil
+	}
+	if !strings.Contains(s, `"`) {
+		s = strings.ReplaceAll(s, "'", `"`)
+		fixes = append(fixes, "turned single quotes double")
+		if json.Unmarshal([]byte(s), &m) == nil {
+			return m, strings.Join(fixes, "; "), nil
+		}
+	}
+	err := json.Unmarshal([]byte(s), &m)
+	return nil, "", err
+}
+
+// fit holds arguments to the act's shape, forgivingly: a number written as
+// text is read as a number, a choice is matched without case or spaces. A
+// misfit is refused with what is valid.
+func fit(a Act, args map[string]any) (map[string]any, *Refusal) {
+	out := map[string]any{}
+	for k := range args {
+		known := false
+		for _, p := range a.Params {
+			if p.Name == k || norm(p.Name) == norm(k) {
+				known = true
+			}
+		}
+		if !known {
+			return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%s takes no argument %q", a.Name, k),
+				Lifts: "use only the arguments the act takes", Valid: paramNames(a), Count: 1}
+		}
+	}
+	for _, p := range a.Params {
+		v, ok := args[p.Name]
+		if !ok {
+			for k, x := range args {
+				if norm(k) == norm(p.Name) {
+					v, ok = x, true
+				}
+			}
+		}
+		if !ok || v == nil {
+			if p.Required {
+				return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%s needs %q: %s", a.Name, p.Name, p.Says),
+					Lifts: "give every argument the act needs", Valid: paramNames(a), Count: 1}
+			}
+			continue
+		}
+		switch p.Kind {
+		case "int":
+			switch x := v.(type) {
+			case float64:
+				v = int(x)
+			case string:
+				n, err := strconv.Atoi(strings.TrimSpace(x))
+				if err != nil {
+					return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q must be a whole number, not %q", p.Name, x),
+						Lifts: "give a whole number", Count: 1}
+				}
+				v = n
+			}
+		case "bool":
+			if s, isS := v.(string); isS {
+				v = strings.EqualFold(strings.TrimSpace(s), "true")
+			}
+		default:
+			if _, isS := v.(string); !isS {
+				b, _ := json.Marshal(v)
+				v = string(b)
+			}
+			if p.MaxLen > 0 && len(v.(string)) > p.MaxLen {
+				return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q is %d bytes; at most %d", p.Name, len(v.(string)), p.MaxLen),
+					Lifts: "say it shorter", Count: 1}
+			}
+		}
+		if p.Valid != nil {
+			valid := p.Valid()
+			s := fmt.Sprint(v)
+			match := ""
+			for _, x := range valid {
+				if x == s || norm(x) == norm(s) {
+					match = x
+				}
+			}
+			if match == "" {
+				return nil, &Refusal{Rule: "args", Why: fmt.Sprintf("%q is not a valid %s for %s", s, p.Name, a.Name),
+					Lifts: "pick one of the valid values", Valid: valid, Count: 1}
+			}
+			v = match
+		}
+		out[p.Name] = v
+	}
+	return out, nil
+}

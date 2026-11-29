@@ -1,0 +1,138 @@
+// Package keeper is beeKeeper: the translation layer between a language
+// model and a bee. It is the only piece that lays text in a model's window
+// or reads a model's raw answer.
+//
+// It holds no goals, remembers nothing, senses nothing, does no act, says
+// nothing about whether an act is allowed, and never sizes or starts a model.
+// Those belong to the pieces behind the small interfaces in this file, which
+// keeper declares for itself so that it builds and runs without them. The
+// wiring to the bees' own pieces is in package wire, in one file.
+package keeper
+
+import (
+	"context"
+	"time"
+)
+
+// Call is one act carried down to the hands, in the spine's act contract
+// (bees anatomy/spine/contracts/act.md). The JSON names are the contract's.
+type Call struct {
+	ID     string         `json:"id"`
+	Item   string         `json:"item,omitempty"`
+	Act    string         `json:"act"`
+	Realm  string         `json:"realm"` // "world" or "system"
+	Args   map[string]any `json:"args,omitempty"`
+	Why    string         `json:"why,omitempty"`
+	Expect string         `json:"expect,omitempty"`
+}
+
+// Refusal is why an act or a proposal did not go through: the real rule,
+// what lifts it, what would have been valid, and what is still owed.
+type Refusal struct {
+	Rule  string   `json:"rule"`
+	Why   string   `json:"why"`
+	Lifts string   `json:"lifts"`
+	Count int      `json:"count"`
+	Valid []string `json:"valid,omitempty"`
+	Owed  []string `json:"owed,omitempty"`
+}
+
+// Receipt is the one answer to one call.
+type Receipt struct {
+	Call    Call           `json:"call"`
+	Outcome string         `json:"outcome"` // ran, already so, failed, refused, held, not known
+	Exit    int            `json:"exit"`
+	Refusal *Refusal       `json:"refusal,omitempty"`
+	HeldAs  string         `json:"held_as,omitempty"`
+	Said    string         `json:"said,omitempty"`
+	Facts   map[string]any `json:"facts,omitempty"`
+	Settled string         `json:"settled,omitempty"` // the rung that checked it
+	At      time.Time      `json:"at"`
+}
+
+// Worked says whether the act is in the state it asked for.
+func (r Receipt) Worked() bool { return r.Outcome == "ran" || r.Outcome == "already so" }
+
+// Hands do acts. Every act passes the spine's gate: Act is the gate's door,
+// and keeper never calls a hand any other way.
+type Hands interface {
+	Act(ctx context.Context, c Call) Receipt
+}
+
+// Item is what the agenda hands the steward to work.
+type Item struct {
+	ID   string // the agenda's id for it
+	Tier string // event, owed, idle
+	Kind string // objective, propose, boundary, ...
+	Goal string // the goal it is for, if any
+	Says string // what it is, in words
+}
+
+// Goal status words keeper reads. Done is never the model's word: an item
+// ends only when the agenda says its goal is one of Ended.
+const (
+	StatusOwed      = "owed"
+	StatusBacked    = "backed"
+	StatusFailed    = "failed"
+	StatusNoAttempt = "no attempt"
+	StatusAside     = "aside" // stalled with a worked receipt: set aside by the store
+)
+
+// Board is the state computed by the goal store, laid before the steward.
+type Board struct {
+	Text  string   // the board, as the store renders it
+	Owed  []string // what is still owed, one line each
+	Moved []string // what changed since the last wake
+}
+
+// Proposal is the steward's proposal of a goal, in the store's terms.
+type Proposal struct {
+	Kind   string            `json:"kind"` // objective or idle
+	Says   string            `json:"says"`
+	Check  string            `json:"check,omitempty"`
+	Args   map[string]string `json:"args,omitempty"`
+	Order  string            `json:"order,omitempty"`
+	Parent string            `json:"parent,omitempty"`
+}
+
+// Agenda is what the steward needs of the goal store (centralComplex).
+type Agenda interface {
+	// Next is the next item, taken at a step boundary.
+	Next() (Item, error)
+	// Wake computes the board and marks "moved since" for the next one.
+	Wake() (Board, error)
+	// Status is a goal's status as the store has it.
+	Status(goal string) string
+	// Owed lists what is still owed on an item.
+	Owed(item string) []string
+	// Receipt hands the store an act's receipt.
+	Receipt(r Receipt) error
+	// Propose hands the store a proposal; it accepts it as a goal id or
+	// refuses it.
+	Propose(p Proposal) (goal string, refused *Refusal, err error)
+	// Pass says the mind ended one pass on the item it holds.
+	Pass() error
+}
+
+// Field is one field of a situation, most general first.
+type Field struct{ Name, Value string }
+
+// Recalled is one row of recall: a case, a told fact, or a pad note.
+type Recalled struct {
+	Kind      string // case, fact, note
+	Text      string
+	Check     string // for a case: the rung that settled it
+	Result    string // for a case: backed or failed
+	Source    string // for a fact: person, dream, pad
+	Unchecked bool   // for a note: always true
+}
+
+// Memory is what keeper needs of memory (mushroomBody). keeper passes words
+// on; memory decides what is kept.
+type Memory interface {
+	Recall(situation []Field) []Recalled
+	// Note puts a pad note, unchecked.
+	Note(text string, situation []Field) (string, error)
+	// Heard passes on a person's words, word for word, as an event.
+	Heard(words string) error
+}
