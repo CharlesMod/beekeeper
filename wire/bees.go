@@ -43,7 +43,8 @@ func ToCall(c keeper.Call) contracts.Call {
 func FromReceipt(r contracts.Receipt) keeper.Receipt {
 	out := keeper.Receipt{Call: keeper.Call{ID: r.Call.ID, Item: r.Call.Item, Act: r.Call.Act, Realm: string(r.Call.Realm),
 		Args: r.Call.Args, Why: r.Call.Why, Asked: r.Call.Asked, Sources: r.Call.Sources, AskedFor: r.Call.AskedFor},
-		Outcome: string(r.Outcome), Exit: r.Exit, HeldAs: r.HeldAs, HeldWhy: r.HeldWhy, Said: r.Said, Facts: r.Facts, At: r.At}
+		Outcome: string(r.Outcome), Exit: r.Exit, HeldAs: r.HeldAs, HeldWhy: r.HeldWhy, Said: r.Said, Facts: r.Facts, At: r.At,
+		Challenge: r.Challenge, Declared: r.Declared}
 	if r.Call.Expect != nil {
 		out.Call.Expect = &keeper.Check{Kind: r.Call.Expect.Kind, Args: r.Call.Expect.Args}
 	}

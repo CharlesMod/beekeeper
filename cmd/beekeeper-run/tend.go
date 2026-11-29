@@ -76,6 +76,20 @@ func (l *tendLine) up(ctx context.Context, sp *spine.Spine) io.Reader {
 	return pr
 }
 
+// restore fills the call -> hold map from the holds the spine kept (hold id
+// -> call), so a proof or word for a hold kept before a rest finds it.
+func (l *tendLine) restore(waiting map[string]contracts.Call) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.holds == nil {
+		l.holds = map[string]string{}
+	}
+	for hold, call := range waiting {
+		l.holds[call.ID] = hold
+	}
+	return len(waiting)
+}
+
 func (l *tendLine) holdOf(call string) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -111,9 +125,11 @@ func (l *tendLine) Write(b []byte) (int, error) {
 }
 
 // held says a held act up her line, for tend to carry to the keeper as
-// keeper.held: {"held": {"call", "flight", "declaration", "digest",
-// "challenge"}}. The declaration's digest and challenge are the spine's
-// when its form lands; until then the call and why it is held go.
+// keeper.held: {"held": {"call", "flight", "hold", "why", "act", "args",
+// "declaration", "challenge", "declared"}}. On a fingerprint hold, challenge
+// is the spine's (hex) and declared its exact declared bytes: the digest is
+// their sha256, and the signature is over FingerMessage(kind, digest,
+// challenge).
 func (l *tendLine) held(r keeper.Receipt, flight string) {
 	l.mu.Lock()
 	if l.holds == nil {
@@ -125,6 +141,9 @@ func (l *tendLine) held(r keeper.Receipt, flight string) {
 		"act": r.Call.Act, "args": r.Call.Args}
 	if d := r.Declaration; d != nil {
 		h["declaration"] = d
+	}
+	if r.Challenge != "" { // a fingerprint hold: what the phone signs over
+		h["challenge"], h["declared"] = r.Challenge, r.Declared
 	}
 	b, _ := json.Marshal(map[string]any{"held": h})
 	l.Write(append(b, '\n'))

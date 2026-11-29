@@ -93,6 +93,9 @@ type conf struct {
 	// as one: a flight that scripts a fingerprint hold on purpose shows it
 	// proved. Never a real phone, never on a real run.
 	StandInPhone bool `json:"standin_phone,omitempty"`
+	// KeeperKey is a file: the keeper's public key as tend hands it (leash's
+	// FingerKey). It stands in place of the bee.json's keeper_key.
+	KeeperKey string `json:"keeper_key,omitempty"`
 }
 
 type list []string
@@ -123,6 +126,7 @@ func main() {
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
 	fs.BoolVar(&c.AsText, "calls-as-text", false, "with -results user, lay an earlier answer's calls as text, not native")
 	fs.BoolVar(&c.StandInPhone, "standin-phone", false, "a stand-in fingerprint device (marked as one) proves fingerprint holds: for a scripted flight only")
+	fs.StringVar(&c.KeeperKey, "keeper-key", "", "the keeper's public key as tend hands it (a file: JSON {kind,key}, or the key's SPKI DER as base64, hex or PEM); used in place of bee.json's keeper_key")
 	fs.BoolVar(&c.Serve, "serve", false, "stay up while her bodies are, waiting on events (a game's session), instead of resting with 75")
 	fs.StringVar(&c.Start, "start", "", "which start of her bodies' body.json (such as replay); default the live one")
 	fs.BoolVar(&c.Window, "window", false, "print the whole window of each item's first call")
@@ -165,6 +169,7 @@ func main() {
 			c.BodyArgs = f.BodyArgs
 			c.AsText = c.AsText || f.AsText
 			pick("start", &c.Start, f.Start)
+			pick("keeper-key", &c.KeeperKey, f.KeeperKey)
 			c.Serve = c.Serve || f.Serve
 			c.StandInPhone = c.StandInPhone || f.StandInPhone
 			c.Window = c.Window || f.Window
@@ -380,6 +385,19 @@ func run(c conf) (int, error) {
 		fmt.Println("== the warden judges at her gate: her rules" + map[bool]string{true: ", and the model's answer", false: ""}[card.WardenModel])
 	}
 	var phone *spine.StandInPhone
+	if c.KeeperKey != "" {
+		if c.StandInPhone {
+			return Fell, fmt.Errorf("-keeper-key and -standin-phone both name her fingerprint device")
+		}
+		k, err := loadKeeperKey(c.KeeperKey)
+		if err != nil {
+			return Fell, fmt.Errorf("keeper key: %w", err)
+		}
+		card.KeeperKey = k
+		fmt.Printf("== the keeper's key in use: %s key from -keeper-key (not bee.json's keeper_key)\n", k.Kind)
+	} else if card.KeeperKey != nil {
+		fmt.Printf("== the keeper's key in use: %s key from bee.json's keeper_key\n", card.KeeperKey.Kind)
+	}
 	if c.StandInPhone {
 		phone = spine.StandIn(&card) // a fresh stand-in key on her card, before her spine
 		fmt.Println("== a STAND-IN fingerprint device proves her fingerprint holds: not a phone, never the keeper's")
@@ -535,6 +553,11 @@ func run(c conf) (int, error) {
 			return Fell, fmt.Errorf("tend's line: %w", err)
 		}
 		line := &tendLine{conn: conn}
+		// Holds kept before a rest are provable again: tend names a hold by
+		// its call's id, and KeepHolds has already put them back in the spine.
+		if n := line.restore(sp.Waiting()); n > 0 {
+			fmt.Printf("== %d kept hold(s) from holds.jsonl are provable through tend's line\n", n)
+		}
 		tend = line
 		defer conn.Close()
 		defer line.answered.Wait() // an outside act is answered before she ends
