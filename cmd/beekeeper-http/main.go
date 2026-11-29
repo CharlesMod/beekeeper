@@ -370,13 +370,15 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	// Beside the OpenAI-shaped chunks, one chunk of beeKeeper's own per
 	// receipt, as she acts: {"receipt": {"act", "outcome", "hold"}}, hold
 	// being the id /owner/holds answers, empty when the act was not held.
-	// A client that knows only OpenAI's chunks finds no choices in it.
+	// It is shaped as OpenAI's own chunk with no choices (as its usage chunk
+	// is), so a client that knows only OpenAI's chunks reads nothing from it.
 	t.receipt = func(c keeper.Call, rc keeper.Receipt) {
 		hold := ""
 		if rc.Outcome == "held" {
 			hold = rc.HeldAs
 		}
-		b, _ := json.Marshal(map[string]any{"receipt": map[string]string{"act": c.Act, "outcome": rc.Outcome, "hold": hold}})
+		b, _ := json.Marshal(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": "beekeeper",
+			"choices": []any{}, "receipt": map[string]string{"act": c.Act, "outcome": rc.Outcome, "hold": hold}})
 		send(b)
 	}
 	defer func() { t.receipt = nil }()
