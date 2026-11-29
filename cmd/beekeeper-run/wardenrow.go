@@ -31,7 +31,7 @@ func wardenRow(ctx context.Context, c conf, name, bees string) (int, error) {
 		}
 		eng = s
 	} else {
-		eng = engine.NewEasy(c.Engine, c.Token)
+		eng = mindClient(c)
 	}
 	prof := engine.Profile{Name: name, Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}
 	if c.Model != "" {

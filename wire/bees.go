@@ -32,7 +32,7 @@ func (g Gate) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 
 // ToCall is keeper's call in the spine's contract.
 func ToCall(c keeper.Call) contracts.Call {
-	out := contracts.Call{ID: c.ID, Item: c.Item, Act: c.Act, Realm: contracts.Realm(c.Realm), Args: c.Args,
+	out := contracts.Call{ID: c.ID, Item: c.Item, Order: c.Order, Act: c.Act, Realm: contracts.Realm(c.Realm), Args: c.Args,
 		Why: c.Why, From: contracts.Mind, Asked: c.Asked, Sources: c.Sources, AskedFor: c.AskedFor}
 	if c.Expect != nil {
 		out.Expect = &contracts.Check{Kind: c.Expect.Kind, Args: c.Expect.Args}
@@ -151,7 +151,7 @@ func (a Agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
 }
 
 func proposal(p keeper.Proposal) cc.Proposal {
-	pr := cc.Proposal{Kind: p.Kind, Says: p.Says, Order: p.Order, Parent: p.Parent, Leans: p.Leans}
+	pr := cc.Proposal{Kind: p.Kind, Says: p.Says, Order: p.Order, Parent: p.Parent, Leans: p.Leans, Last: p.Last}
 	if p.Check != "" {
 		pr.Check = &cc.Check{Kind: p.Check, Args: p.Args}
 	}

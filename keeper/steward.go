@@ -109,7 +109,8 @@ func (s *Steward) setup() {
 				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list")},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
-				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"}}},
+				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"},
+				{Name: "last", Kind: "bool", Says: "true when this is the last part of the order; false or left out: more parts follow, one proposal each, and the ask stays yours"}}},
 		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and new objectives to add, each judged by the store as a proposal. Or say no change.",
 			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
@@ -612,6 +613,8 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: s.checkName(str(p.Args["check"], "")),
 			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
+		last := p.Args["last"] == true || str(p.Args["last"], "") == "true" // declared, so said: unsaid is false
+		pr.Last = &last
 		ignored := s.strayJudge(&pr)
 		if r := s.settledBy(pr); r != nil {
 			return refuse("propose", r)
@@ -668,7 +671,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			}
 		}
 	}
-	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Act: p.Act, Realm: act.Realm, Args: args, Why: it.Says, Expect: expect,
+	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Order: it.Order, Act: p.Act, Realm: act.Realm, Args: args, Why: it.Says, Expect: expect,
 		Asked: s.Door, AskedFor: s.AskedFor, Sources: s.Sources.Of(args)}
 	// The order for a mind's act: what she proposes, with what she expects,
 	// goes to the goal store first, which logs the prediction; then through

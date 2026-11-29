@@ -19,6 +19,7 @@ import (
 type Call struct {
 	ID    string         `json:"id"`
 	Item  string         `json:"item,omitempty"`
+	Order string         `json:"order,omitempty"` // the order it serves, from its first act to its last (counts per order)
 	Act   string         `json:"act"`
 	Realm string         `json:"realm"` // "world" or "system"
 	Args  map[string]any `json:"args,omitempty"`
@@ -134,6 +135,9 @@ type Proposal struct {
 	// one question to a model (her look by eye, the writer's reader): a goal
 	// only a judge can see is unchecked in the store until judged.
 	Judge string `json:"judge,omitempty"`
+	// Last says whether it is the last part of its order (true), or more
+	// parts follow and the ask stays hers (false); nil ends the ask as before.
+	Last *bool `json:"last,omitempty"`
 }
 
 // Review is the steward's answer to a boundary review, in the store's
