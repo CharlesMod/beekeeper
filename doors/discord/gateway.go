@@ -55,6 +55,7 @@ const DMIntents = 1<<12 | 1<<15
 type Bot struct {
 	Gateway string // wss:// (Discord's) or ws:// (the stand-in)
 	API     string // the REST base, such as https://discord.com/api/v10
+	CDN     string // where Discord serves avatars (default https://cdn.discordapp.com)
 	token   string
 	me      string // the bot's own user id, from READY
 	conn    *ws.Conn

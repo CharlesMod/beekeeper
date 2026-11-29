@@ -10,9 +10,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -41,13 +43,24 @@ type Server struct {
 	Gateway string         // wss://127.0.0.1:port/gateway
 	API     string         // https://127.0.0.1:port/api/v10
 	Roots   *x509.CertPool // its own certificate, made at Start
+	CDN     string         // https://127.0.0.1:port: where it serves the bot's avatar
+
+	// The bot's own account, as PATCH /users/@me leaves it.
+	Username string
+	Face     []byte // its avatar's picture, as served
+	// RefuseNames: a username change is refused as Discord refuses one
+	// made too often.
+	RefuseNames bool
+	// Changes tells each change made to the account ("avatar", "username").
+	Changes chan string
 }
 
 // Start listens on a free loopback port, over TLS as Discord does
 // (wss:// and https://), with a certificate of its own made now for
 // 127.0.0.1; Roots holds it, for the bot to check it against.
 func Start(token string) (*Server, error) {
-	s := &Server{Token: token, BotID: "900000000000000001", Posts: make(chan Post, 64), Ready: make(chan struct{})}
+	s := &Server{Token: token, BotID: "900000000000000001", Posts: make(chan Post, 64), Ready: make(chan struct{}),
+		Username: "rocky", Changes: make(chan string, 16)}
 	cert, roots, err := selfSigned()
 	if err != nil {
 		return nil, err
@@ -58,8 +71,10 @@ func Start(token string) (*Server, error) {
 		return nil, err
 	}
 	base := "127.0.0.1:" + fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
-	s.Gateway, s.API = "wss://"+base+"/gateway", "https://"+base+"/api/v10"
+	s.Gateway, s.API, s.CDN = "wss://"+base+"/gateway", "https://"+base+"/api/v10", "https://"+base
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v10/users/@me", s.me)
+	mux.HandleFunc("/avatars/", s.avatar)
 	mux.HandleFunc("/gateway", s.gateway)
 	mux.HandleFunc("/api/v10/channels/", s.post)
 	go http.Serve(l, mux)
@@ -135,6 +150,55 @@ func (s *Server) post(w http.ResponseWriter, r *http.Request) {
 	s.Posts <- Post{Channel: ch, Content: m.Content}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"id": "1", "channel_id": ch, "content": m.Content})
+}
+
+func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bot "+s.Token {
+		http.Error(w, `{"message": "401: Unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.Method == http.MethodPatch {
+		var f struct {
+			Avatar   *string `json:"avatar"`
+			Username *string `json:"username"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&f)
+		if f.Username != nil {
+			if s.RefuseNames {
+				http.Error(w, `{"message": "Invalid Form Body", "errors": {"username": {"_errors": [{"code": "USERNAME_RATE_LIMIT", "message": "You are changing your username or Discord Tag too fast. Try again later."}]}}}`, http.StatusBadRequest)
+				return
+			}
+			s.Username = *f.Username
+			s.Changes <- "username " + s.Username
+		}
+		if f.Avatar != nil {
+			uri := *f.Avatar
+			if i := strings.Index(uri, ";base64,"); i >= 0 {
+				s.Face, _ = base64.StdEncoding.DecodeString(uri[i+8:])
+			}
+			s.Changes <- fmt.Sprintf("avatar %d bytes", len(s.Face))
+		}
+	}
+	av := ""
+	if len(s.Face) > 0 {
+		av = fmt.Sprintf("%x", sha256.Sum256(s.Face))[:32]
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"id": s.BotID, "username": s.Username, "avatar": av, "bot": true})
+}
+
+func (s *Server) avatar(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	face := s.Face
+	s.mu.Unlock()
+	if len(face) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", http.DetectContentType(face))
+	w.Write(face)
 }
 
 // Wait gives the next n posts, as they come (an event each, no clock).

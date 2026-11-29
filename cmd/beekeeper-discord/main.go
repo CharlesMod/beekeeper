@@ -44,16 +44,17 @@ func main() {
 		reach     = flag.String("reach", "", "folders the hands may reach, comma separated (none: no hands)")
 		cardPath  = flag.String("card", "", "a character card (JSON or PNG) for her voice")
 		memory    = flag.Bool("memory", true, "use memory")
+		hive      = flag.String("hive", "", "the frame's home (its page/avatar.json and honey.sock): the bot wears her avatar from honey, and her card's name (-card) as its username, following each change")
 		dm        = flag.Bool("dm", false, "direct messages only (a bot in no server): she opens a DM with the keeper, says hello first once, and hears no server")
 	)
 	flag.Parse()
-	if err := run(*tokenFile, *owner, *gateway, *api, *url, *etoken, *useStd, *dir, *reach, *cardPath, *memory, *dm); err != nil {
+	if err := run(*tokenFile, *owner, *gateway, *api, *url, *etoken, *useStd, *dir, *reach, *cardPath, *memory, *dm, *hive); err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-discord:", err)
 		os.Exit(1)
 	}
 }
 
-func run(tokenFile, owner, gateway, api, url, etoken string, useStd bool, dir, reach, cardPath string, withMemory, dm bool) error {
+func run(tokenFile, owner, gateway, api, url, etoken string, useStd bool, dir, reach, cardPath string, withMemory, dm bool, hive string) error {
 	if tokenFile == "" || owner == "" {
 		return fmt.Errorf("give -token-file and -owner")
 	}
@@ -101,6 +102,9 @@ func run(tokenFile, owner, gateway, api, url, etoken string, useStd bool, dir, r
 	}
 	d.Bot = bot
 	fmt.Fprintln(os.Stderr, "[discord] listening; the owner is", owner)
+	// Her one face and name (the one-soul rule): the bot follows the Hive's
+	// avatar and her card's name, now and on each change.
+	go d.Follow(ctx, discord.Look{Hive: hive, Card: cardPath, State: dir})
 	if dm {
 		if err := d.Hello(ctx, "The keeper's direct messages with you are open: you message them as a friend would, and you have just come online. Say hello first, in one short line, in your own voice."); err != nil {
 			fmt.Fprintln(os.Stderr, "[discord] hello:", err)
