@@ -308,6 +308,19 @@ Each is a choice the page did not make, and the owner's to overrule.
 - **Reading the engine's held attach stream for a reshape mid-call**, and the facts stream: the share is re-read before each call, which is enough for sizing but not for the cached-prefix fact the note for easyEngine asks for.
 - **A dry-run against a real model**, her row with `-row -engine` among it. An easyEngine is running on this machine on a non-loopback address that wants a token; it was not tried.
 
+## The model's reading: Gemma 4 26B A4B on Poe (2026-11-29)
+
+First contact, through beeKeeper's client (`examples/contact`), with the engine on Poe (`hive03-engine`, the mind `bees`: Gemma 4 26B A4B, IQ3_S, card 0, one slot of 8,192). The log is `~/.local/share/hive03-keeper/first-contact-poe.log`.
+
+- **Where to point.** The engine's root (`http://poe:47610`) has no model of its own on Poe: its attach gives a share of 0 and a chat is "the mind is away (no_model)". The mind is reached under `http://poe:47610/minds/bees`, which has no attach route. The client reads it as a plain model server: its served context (8,192), no attachment, no held stream. Point beeKeeper there: `-engine http://poe:47610/minds/bees`.
+- **The attachment.** The engine names an attachment by the id in its attach answer (`attachment`), not by the client's name. The client now keeps that id and sends it in `X-Easy-Client` on every later call. Sending the bee's name was the runner's first failure ("no attachment queen").
+- **A small conversation:** a plain, short answer in words ("I'm doing well, thanks for asking! How are you?"), no reasoning text, finish `stop`.
+- **Calls:** native. With one act offered and `tool_choice: auto`, it called `read {"path":"notes.txt"}` as a native call with no words around it (finish `tool_calls`). It never wrote a call as text.
+- **A required call:** obeyed (`tool_choice: required`), the same native call.
+- **Results:** read either way. Laid as a tool turn, and laid in the next user message with the data marker (beeKeeper's default, `Settings.Results: user`), it answered from the result word for word: "The first line of notes.txt is: "The bins go out on Tuesday."".
+- **The cache:** the second call read 104 of 109 tokens from the cache, so the stable prefix holds.
+- **The window:** nothing to change. The default layout serves this model: results in the user message, earlier calls native, `tool_choice: required` for the steward.
+
 ## What beeKeeper asks of easyEngine
 
 beeKeeper's `engine/` is easyEngine's client, one of many it may have, so it keeps to easyEngine's public routes. Its `Engine` interface is small enough that another server could stand behind it (the stand-in does).

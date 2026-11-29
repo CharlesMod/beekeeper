@@ -87,9 +87,12 @@ func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Re
 }
 
 type attachView struct {
-	Status string `json:"status"`
-	End    string `json:"end"`
-	Slots  struct {
+	// Attachment is the engine's id for this use of it, which every later
+	// call names in X-Easy-Client (not the client's own name).
+	Attachment string `json:"attachment"`
+	Status     string `json:"status"`
+	End        string `json:"end"`
+	Slots      struct {
 		Want, Min, Given int
 		Pending          bool
 		Why              string `json:"why"`
@@ -117,7 +120,7 @@ func (v attachView) share() Share {
 // Attach asks for a share with hold: true and keeps reading the held answer,
 // so Share always says the newest share. The hold lasts as long as ctx.
 func (e *Easy) Attach(ctx context.Context, p Profile) (Share, error) {
-	e.name = p.Name
+	e.name = "" // the attach itself names no attachment
 	prof := map[string]any{"slots": p.Slots, "min_slots": p.MinSlots,
 		"ctx_per_slot": map[string]int{"max": p.CtxMax, "floor": p.CtxFloor}}
 	if p.Reasoning != "" {
@@ -153,6 +156,7 @@ func (e *Easy) Attach(ctx context.Context, p Profile) (Share, error) {
 		resp.Body.Close()
 		return Share{}, fmt.Errorf("attach: %w", err)
 	}
+	e.name = v.Attachment // every later call names the attachment the engine gave
 	e.setShare(v.share())
 	go func() {
 		defer resp.Body.Close()
