@@ -283,6 +283,25 @@ func (s *Steward) checkNames() []string {
 	return out
 }
 
+// line is a check as a mind reads it here: a param named act is shown
+// with the acts offered in this window, the only ones it can name.
+func (s *Steward) line(c CheckLine) string {
+	l := c.Line()
+	for _, p := range c.Params {
+		if p != "act" {
+			continue
+		}
+		var acts []string
+		for _, a := range s.Acts {
+			acts = append(acts, a.Name)
+		}
+		if len(acts) > 0 {
+			l += " (act is one of the acts offered: " + strings.Join(acts, ", ") + "; for example act=" + acts[0] + ")"
+		}
+	}
+	return l
+}
+
 // checkSays is propose's check param in words, with the world's list.
 func (s *Steward) checkSays(lead string) string {
 	if len(s.Checks) == 0 {
@@ -290,7 +309,7 @@ func (s *Steward) checkSays(lead string) string {
 	}
 	var ls []string
 	for _, c := range s.Checks {
-		ls = append(ls, c.Line())
+		ls = append(ls, s.line(c))
 	}
 	return lead + "; one of: " + strings.Join(ls, "; ") + ". Its params go in params, by these names"
 }
@@ -308,7 +327,7 @@ func (s *Steward) checkLines(r *Refusal) *Refusal {
 	x.Valid = nil
 	for _, v := range r.Valid {
 		if c, ok := by[v]; ok {
-			x.Valid = append(x.Valid, c.Line())
+			x.Valid = append(x.Valid, s.line(c))
 		} else {
 			x.Valid = append(x.Valid, v)
 		}
