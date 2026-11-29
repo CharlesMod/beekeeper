@@ -284,7 +284,45 @@ func main() {
 	fmt.Println("records:", dir)
 
 	mouth()
+	held()
 	wear(*queen)
+}
+
+// holdHands holds every act for the owner's fingerprint.
+type holdHands struct{}
+
+func (holdHands) Act(_ context.Context, c keeper.Call) keeper.Receipt {
+	return keeper.Receipt{Call: c, Outcome: "held", HeldAs: "hold-1", HeldWhy: "it takes the keeper's fingerprint", Settled: "receipt"}
+}
+
+// held: a held act, and then the owner's no, laid before her as NOT RUN
+// with nothing that could pass for a result.
+func held() {
+	fmt.Println("\n=== a held act and a declined one, as laid before her ===")
+	eng := standin.New(4096,
+		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": "/notes/note.txt"})}}},
+		standin.Step{Say: "It waits for your fingerprint."},
+		standin.Step{Say: "You said no, so I did not read it."})
+	eng.Seen = func(q engine.Request) {
+		if m := q.Messages[len(q.Messages)-1].Content; strings.Contains(m, "NOT RUN") {
+			fmt.Println("    laid: " + strings.ReplaceAll(m[strings.Index(m, "[beeKeeper] NOT RUN"):], "\n", "\n          "))
+		}
+	}
+	_, _ = eng.Attach(context.Background(), engine.Profile{Name: "held", Slots: 1, CtxMax: 32768})
+	c := &keeper.Conversation{Mind: &keeper.Mind{Engine: eng}, Hands: holdHands{}, Settings: keeper.Defaults(), Name: "held",
+		Acts: []keeper.Act{{Name: "read", Says: "read a file", Realm: "world", Reads: true,
+			Params: []keeper.Param{{Name: "path", Kind: "text", Says: "the file", Required: true}}}}}
+	must(c.Open(filepath.Join(dir, "held")))
+	reply, err := c.Say(context.Background(), "What does note.txt say?", nil)
+	must(err)
+	fmt.Printf("    her reply: %q\n", reply)
+	no := keeper.Receipt{Call: keeper.Call{Act: "read", Args: map[string]any{"path": "/notes/note.txt"}}, Outcome: "refused",
+		Refusal: &keeper.Refusal{Rule: "owner-no", Why: "the owner said no", Lifts: "the owner's yes, asked again"}}
+	c.Tell(keeper.Answered("hold-1", "no", no))
+	reply, err = c.Say(context.Background(), "And now?", nil)
+	must(err)
+	fmt.Printf("    her reply: %q\n", reply)
+	must(c.Close())
 }
 
 // mouthHands is a mouth: speak prints her words, as a room's speaker would.

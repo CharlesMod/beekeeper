@@ -185,6 +185,23 @@ func Answered(hold, word string, r Receipt) string {
 // words, what the hand said as data.
 func receiptText(r Receipt) string {
 	var b strings.Builder
+	// An act that did not run says so first, and carries nothing that
+	// could pass for what it would have read or made.
+	if r.Outcome == "held" {
+		fmt.Fprintf(&b, "[beeKeeper] NOT RUN: %s is held for the owner's word (%s)", r.Call.Act, r.HeldAs)
+		if r.HeldWhy != "" {
+			fmt.Fprintf(&b, ", because %s", r.HeldWhy)
+		}
+		b.WriteString(". Nothing has run and there is no result yet: do not say what it found or did. You are told when the owner answers.")
+		return b.String()
+	}
+	if r.Refusal != nil && r.Refusal.Rule == "owner-no" {
+		fmt.Fprintf(&b, "[beeKeeper] NOT RUN: the owner said no to %s. Nothing ran and there is no result: it did not find or do anything.", r.Call.Act)
+		return b.String()
+	}
+	if r.Refusal != nil {
+		fmt.Fprintf(&b, "[beeKeeper] NOT RUN: %s was refused; nothing ran.\n", r.Call.Act)
+	}
 	fmt.Fprintf(&b, "[beeKeeper] %s: %s", r.Call.Act, r.Outcome)
 	if r.Settled != "" {
 		fmt.Fprintf(&b, " (settled by %s)", r.Settled)
@@ -255,6 +272,9 @@ var ForChecks = map[string]bool{"printed": true}
 // done, and it survives every compaction.
 func stubOf(sig string, r Receipt, size int, where string) string {
 	s := fmt.Sprintf("[beeKeeper] earlier: %s -> %s", sig, r.Outcome)
+	if r.Outcome == "held" || r.Refusal != nil {
+		s += " (NOT RUN)"
+	}
 	if size > 0 {
 		s += fmt.Sprintf(", %d bytes", size)
 	}
