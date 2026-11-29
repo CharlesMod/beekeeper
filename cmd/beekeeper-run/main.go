@@ -977,6 +977,7 @@ func run(c conf) (int, error) {
 		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
 			record:  func(by, what, words string) { mem.Record(by, what, words) },
+			receipt: func(words string, rc contracts.Receipt) { mem.RecordReceipt(words, rc) },
 			asked: func(goal string) string {
 				for _, g := range store.Board().Goals {
 					if g.ID == goal && g.Order != "" {

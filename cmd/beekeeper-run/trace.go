@@ -180,7 +180,10 @@ type hands struct {
 	after   func(keeper.Receipt)         // what the runner does on a receipt, before the store takes it
 	becomes func(contracts.Reading)      // a receipt that is also a reading: said after the store takes it
 	record  func(by, what, words string) // an event to memory's record
-	asked   func(goal string) string     // the door whose words asked for the goal's order, if a person's
+	// receipt keeps an act's receipt in memory's record: words a fetch read
+	// from outside are marked fetched (memory reads the declaration).
+	receipt func(words string, rc contracts.Receipt)
+	asked   func(goal string) string // the door whose words asked for the goal's order, if a person's
 	owner   func(ctx context.Context, hold, what, why string) (contracts.Receipt, bool)
 	phone   *spine.StandInPhone      // a stand-in fingerprint device, for a scripted flight
 	source  func(item string) string // where the words of her item came from, as her store carries it // the owner at a terminal, if one is there
@@ -270,7 +273,12 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		h.becomes(*rc.Becomes)
 	}
 	if h.record != nil {
-		h.record("spine", "receipt", fmt.Sprintf("%s %s -> %s: %s", c.Act, args, r.Outcome, clip(r.Said, 200)))
+		words := fmt.Sprintf("%s %s -> %s: %s", c.Act, args, r.Outcome, clip(r.Said, 200))
+		if h.receipt != nil {
+			h.receipt(words, rc)
+		} else {
+			h.record("spine", "receipt", words)
+		}
 		if c.Act == "speak" && r.Outcome == string(contracts.Ran) {
 			// What she said aloud is her reply, as memory keeps it.
 			for _, k := range []string{"text", "words"} {

@@ -26,7 +26,7 @@ Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-s
 - done: judges: a judge item goes to the named role; after a mend her reader is asked again; `Steward.Judges` from her judges; propose offers `judge` only when she has judges
 - done: the warden's model answer at her gate; `-warden-row` prints her rules, the raw answer, its shape, her signs and the gate's tier
 - done: her eye looks at pictures through the trace (Look by the mind's chat with an image part)
-- done: memory: kept and sealed (tend's seal socket); her origin carried on what is recalled; recalled items in the trace; `-memory off`; the flight's calls and tokens in `count.jsonl`
+- done: memory: kept and sealed (tend's seal socket); receipts recorded by `RecordReceipt` (a fetch's words marked fetched); her origin carried on what is recalled; recalled items in the trace; `-memory off`; the flight's calls and tokens in `count.jsonl`
 - done: the conversation: typed words as her persona arc's reading; `keeper.thinking` and `keeper.acting` said for her reflexes; her wake phrases taken off a turn; standing lines (tasks in the air, acts held for the keeper)
 - done: the engine: attach on the mind with two slots (her reader and warden on slot 1); attach again on `attachment_unknown`; the window's stable front and append-only turns, so the engine's cache serves all but the newest message; `cache_n` and `prompt_n` on every call
 - done: a body asks the frame's secrets socket itself: `-leash-sock` and `-leash-key` (and her `-grant`) are handed to her bodies as `$LEASH_SOCK`, `$LEASH_KEY`, `$LEASH_GRANT` in body.json or `-body` (her card lists `secret:NAME`, her grant carries it); never the secret
