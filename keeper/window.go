@@ -232,6 +232,12 @@ type Settings struct {
 	// (by its words, a guess) and has no receipt behind it gets a note
 	// added after the reply. It never holds the reply back. On by default.
 	ClaimNotes bool
+	// MaxCalls is the most calls one answer may hold; an answer with more is
+	// broken, and none of its calls is done. 0 is no bound.
+	MaxCalls int
+	// Repeats is how many times in a row the same run of words makes an
+	// answer broken (a model caught in a loop). 0 is no bound.
+	Repeats int
 	// CallsAsText: with results laid in the user message, an earlier
 	// answer's acts are laid as text in its turn, not as native tool calls,
 	// for chat templates that refuse a native call with no tool message
@@ -242,7 +248,7 @@ type Settings struct {
 // Defaults are first guesses, to be replaced by measurement.
 func Defaults() Settings {
 	return Settings{ReplyTokens: 768, High: 0.75, Low: 0.5, TailShare: 0.3, ClipBytes: 6000, PreviewBytes: 1600,
-		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true}
+		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12}
 }
 
 // Outline is a short picture of a window, for a person to read.

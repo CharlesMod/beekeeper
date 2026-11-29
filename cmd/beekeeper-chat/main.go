@@ -13,9 +13,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/spine"
+	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 
 	"github.com/CharlesMod/beekeeper/engine"
 	"github.com/CharlesMod/beekeeper/keeper"
@@ -81,7 +83,11 @@ func (o owner) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		return r
 	}
 	args, _ := json.Marshal(c.Args)
-	fmt.Printf("\n[held] %s %s waits for the owner's word (%s). You are the owner here. Run it? [y/N] ", c.Act, args, r.HeldAs)
+	why := ""
+	if r.HeldWhy != "" {
+		why = " Held because: " + r.HeldWhy + "."
+	}
+	fmt.Printf("\n[held] %s %s waits for the owner's word (%s).%s You are the owner here. Run it? [y/N] ", c.Act, args, r.HeldAs, why)
 	yes := false
 	select {
 	case l, ok := <-o.lines:
@@ -147,6 +153,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 	c := &keeper.Conversation{Mind: mind, Memory: nil, Settings: set, Slot: 0,
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name}
 
+	var said *spine.Spine // the spine the person's words are said to, when there are hands
 	if withHands {
 		// Strictness "held": an act with no undo (run and the like) waits for
 		// the owner's word, which the person at the keyboard gives. The
@@ -159,13 +166,23 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 			return err
 		}
 		sp := spine.New(card, nil, nil)
+		// The door is a sense of its own: it says the person's words as the
+		// reading keeper.order, through the door they came by.
+		if err := sp.Plug(contracts.Plug{Name: "typed:keeper", Kind: "lobe", Where: "this door",
+			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}}}, nil); err != nil {
+			return err
+		}
 		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "[hands] read, write, edit and run, reaching %s\n", strings.Join(reach, ", "))
 		c.Hands = owner{gate: wire.Gate{Spine: sp}, lines: lines}
+		said = sp
 		c.Acts = wire.SystemActs()
 	}
+	// The person at the keyboard is the keeper: her words come through the
+	// door "typed:keeper", on every call (Call.Asked) and as an order.
+	c.Door, c.Speaker = "typed:keeper", "keeper"
 	if withMemory {
 		m, err := mb.Open(filepath.Join(dir, "memory"), mb.Options{})
 		if err != nil {
@@ -231,6 +248,11 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		cancel = cn
 		mu.Unlock()
 		open := false // whether a "bee> " line is open
+		if said != nil {
+			if _, err := said.Say(ctx, order("typed:keeper", "keeper", line)); err != nil {
+				fmt.Fprintln(os.Stderr, "[spine]", err)
+			}
+		}
 		_, err := c.Say(ctx, line, func(kind, text string) {
 			switch kind {
 			case "text":
@@ -261,4 +283,11 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 			fmt.Fprintln(os.Stderr, "error:", err)
 		}
 	}
+}
+
+// order is a person's typed words as the reading keeper.order (words, by),
+// told through door: the queen's world takes an order from it.
+func order(door, by, words string) contracts.Reading {
+	return contracts.Reading{Name: "keeper.order", Kind: contracts.Happening, Says: map[string]any{"words": words, "by": by},
+		Known: contracts.Known{By: door, How: contracts.Told}, At: time.Now()}
 }

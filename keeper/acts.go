@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/CharlesMod/beekeeper/engine"
 )
@@ -102,8 +103,13 @@ func (p Proposed) Signature() string {
 type Answer struct {
 	Text      string     // words for a person (conversation) or a plain finish claim (steward)
 	Proposals []Proposed // acts, in the order proposed
-	Cut       bool       // the answer hit its token cap
+	Cut       bool       // the answer hit its token cap, or was cut off before its end
+	CutWhy    string     // how it was cut, when it was
 	Stopped   bool       // the caller stopped it
+	// Broken says why the answer as a whole is not a sane answer (leaked
+	// template tokens, a runaway repeat, unreadable bytes, too many calls).
+	// Then every call in it is refused, and none is acted on.
+	Broken string
 }
 
 var (
@@ -116,8 +122,19 @@ var (
 // Read reads a raw reply into an Answer against the acts offered. Native
 // tool calls are read first; with none, a call written into the text in a
 // known form is salvaged, for an offered name only.
-func Read(rep engine.Reply, acts []Act) Answer {
-	ans := Answer{Cut: rep.Finish == "length", Stopped: rep.Finish == "stopped"}
+//
+// Before any call is acted on, the answer as a whole is judged (broken):
+// if it is broken, or cut off, every call in it is refused, so no part of a
+// broken answer reaches a hand.
+func Read(rep engine.Reply, acts []Act, s Settings) Answer {
+	ans := Answer{Cut: rep.Finish == "length" || rep.Finish == "cut", Stopped: rep.Finish == "stopped"}
+	switch rep.Finish {
+	case "length":
+		ans.CutWhy = "it reached its token cap"
+	case "cut":
+		ans.CutWhy = "it was cut off before its end (" + rep.Cut + ")"
+	}
+	ans.Broken = broken(rep, s)
 	text := leaked.ReplaceAllString(rep.Content, "")
 	calls := rep.ToolCalls
 	if len(calls) == 0 {
@@ -132,8 +149,18 @@ func Read(rep engine.Reply, acts []Act) Answer {
 			id = fmt.Sprintf("call_%d", i)
 		}
 		p := Proposed{CallID: id, Act: strings.TrimSpace(c.Function.Name)}
+		if ans.Broken != "" {
+			p.Refused = &Refusal{Rule: "broken", Why: "the answer it came in is broken: " + ans.Broken + "; no call in it is done",
+				Lifts: "answer again, plainly, with one act", Count: 1}
+			ans.Proposals = append(ans.Proposals, p)
+			continue
+		}
 		if ans.Cut || ans.Stopped {
-			p.Refused = &Refusal{Rule: "cut", Why: "the answer was cut off before this call was complete, so its arguments may be truncated",
+			why := "the answer was stopped before this call was complete"
+			if ans.Cut {
+				why = "the answer " + ans.CutWhy + ", so this call may be incomplete"
+			}
+			p.Refused = &Refusal{Rule: "cut", Why: why + "; no call in it is done",
 				Lifts: "propose the call again, whole", Count: 1}
 			ans.Proposals = append(ans.Proposals, p)
 			continue
@@ -477,4 +504,81 @@ func fit(a Act, args map[string]any) (map[string]any, *Refusal) {
 		out[p.Name] = v
 	}
 	return out, nil
+}
+
+// Signs of a broken answer. A small model that has come apart leaks its
+// chat template, repeats itself without end, or writes bytes that are not
+// text; such an answer is refused whole, before any of its calls is acted
+// on, since a call in it cannot be trusted to say what was meant.
+var (
+	templateMark = regexp.MustCompile(`<\|[a-zA-Z_]+\|>|<start_of_turn>|<end_of_turn>|\[/?INST\]|</s>|<s>|<\|im_(start|end)\|>`)
+)
+
+// broken says why an answer is broken, or "".
+func broken(rep engine.Reply, s Settings) string {
+	if s.MaxCalls > 0 && len(rep.ToolCalls) > s.MaxCalls {
+		return fmt.Sprintf("%d calls in one answer, more than the %d taken", len(rep.ToolCalls), s.MaxCalls)
+	}
+	texts := []string{rep.Content}
+	for _, c := range rep.ToolCalls {
+		if templateMark.MatchString(c.Function.Name) || templateMark.MatchString(c.Function.Arguments) {
+			return "a call carries the chat template's own tokens"
+		}
+		if strings.ContainsAny(c.Function.Name, " \n\t{}\"") && strings.TrimSpace(c.Function.Name) != "" {
+			return fmt.Sprintf("a call's name is not a name (%q)", firstLine(c.Function.Name))
+		}
+		texts = append(texts, c.Function.Name, c.Function.Arguments)
+	}
+	if strings.LastIndex(rep.Content, "<think>") > strings.LastIndex(rep.Content, "</think>") && len(rep.ToolCalls) > 0 {
+		return "it opens its thinking and never closes it"
+	}
+	for _, t := range texts {
+		if bad := unreadable(t); bad != "" {
+			return bad
+		}
+		if s.Repeats > 0 {
+			if r := runaway(t, s.Repeats); r != "" {
+				return r
+			}
+		}
+	}
+	return ""
+}
+
+// unreadable finds bytes that are not text: invalid UTF-8, the replacement
+// character, or control characters other than tab and newline.
+func unreadable(t string) string {
+	if !utf8.ValidString(t) {
+		return "it is not valid text (bad UTF-8)"
+	}
+	n := 0
+	for _, r := range t {
+		if r == utf8.RuneError || (r < 0x20 && r != '\n' && r != '\t' && r != '\r') {
+			n++
+		}
+	}
+	if n > 0 {
+		return fmt.Sprintf("it holds %d unreadable character(s)", n)
+	}
+	return ""
+}
+
+// runaway finds the same run of one to four words said over and over,
+// limit times or more in a row, as a model caught in a loop does.
+func runaway(t string, limit int) string {
+	w := strings.Fields(t)
+	for n := 1; n <= 4; n++ {
+		run := 1
+		for i := n; i+n <= len(w); i += n {
+			if strings.Join(w[i:i+n], " ") == strings.Join(w[i-n:i], " ") {
+				run++
+				if run >= limit {
+					return fmt.Sprintf("it repeats %q %d times in a row", firstLine(strings.Join(w[i:i+n], " ")), run)
+				}
+			} else {
+				run = 1
+			}
+		}
+	}
+	return ""
 }

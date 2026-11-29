@@ -83,8 +83,13 @@ type Reply struct {
 	Content   string
 	Reasoning string
 	ToolCalls []ToolCall
-	Finish    string // "stop", "tool_calls", "length", or "stopped" when cut off by the caller
-	Numbers   Numbers
+	// Finish is "stop", "tool_calls", "length" (the token cap), "stopped"
+	// (the caller stopped it), or "cut": the answer was cut off before its
+	// end by the engine, the model server or the line, and the reply holds
+	// what was received. Cut says how.
+	Finish  string
+	Cut     string // for Finish "cut": the engine's code and words, or what the line did
+	Numbers Numbers
 }
 
 // Profile is what beeKeeper asks for at attach: a share, never a size.
@@ -135,4 +140,32 @@ type Engine interface {
 	// what was made so far, with Finish "stopped". An *Away error means the
 	// mind is away.
 	Chat(ctx context.Context, r Request, onDelta func(text string)) (Reply, error)
+}
+
+// Waiter is an engine that can say, by an event of its own, when what made
+// the mind away has lifted. WaitBack returns nil once it has, or an error
+// when the engine offers nothing to wait on; it never waits on a clock.
+type Waiter interface {
+	WaitBack(ctx context.Context, a *Away) error
+}
+
+// Picture is one picture to look at: PNG or JPEG bytes, and a label.
+type Picture struct {
+	Data  []byte
+	Label string
+}
+
+// Look is one question about pictures, asked once.
+type Look struct {
+	Pictures  []Picture
+	Question  string
+	MaxTokens int
+	Slot      int
+	Detail    string // "low", "high" (the engine's default) or "max"
+}
+
+// Looker is an engine that can look at pictures. The answer is a Reply: its
+// Content is the text, its Finish and Numbers as for Chat.
+type Looker interface {
+	Look(ctx context.Context, q Look) (Reply, error)
 }

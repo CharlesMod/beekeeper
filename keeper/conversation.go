@@ -38,6 +38,10 @@ type Conversation struct {
 	Slot      int
 	Situation []Field
 	Name      string // the thread's name, for reports
+	// Door is the door the person's words come through, set on every call
+	// as Call.Asked ("typed:keeper" for the terminal); Speaker is who they
+	// are in Call.Sources ("keeper" if empty).
+	Door, Speaker string
 
 	th      *Thread
 	w       Window
@@ -49,6 +53,8 @@ type Conversation struct {
 	misses  int              // compactions in a row that did not get under the low mark
 	pending []string         // what the next bottom band must say
 	loop    bool             // loop control's last step came: compact now
+	src     *Sources         // where the text this thread has laid came from, kept for the thread's life
+	words   string           // the person's words of this turn: what the task's acts are asked for
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
@@ -124,6 +130,14 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 	if c.Memory != nil {
 		_ = c.Memory.Heard(words)
 	}
+	c.words = words
+	if c.src != nil {
+		sp := c.Speaker
+		if sp == "" {
+			sp = "keeper"
+		}
+		c.src.Said(sp, words)
+	}
 	budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
 	probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
 	if c.Mind.Meter.Tokens(probe, c.tools) > budget.High {
@@ -161,7 +175,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			}
 			return sent.String(), err
 		}
-		ans := Read(rep, c.acts)
+		ans := Read(rep, c.acts, c.Settings)
 		if !ans.Stopped {
 			rel.flush()
 		}
@@ -174,9 +188,18 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			c.last = nil
 			return text, nil
 		}
+		if ans.Broken != "" {
+			out("fact", "[beeKeeper] the model's answer is broken ("+ans.Broken+"); none of its acts was done")
+		} else if ans.Cut && len(ans.Proposals) > 0 {
+			out("fact", "[beeKeeper] the model's answer "+ans.CutWhy+"; none of its acts was done")
+		}
 		if len(ans.Proposals) == 0 || round >= c.Settings.MaxRounds {
 			rel.settle(worked, tried)
 			text := strings.TrimSpace(sent.String())
+			if ans.Cut {
+				out("fact", "[beeKeeper] the answer "+ans.CutWhy+"; what came is all there is")
+				text += " [beeKeeper: the answer " + ans.CutWhy + "]"
+			}
 			c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: text})
 			c.last = append(msgs, engine.Message{Role: "assistant", Content: rep.Content})
 			return text, nil
@@ -265,11 +288,24 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 		return t, nil
 	}
 	act, _ := find(c.acts, p.Act)
-	r := c.Hands.Act(ctx, Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request"})
+	speaker := c.Speaker
+	if speaker == "" {
+		speaker = "keeper"
+	}
+	if c.src == nil {
+		c.src = windowSources(c.w, speaker)
+	}
+	call := Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request",
+		Asked: c.Door, Sources: c.src.Of(p.Args)}
+	if speaker == "keeper" {
+		call.AskedFor = c.words
+	}
+	r := c.Hands.Act(ctx, call)
 	if r.Refusal != nil {
 		c.guard.Refused(p, r.Refusal)
 	}
 	body := receiptText(r)
+	c.src.Read(readFrom(call), body) // kept for the thread's life, past any compaction
 	where := ""
 	if len(body) > c.Settings.ClipBytes {
 		where = c.shelf.Keep(p.Act, body)

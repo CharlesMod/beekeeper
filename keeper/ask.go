@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/CharlesMod/beekeeper/engine"
 )
@@ -41,34 +40,45 @@ type Mind struct {
 // again once the engine says it may; with nothing coming, it returns the
 // fact to the caller, which is not a failure.
 func (m *Mind) ask(ctx context.Context, role, item string, step int, q engine.Request, onDelta func(string)) (engine.Reply, error) {
+	return m.do(ctx, role, item, step, q.Messages, q.Tools, func(ctx context.Context) (engine.Reply, error) {
+		return m.Engine.Chat(ctx, q, onDelta)
+	})
+}
+
+// do makes one call through call, with the mind-is-away handling and the
+// numbers of ask; msgs and tools are what was laid, for the meter.
+func (m *Mind) do(ctx context.Context, role, item string, step int, msgs []engine.Message, tools []engine.Tool,
+	call func(context.Context) (engine.Reply, error)) (engine.Reply, error) {
 	for {
-		rep, err := m.Engine.Chat(ctx, q, onDelta)
+		rep, err := call(ctx)
 		var away *engine.Away
 		if errors.As(err, &away) {
 			if m.OnAway != nil {
 				m.OnAway(away)
 			}
-			if away.RetryAfter <= 0 {
+			// No clock: the mind is waited for only on the engine's own word
+			// that what made it away has lifted (an event it sends), never on
+			// Retry-After. An engine with nothing to wait on hands the fact
+			// back, which is not a failure.
+			w, ok := m.Engine.(engine.Waiter)
+			if !ok {
 				return rep, away
 			}
-			// A clock, standing in for an event: this wait is the engine's
-			// own word (Retry-After) on one call across the network. The
-			// event it stands for is the engine saying the share is back, on
-			// the attach stream it holds open; that is owed (README).
-			select {
-			case <-ctx.Done():
-				return engine.Reply{Finish: "stopped", Numbers: engine.Numbers{Cached: -1}}, nil
-			case <-time.After(away.RetryAfter):
+			if werr := w.WaitBack(ctx, away); werr != nil {
+				if ctx.Err() != nil {
+					return engine.Reply{Finish: "stopped", Numbers: engine.Numbers{Cached: -1}}, nil
+				}
+				return rep, away
 			}
 			continue
 		}
 		if err != nil {
 			return rep, err
 		}
-		m.Meter.Learn(q.Messages, q.Tools, rep.Numbers.Prompt)
+		m.Meter.Learn(msgs, tools, rep.Numbers.Prompt)
 		if m.OnCall != nil {
 			m.OnCall(CallReport{Role: role, Item: item, Step: step, Numbers: rep.Numbers,
-				Window: m.Meter.Tokens(q.Messages, q.Tools), Context: m.Engine.Share().Context})
+				Window: m.Meter.Tokens(msgs, tools), Context: m.Engine.Share().Context})
 		}
 		return rep, nil
 	}
@@ -111,9 +121,27 @@ func recallLines(rows []Recalled) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// The marker beeKeeper lays around text read from the world: it opens with
+// DataOpen, the source's name quoted and ">", and closes with DataClose,
+// each on a line of its own:
+//
+//	<data from="read">
+//	...
+//	</data>
+//
+// Text inside never holds a marker of its own: "<data from=" and "</data>"
+// in it are written "&lt;data from=" and "&lt;/data>", so read text cannot
+// close its own mark or open a new one.
+const (
+	DataOpen  = `<data from="`
+	DataClose = `</data>`
+)
+
+var unmark = strings.NewReplacer(DataOpen[:len(DataOpen)-1], "&lt;data from=", DataClose, "&lt;/data>")
+
 // dataText marks a result read from the world as data.
-func dataText(act, body string) string {
-	return fmt.Sprintf("<data from=%q>\n%s\n</data>", act, body)
+func dataText(from, body string) string {
+	return fmt.Sprintf("<data from=%q>\n%s\n%s", unmark.Replace(from), unmark.Replace(body), DataClose)
 }
 
 // receiptText lays a receipt as a tool's turn: the outcome in the harness's
@@ -126,6 +154,9 @@ func receiptText(r Receipt) string {
 	}
 	if r.HeldAs != "" {
 		fmt.Fprintf(&b, "; held for the owner's word as %s", r.HeldAs)
+		if r.HeldWhy != "" {
+			fmt.Fprintf(&b, ", because %s", r.HeldWhy)
+		}
 	}
 	if r.Refusal != nil {
 		b.WriteString("\n" + RefusalText(r.Call.Act, r.Refusal))

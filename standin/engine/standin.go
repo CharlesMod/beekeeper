@@ -31,6 +31,9 @@ type Call struct {
 
 // Step is one scripted answer.
 type Step struct {
+	// Cut, if set, cuts the answer off after Say, as a line that broke
+	// would: Finish "cut", with these words, and its calls half written.
+	Cut   string
 	Say   string
 	Calls []Call
 	Away  *engine.Away // answer this call with "the mind is away" instead
@@ -42,8 +45,9 @@ type Step struct {
 type Engine struct {
 	Given  engine.Share
 	Script []Step
-	// Pace is the delay between streamed pieces; Piece their size in bytes.
-	Pace  time.Duration
+	// Piece is the size in bytes of each streamed piece. Nothing waits
+	// between pieces: a caller that stops an answer does it on an event
+	// (a piece seen), never on a clock.
 	Piece int
 	// Spent answers once the script is spent; nil answers with an echo.
 	Spent func(q engine.Request) Step
@@ -154,7 +158,6 @@ func (e *Engine) Chat(ctx context.Context, q engine.Request, onDelta func(string
 	rep := engine.Reply{Finish: "stop"}
 	read, cached := len(prompt)/4, cachedChars/4
 	rep.Numbers = engine.Numbers{Prompt: read, Cached: cached}
-	pace := e.Pace
 	piece := e.Piece
 	if piece <= 0 {
 		piece = 12
@@ -164,12 +167,6 @@ func (e *Engine) Chat(ctx context.Context, q engine.Request, onDelta func(string
 		j := i + piece
 		if j > len(st.Say) {
 			j = len(st.Say)
-		}
-		if pace > 0 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(pace):
-			}
 		}
 		if ctx.Err() != nil {
 			rep.Finish = "stopped"
@@ -181,7 +178,17 @@ func (e *Engine) Chat(ctx context.Context, q engine.Request, onDelta func(string
 		}
 	}
 	rep.Content = made.String()
-	if rep.Finish != "stopped" {
+	if st.Cut != "" && rep.Finish != "stopped" { // cut off after what was said: no calls, no end
+		rep.Finish, rep.Cut = "cut", st.Cut
+		for _, c := range st.Calls { // a call half written when the line went
+			var tc engine.ToolCall
+			tc.ID, tc.Type = "call_cut", "function"
+			tc.Function.Name, tc.Function.Arguments = c.Name, c.Args
+			rep.ToolCalls = append(rep.ToolCalls, tc)
+		}
+		st.Calls = nil
+	}
+	if rep.Finish != "stopped" && rep.Finish != "cut" {
 		for _, c := range st.Calls {
 			e.mu.Lock()
 			e.n++
@@ -236,4 +243,24 @@ func echo(q engine.Request) Step {
 		return Step{Calls: []Call{{Name: name, Args: args}}}
 	}
 	return Step{Say: "(stand-in engine, no model) You said: " + last}
+}
+
+// WaitBack says the scripted mind is back as soon as it is waited for: the
+// script's next answer is the event. A spent script has nothing coming.
+func (e *Engine) WaitBack(_ context.Context, a *engine.Away) error {
+	if a.Code == "script-spent" {
+		return engine.ErrNothingToWaitOn
+	}
+	return nil
+}
+
+// Look answers a look from the script as a chat with one user message: the
+// question, after one line for each picture saying its label and size.
+func (e *Engine) Look(ctx context.Context, q engine.Look) (engine.Reply, error) {
+	var b strings.Builder
+	for i, p := range q.Pictures {
+		fmt.Fprintf(&b, "[picture %d: %s, %d bytes]\n", i+1, p.Label, len(p.Data))
+	}
+	b.WriteString(q.Question)
+	return e.Chat(ctx, engine.Request{Messages: []engine.Message{{Role: "user", Content: b.String()}}, MaxTokens: q.MaxTokens, Slot: q.Slot}, nil)
 }

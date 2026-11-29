@@ -26,6 +26,16 @@ type Call struct {
 	// Expect is the change predicted, as a check from the world's list,
 	// logged before the act and run after it by the goal store.
 	Expect *Check `json:"expect,omitempty"`
+	// Asked is the door whose words asked for the act ("typed:keeper"),
+	// for the spine's owner rule and the warden.
+	Asked string `json:"asked,omitempty"`
+	// Sources says, for each text argument, where its text came from:
+	// "keeper" (a person's words), "model", "board", "recall", "summary",
+	// or what a hand read ("read <path>"). keeper works it out (Sources).
+	Sources map[string]string `json:"sources,omitempty"`
+	// AskedFor is the keeper's own words that began the task, laid for the
+	// warden as the keeper's (and nothing else is).
+	AskedFor string `json:"asked_for,omitempty"`
 }
 
 // Check is a check picked from a world's closed list, filled in.
@@ -52,6 +62,7 @@ type Receipt struct {
 	Exit    int            `json:"exit"`
 	Refusal *Refusal       `json:"refusal,omitempty"`
 	HeldAs  string         `json:"held_as,omitempty"`
+	HeldWhy string         `json:"held_why,omitempty"` // why it was held, in the warden's words when she held it
 	Said    string         `json:"said,omitempty"`
 	Facts   map[string]any `json:"facts,omitempty"`
 	Settled string         `json:"settled,omitempty"` // the rung that checked it
