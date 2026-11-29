@@ -131,8 +131,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			}
 		})
 		if strings.TrimSpace(reply) != "" {
-			speak(reply) // through her gate and her mouth, like any act
-			mem.Record(mb.ByMind, "said", reply)
+			speak(reply) // through her gate and her mouth, like any act (keeper tells memory it was said)
 		}
 		return err
 	}
@@ -169,6 +168,12 @@ func (m *talkMemory) Heard(words string) error {
 	m.last = words
 	seq, err := m.mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
 	m.lastAt = seq
+	return err
+}
+
+// Said keeps her reply, recalled later as said (keeper.Sayer).
+func (m *talkMemory) Said(words string) error {
+	_, err := m.mem.Record(mb.ByMind, "said", words)
 	return err
 }
 

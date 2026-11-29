@@ -149,6 +149,15 @@ Other flags: `-adapter`, `-body` (repeatable), `-bridge`, `-items`, `-results`, 
 - **Her judge.** A `judge` item goes to her own judge ask (an ask file in her adapter's folder that `keeper.LoadAsk` takes: the writer's `reader.json`, the artist's `eye.json`) through `keeper.One`, never to her steward's mind; the answer is `JudgedAs(goal, <name>, "model", ...)`. An answer that does not fit leaves the objective unchecked.
 - **The spine's doors.** `AskedFor` on the call; the card's `warden_model`; the reason shown to the owner passed to `WordThrough`; a wake's leans to `WokenFor`; `-start NAME` for a body's `starts` (the gamer's `replay`); `$STATE` in `body.json` args and env; a map argument from JSON text or `name=value, ...`; tend's line joined with `LineOptions{Calls: true}` (each call from the door, through her gate); `LetGo` for every goal of an order that is over; `Unmet` said at the start; a grant's `strictness`, never looser than her card's; `facts.args` on every receipt; the warden's prints opened.
 
+### Round eight
+
+- **Sources through her store:** each item's `From` is the store's `source` in the gate's words (`keeper`, `model`, `card` for code's, `person <id>`, `read <reading>`); an argument with no source is the model's. Her memory keeps her replies (`Said`), and recalled rows carry who said them.
+- **Her warden's model** answers `in_substance` (yes adds nothing; no and cannot_tell hold), and her model's verdict reaches the gate as `Verdict.model`.
+- **A stand-in fingerprint device** (`-standin-phone`, marked on every use) proves fingerprint holds, for a flight that scripts one on purpose; never a real phone.
+- **The keeper's order as a file:** `-order FILE.json` says all its fields as `keeper.order` through `typed:keeper`.
+- **Her memory across flights:** `Inherit` from `-state/bequest.json` at start, `Bequeath` there at the end; the seal socket's place is `SealPlace(bee)`.
+- **Flights on Poe** (`~/hive03/share/runner/fly4.sh`, with copies of her owners' scripts that give her reach and strictness by a grant and leave her approved card untouched): the writer, artist and queen land with no fingerprint asked; the gamer rests on her letter's `answer` (below).
+
 ### Round seven
 
 - **Serving a game** (`-serve`, or `"serve": true` in `run.json`): she stays up while her bodies are, on events only; nothing owed that can move is a wait for the next event, and a hold waits for the owner's word while the session goes on. `$BRIDGE` in `body.json` args and env is the `-bridge` she was started with. Every role of her caste in one process is the next step, below.

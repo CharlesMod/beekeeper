@@ -895,20 +895,6 @@ func run(c conf) (int, error) {
 	st := &keeper.Steward{Mind: mind,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
 		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
-			source: func(item string) string {
-				b := store.Board()
-				for _, g := range b.Goals {
-					if g.ID == item {
-						return g.Source
-					}
-				}
-				for _, o := range b.Orders {
-					if o.ID == item || "ask-"+o.ID == item || "ev-"+o.ID == item {
-						return o.Source
-					}
-				}
-				return ""
-			},
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
 			record:  func(by, what, words string) { mem.Record(by, what, words) },
 			asked: func(goal string) string {

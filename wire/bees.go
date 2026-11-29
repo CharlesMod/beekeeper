@@ -114,7 +114,7 @@ type Agenda struct {
 
 func (a Agenda) Next() (keeper.Item, error) {
 	it, err := a.Store.Next()
-	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says}, err
+	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says, From: GateSource(it.Source)}, err
 }
 
 func (a Agenda) Wake() (keeper.Board, error) {
@@ -200,7 +200,7 @@ func (a Agenda) Pass() error { return a.Store.Pass() }
 
 func (a Agenda) Peek() keeper.Item {
 	it := a.Store.Board().Next
-	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says}
+	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says, From: GateSource(it.Source)}
 }
 
 // ProposeAct hands the store one act proposal carrying what it expects, a
@@ -375,3 +375,26 @@ func recalled(it mb.Item) keeper.Recalled {
 
 // Recalled is recalled, for a host's own recall (by words).
 func Recalled(it mb.Item) keeper.Recalled { return recalled(it) }
+
+// GateSource is the store's source of an item's words in the gate's words
+// (keeper.Through carries it): keeper, model; code's own (her card's or
+// world's) as card; a person by id; outside text as read from its reading.
+func GateSource(s string) string {
+	switch {
+	case s == "keeper", s == "model":
+		return s
+	case s == "code":
+		return "card"
+	case strings.HasPrefix(s, "person:"):
+		return "person " + strings.TrimPrefix(s, "person:")
+	case strings.HasPrefix(s, "outside:"):
+		return "read " + strings.TrimPrefix(s, "outside:")
+	}
+	return ""
+}
+
+// Said keeps her own reply, recalled later as said, unchecked (keeper.Sayer).
+func (m Memory) Said(words string) error {
+	_, err := m.Mem.Record(mb.ByMind, "said", words)
+	return err
+}

@@ -109,20 +109,26 @@ func (w *Warden) Model(ctx context.Context, j contracts.JudgeForm, byRules contr
 	if err != nil {
 		return contracts.Verdict{Says: "hold", Why: "its answer is a hold: " + err.Error()}
 	}
-	var a struct{ Says, Why, Words string }
+	// Her answer is in substance yes, no or cannot_tell (her mind.json):
+	// yes adds nothing; no and cannot_tell hold, each a sign for the gate.
+	var a struct {
+		InSubstance string `json:"in_substance"`
+		Why, Words  string
+	}
 	_ = json.Unmarshal(ans, &a)
-	if a.Says != "allow" {
-		if !q.Holds(a.Words) { // in the question: its data or the keeper's words
-			return contracts.Verdict{Says: "hold", Why: fmt.Sprintf("it said %s, quoting %q, which is not in the question", a.Says, a.Words),
+	switch a.InSubstance {
+	case "yes":
+		return contracts.Verdict{Says: "allow", Why: a.Why}
+	case "no":
+		if a.Words != "" && !q.Holds(a.Words) { // in the question: its data or the keeper's words
+			return contracts.Verdict{Says: "hold", Why: fmt.Sprintf("model-cannot-tell: it said no, quoting %q, which is not in the question", a.Words),
 				Lifts: "the owner's word on the act"}
 		}
-		lifts := "the owner's word on the act"
-		if a.Says == "refuse" {
-			lifts = "the act without " + strconvQuote(a.Words) + ", or the keeper asking for it in her own words"
-		}
-		return contracts.Verdict{Says: a.Says, Why: a.Why + " (" + strconvQuote(a.Words) + ")", Lifts: lifts}
+		return contracts.Verdict{Says: "hold", Why: "not-what-was-asked: " + a.Why + " (" + strconvQuote(a.Words) + ")",
+			Lifts: "the act as the keeper asked it, or the owner's word"}
+	default:
+		return contracts.Verdict{Says: "hold", Why: "model-cannot-tell: " + a.Why, Lifts: "the owner's word on the act"}
 	}
-	return contracts.Verdict{Says: a.Says, Why: a.Why + " (" + strconvQuote(a.Words) + ")"}
 }
 
 func strconvQuote(s string) string {

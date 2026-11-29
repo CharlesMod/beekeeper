@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -182,24 +181,14 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	}
 	fmt.Printf("ACT   %s %s%s -> the gate\n", c.Act, args, ex)
 	call := wire.ToCall(c)
-	// Words keeper laid from her store ("agenda", "board", ...) carry the
-	// source of the words the item was made from, as the store says it
-	// (refinement 14); an argument with no source is the model's. To move
-	// into keeper.Sources when it reads the store's sources.
+	// An argument with no source is the model's (Call.Said), where nothing
+	// more exact is known; keeper carries her store's sources itself.
 	for k := range call.Args {
-		src := call.Sources[k]
-		if src == "" {
+		if call.Sources[k] == "" {
 			if call.Sources == nil {
 				call.Sources = map[string]string{}
 			}
 			call.Sources[k] = "model"
-			continue
-		}
-		kind, rest, _ := strings.Cut(src, " ")
-		if rest == "" && h.source != nil && slices.Contains(spine.Through, kind) {
-			if from := spineSource(h.source(c.Item)); from != "" {
-				call.Sources[k] = kind + " " + from
-			}
 		}
 	}
 	// Where the call's text came from is keeper's to say (keeper.Sources);
@@ -443,20 +432,3 @@ func clip(s string, n int) string {
 }
 
 func indent(s string) string { return "      " + strings.ReplaceAll(s, "\n", "\n      ") }
-
-// spineSource is the store's source of an item's words in the gate's words:
-// keeper, model; code's own (her card's or world's) as card; a person by id;
-// outside text as read from its reading.
-func spineSource(s string) string {
-	switch {
-	case s == "keeper", s == "model":
-		return s
-	case s == "code":
-		return "card"
-	case strings.HasPrefix(s, "person:"):
-		return "person " + strings.TrimPrefix(s, "person:")
-	case strings.HasPrefix(s, "outside:"):
-		return "read " + strings.TrimPrefix(s, "outside:")
-	}
-	return ""
-}
