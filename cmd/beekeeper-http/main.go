@@ -28,7 +28,10 @@ import (
 
 // held is an act held for the owner's word: the thread whose act it is,
 // and the reason the gate gave, which the owner's route shows.
-type held struct{ thread, why string }
+type held struct {
+	thread, why string
+	origins     []keeper.Origin // where each argument's words came from, outside words first
+}
 
 type thread struct {
 	mu sync.Mutex // one Say at a time
@@ -379,7 +382,7 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	r := h.s.gate.Act(ctx, c)
 	if r.Outcome == "held" && r.HeldAs != "" {
 		h.s.mu.Lock()
-		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy}
+		h.s.holds[r.HeldAs] = held{h.name, r.HeldWhy, keeper.Origins(c, "keeper")}
 		h.s.mu.Unlock()
 		fmt.Fprintf(os.Stderr, "[held] %s for thread %s, because %s: answer with POST /owner/holds {\"id\": %q, \"yes\": true, \"saw\": <its held_why>}\n", r.HeldAs, h.name, r.HeldWhy, r.HeldAs)
 	}
@@ -387,9 +390,12 @@ func (h holding) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 }
 
 // owner is the owner's route, the door "http:owner": GET lists the acts
-// held, each with its held_why; POST {"id", "yes", "saw"} answers one,
-// saw being the held_why she was shown (a yes is remembered only for that
-// very reason; without saw it runs once and is not remembered). It answers only on loopback, and only a JSON body, so a page
+// held, each with its held_why and where each argument's words came from
+// (origins: whose "yours", "the model's" or "outside", outside words
+// first); POST {"id", "yes", "saw"} answers one, saw being the held_why
+// she was shown (a yes is remembered only for that very reason; without
+// saw it runs once and is not remembered). It answers only on loopback,
+// and only a JSON body, so a page
 // in a browser cannot post to it without a preflight this door never
 // grants. This is the simplest thing that lets the owner answer, not a
 // design for trust: whoever can reach loopback is the owner here.
@@ -406,10 +412,10 @@ func (s *server) owner(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet:
-		out := map[string]map[string]string{}
+		out := map[string]any{}
 		s.mu.Lock()
 		for id, act := range s.gate.Waiting() {
-			out[id] = map[string]string{"act": act, "held_why": s.holds[id].why}
+			out[id] = map[string]any{"act": act, "held_why": s.holds[id].why, "origins": s.holds[id].origins}
 		}
 		s.mu.Unlock()
 		json.NewEncoder(w).Encode(out)

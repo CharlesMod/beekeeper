@@ -186,6 +186,22 @@ func (s *Sources) of(t string) string {
 	return "model"
 }
 
+// Result notes what a hand gave for c, named by c (readFrom), less c's own
+// arguments where the result repeats them: a receipt that names the path
+// it read did not read the path from the world, so the keeper's own path
+// stays hers.
+func (s *Sources) Result(c Call, body string) { s.Read(readFrom(c), resultText(c, body)) }
+
+// resultText is a hand's result less the call's own arguments it repeats.
+func resultText(c Call, body string) string {
+	for _, v := range c.Args {
+		if t := textOf(v); len(strings.TrimSpace(t)) >= 4 {
+			body = strings.ReplaceAll(body, t, "")
+		}
+	}
+	return body
+}
+
 // readFrom names what a hand read, from its call: the act and the first
 // path, folder or address it named.
 func readFrom(c Call) string {
@@ -225,7 +241,7 @@ func windowSources(w Window, speaker string, run int) *Sources {
 			if t.Cleared {
 				text = t.Stub
 			}
-			s.Read(readFrom(c), text)
+			s.Result(c, text)
 		}
 	}
 	return s

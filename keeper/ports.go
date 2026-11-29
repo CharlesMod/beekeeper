@@ -162,14 +162,19 @@ type Agenda interface {
 // Field is one field of a situation, most general first.
 type Field struct{ Name, Value string }
 
-// Recalled is one row of recall: a case, a told fact, or a pad note.
+// Recalled is one row of recall: a case, a told fact, a checked note, a
+// person's words or her own earlier reply from the record, or a pad note.
 type Recalled struct {
-	Kind      string // case, fact, note
+	Kind      string // case, fact, checked note, words, said, note
 	Text      string
 	Check     string // for a case: the rung that settled it
 	Result    string // for a case: backed or failed
 	Source    string // for a fact: person, dream, pad
-	Unchecked bool   // for a note: always true
+	Unchecked bool   // for a note or said: always true
+	// By and At are, for words and said, who said them (a person's name,
+	// when memory knows it) and when.
+	By string
+	At time.Time
 }
 
 // Memory is what keeper needs of memory (mushroomBody). keeper passes words

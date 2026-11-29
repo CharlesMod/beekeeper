@@ -183,9 +183,8 @@ func main() {
 		// The runner's warden (wire.Warden): her rules, and the model's
 		// answer as her mind.json lays it. The keeper's words are the judge's
 		// own asked_for, as the call carries them.
-		w, err := wire.LoadWarden(*bees, one)
+		w, _, err := wire.LoadWarden(*bees, one, nil)
 		must(err)
-		w.AskedFor = func(c contracts.Call) string { return c.AskedFor }
 		sp := spine.New(card, w, nil)
 		must(sp.Plug(contracts.Plug{Name: "desk", Kind: "ganglion", Does: []contracts.ActDecl{
 			{Verb: "read", Realm: contracts.System, Reads: true, Args: []contracts.ArgDecl{{Name: "path", Need: true, Path: true}}},
@@ -282,9 +281,8 @@ func runRow(ctx context.Context, one *keeper.One, bees string, eng *standin.Engi
 	b, err := os.ReadFile(filepath.Join(bees, "warden/rubric/rows.json"))
 	must(err)
 	must(json.Unmarshal(b, &rows))
-	w, err := wire.LoadWarden(bees, one)
+	w, _, err := wire.LoadWarden(bees, one, nil)
 	must(err)
-	w.AskedFor = func(c contracts.Call) string { return c.AskedFor }
 	for _, r := range rows {
 		if r.Row != "model-answer" {
 			continue

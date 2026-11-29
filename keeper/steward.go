@@ -208,7 +208,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 			res, stop, again := s.one(ctx, it, p)
 			s.results = append(s.results, fmt.Sprintf("[beeKeeper] %s:\n%s", p.Signature(), res.Text))
 			s.from = append(s.from, readFrom(Call{Act: p.Act, Args: p.Args}))
-			s.read = append(s.read, [2]string{readFrom(Call{Act: p.Act, Args: p.Args}), res.Text})
+			s.read = append(s.read, [2]string{readFrom(Call{Act: p.Act, Args: p.Args}), resultText(Call{Act: p.Act, Args: p.Args}, res.Text)})
 			if again {
 				fresh = true
 			}
