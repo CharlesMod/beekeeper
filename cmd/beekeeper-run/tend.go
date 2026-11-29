@@ -30,6 +30,9 @@ type tendLine struct {
 	answered sync.WaitGroup
 	pending  map[string]bool
 	holds    map[string]string // a held call's id -> its hold, for a proof or word tend brings back
+	// proved carries each receipt of a hold tend answered, for her run to
+	// take up where it waits; closed when tend's line ends.
+	proved chan contracts.Receipt
 }
 
 // up is her line as the spine reads it, less what tend hands the runner:
@@ -67,11 +70,16 @@ func (l *tendLine) up(ctx context.Context, sp *spine.Spine) io.Reader {
 				fmt.Printf("\nPROVED %s through tend -> %s %s\n", rc.Call.ID, rc.Outcome, rc.Said)
 				b, _ := json.Marshal(contracts.Message{Receipt: &rc})
 				l.Write(append(b, '\n'))
+				select {
+				case l.proved <- rc:
+				default:
+				}
 				continue
 			}
 			pw.Write(append(append([]byte{}, sc.Bytes()...), '\n'))
 		}
 		pw.Close()
+		close(l.proved)
 	}()
 	return pr
 }

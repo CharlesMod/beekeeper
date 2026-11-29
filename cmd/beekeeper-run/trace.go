@@ -469,4 +469,5 @@ func (e traced) Look(ctx context.Context, q engine.Look) (engine.Reply, error) {
 	fmt.Printf("LOOK  %d picture(s): %s\n", len(q.Pictures), clip(strings.ReplaceAll(q.Question, "\n", " "), 160))
 	return lk.Look(ctx, q)
 }
+
 var _ engine.Looker = traced{} // her eye looks through the trace

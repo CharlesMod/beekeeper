@@ -552,7 +552,7 @@ func run(c conf) (int, error) {
 		if err != nil {
 			return Fell, fmt.Errorf("tend's line: %w", err)
 		}
-		line := &tendLine{conn: conn}
+		line := &tendLine{conn: conn, proved: make(chan contracts.Receipt, 8)}
 		// Holds kept before a rest are provable again: tend names a hold by
 		// its call's id, and KeepHolds has already put them back in the spine.
 		if n := line.restore(sp.Waiting()); n > 0 {
@@ -1195,6 +1195,24 @@ func run(c conf) (int, error) {
 					return true
 				})
 			_ = os.Remove(turn)
+			if heldNow != "" && !c.Serve && tend != nil {
+				// Under tend the keeper's answer comes up her line: she waits
+				// for it (the event), takes its receipt, and works on.
+				fmt.Printf("== %s is held for the owner's word: she waits on tend's line for it\n", heldNow)
+				select {
+				case rc, ok := <-tend.proved:
+					if ok {
+						if _, err := (wire.Agenda{Store: store, Bee: bee.Name}).Receipt(wire.FromReceipt(rc)); err != nil {
+							fmt.Println("      the store:", err)
+						}
+						fmt.Printf("== %s answered through tend: %s; she works on\n", heldNow, rc.Outcome)
+						heldNow = ""
+						wakes++
+						continue
+					}
+				case <-ctx.Done():
+				}
+			}
 			if heldNow != "" && !c.Serve {
 				fmt.Printf("== %s is held for the owner's word, and nobody is here to give it: she waits\n", heldNow)
 				break
