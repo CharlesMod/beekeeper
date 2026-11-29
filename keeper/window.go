@@ -250,12 +250,16 @@ type Settings struct {
 	// order copied in pieces shorter than the run pass as the model's own.
 	// 0 is 32.
 	SourceRun int
+	// AskedForBytes bounds Call.AskedFor, all the keeper's own words of the
+	// task (Sources.Words): past it the first turn and the newest are kept
+	// and those between dropped, oldest first. 0 is no bound.
+	AskedForBytes int
 }
 
 // Defaults are first guesses, to be replaced by measurement.
 func Defaults() Settings {
 	return Settings{ReplyTokens: 768, High: 0.75, Low: 0.5, TailShare: 0.3, ClipBytes: 6000, PreviewBytes: 1600,
-		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12, SourceRun: 32}
+		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12, SourceRun: 32, AskedForBytes: 4000}
 }
 
 // Outline is a short picture of a window, for a person to read.

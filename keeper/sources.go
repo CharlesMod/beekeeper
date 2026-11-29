@@ -2,7 +2,9 @@ package keeper
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Sources is where the text in a window came from, kept as the window is
@@ -44,6 +46,69 @@ func (s *Sources) Said(by, words string) {
 	if strings.TrimSpace(words) != "" {
 		s.pieces = append(s.pieces, sourced{from: by, text: words, person: true})
 	}
+}
+
+// Words is everything by said so far, each turn in order, and nothing
+// anyone else said or a hand read: what goes on a call as Call.AskedFor
+// when by's door is the owner's. Past max bytes (0 is no bound) the first
+// turn and the newest are kept, and the turns between are dropped, oldest
+// first, with a line saying how many were left out. If the first and the
+// newest alone are too long, the first is cut to half of max and the newest
+// to what is left, each keeping its beginning.
+func (s *Sources) Words(by string, max int) string {
+	var turns []string
+	for _, p := range s.pieces {
+		if p.person && p.from == by {
+			turns = append(turns, strings.TrimSpace(p.text))
+		}
+	}
+	all := strings.Join(turns, "\n\n")
+	if max <= 0 || len(all) <= max || len(turns) == 0 {
+		return all
+	}
+	first, rest := turns[0], turns[1:]
+	gap := func(n int) string {
+		return fmt.Sprintf("\n\n[beeKeeper] %d of the keeper's turns between are left out.\n\n", n)
+	}
+	dropped := 0
+	for len(rest) > 1 && len(first)+len(gap(dropped+1))+len(strings.Join(rest, "\n\n")) > max {
+		rest, dropped = rest[1:], dropped+1
+	}
+	tail := strings.Join(rest, "\n\n")
+	sep := "\n\n"
+	if dropped > 0 {
+		sep = gap(dropped)
+	}
+	if len(rest) == 0 {
+		sep = ""
+	}
+	if room := max - len(first) - len(sep); room < len(tail) {
+		// the newest turn alone does not fit beside the first: the first is
+		// cut to make room, but never below half of max
+		if keep := max / 2; len(first) > keep {
+			first = clipRunes(first, keep)
+		}
+		if dropped > 0 {
+			sep = "\n\n[...]\n\n" // the count's line does not fit
+		}
+		room = max - len(first) - len(sep)
+		if room < 0 {
+			room = 0
+		}
+		tail = clipRunes(tail, room)
+	}
+	return first + sep + tail
+}
+
+// clipRunes is t cut to at most n bytes, on a rune's edge.
+func clipRunes(t string, n int) string {
+	if len(t) <= n {
+		return t
+	}
+	for n > 0 && !utf8.RuneStart(t[n]) {
+		n--
+	}
+	return t[:n]
 }
 
 // Reset forgets what was laid: a new window.

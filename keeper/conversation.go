@@ -59,7 +59,6 @@ type Conversation struct {
 	pending []string         // what the next bottom band must say
 	loop    bool             // loop control's last step came: compact now
 	src     *Sources         // where the text this thread has laid came from, kept for the thread's life
-	words   string           // the person's words of this turn: what the task's acts are asked for
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
@@ -135,7 +134,6 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 	if c.Memory != nil {
 		_ = c.Memory.Heard(words)
 	}
-	c.words = words
 	if c.src != nil {
 		sp := c.Speaker
 		if sp == "" {
@@ -303,7 +301,9 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 	call := Call{ID: fmt.Sprintf("%s-%d", c.Name, t.Seq), Act: p.Act, Realm: act.Realm, Args: p.Args, Why: "the person's request",
 		Asked: c.Door, Sources: c.src.Of(p.Args)}
 	if c.Owner != nil && c.Door != "" && c.Owner(c.Door) {
-		call.AskedFor = c.words
+		// all of her own words in the thread so far, each turn in order:
+		// a later turn ("and the cake one too") is as much what she asked
+		call.AskedFor = c.src.Words(speaker, c.Settings.AskedForBytes)
 	}
 	r := c.Hands.Act(ctx, call)
 	if r.Refusal != nil {
