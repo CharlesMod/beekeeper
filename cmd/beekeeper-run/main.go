@@ -517,6 +517,15 @@ func run(c conf) (code int, err error) {
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
+		// A body that keeps a folder of hers (ganglia's -keep): what she
+		// reads back from it is her own words.
+		for i, a := range argv {
+			if k, ok := strings.CutPrefix(a, "-keep="); ok {
+				sp.Own(k)
+			} else if a == "-keep" && i+1 < len(argv) {
+				sp.Own(argv[i+1])
+			}
+		}
 		p := &proc{name: name, cmd: cmd, in: in}
 		procs = append(procs, p)
 		br := bufio.NewReader(out)

@@ -165,6 +165,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			} else {
 				cv.Tell("[beeKeeper] What her senses show now (the board's picture, computed now from the world):\n- " + pic)
 			}
+			for _, l := range strings.Split(pic, "\n- ") {
+				fmt.Printf("      SEES  %s\n", nonEmptyLine(l, "nothing"))
+			}
 		}
 		windowOnce = true // -window: the window of each turn's first call
 		held := ""        // her newest sentence, spoken when the next comes or the turn ends
@@ -367,4 +370,11 @@ func whole(card *spine.Card, name string) bool {
 		return true
 	}
 	return false
+}
+
+func nonEmptyLine(s, none string) string {
+	if strings.TrimSpace(s) == "" {
+		return none
+	}
+	return s
 }

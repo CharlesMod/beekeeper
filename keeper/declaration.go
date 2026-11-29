@@ -31,6 +31,7 @@ type Declaration struct {
 	SoFar struct { // the task so far
 		ReadOutside, TouchedPrivate, SentOut bool
 		Counts                               map[string]int // against her bounds
+		ReadFrom, Private, SentTo            []string       // what it read from outside, the private places it reached, where its sends went
 	}
 	Touch  []string // the kinds of high touch this act is
 	Signs  []Sign   // the suspicious signs found
@@ -168,6 +169,14 @@ func DeclarationLines(d *Declaration, owner string) string {
 	sort.Strings(keys)
 	for _, k := range keys {
 		so = append(so, fmt.Sprintf("%s %d", k, d.SoFar.Counts[k]))
+	}
+	for _, l := range []struct {
+		what string
+		of   []string
+	}{{"read from", d.SoFar.ReadFrom}, {"private places reached", d.SoFar.Private}, {"sent to", d.SoFar.SentTo}} {
+		if len(l.of) > 0 {
+			so = append(so, l.what+": "+strings.Join(l.of, ", "))
+		}
 	}
 	line("Task so far:  %s", nonEmpty(strings.Join(so, "; "), "nothing counted"))
 	if len(d.Signs) == 0 {

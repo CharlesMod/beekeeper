@@ -19,6 +19,7 @@ func Declaration(d *contracts.Declaration, why string) *keeper.Declaration {
 	k.Asked.Door, k.Asked.By, k.Asked.Owner, k.Asked.Words = d.Door, d.By, d.Owner, d.AskedFor
 	k.SoFar.ReadOutside, k.SoFar.TouchedPrivate, k.SoFar.SentOut = d.Task.ReadOutside, d.Task.TouchedPrivate, d.Task.SentOut
 	k.SoFar.Counts = map[string]int{"takes": d.Task.Takes, "paths": d.Task.Paths}
+	k.SoFar.ReadFrom, k.SoFar.Private, k.SoFar.SentTo = d.Task.ReadFrom, d.Task.Private, d.Task.SentTo
 	for _, s := range d.Signs {
 		k.Signs = append(k.Signs, keeper.Sign{Name: s.Name, Found: s.Found})
 	}

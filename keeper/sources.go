@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -254,11 +255,12 @@ func (s *Sources) of(t string) string {
 	}
 	t = strings.TrimSpace(t)
 	found := func(p sourced) bool {
+		if len(t) <= run {
+			// A short text is found as whole words, so "me" is not in "retirement".
+			return wordsIn(p.text, t)
+		}
 		if strings.Contains(p.text, t) {
 			return true
-		}
-		if len(t) <= run {
-			return false
 		}
 		for i := 0; i+run <= len(t); i += run / 2 {
 			if strings.Contains(p.text, t[i:i+run]) {
@@ -349,4 +351,25 @@ func windowSources(w Window, speaker string, run int) *Sources {
 		}
 	}
 	return s
+}
+
+// wordsIn says t stands in text with no letter or digit against either end.
+func wordsIn(text, t string) bool {
+	if t == "" {
+		return false
+	}
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	for i := 0; ; {
+		j := strings.Index(text[i:], t)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		before, _ := utf8.DecodeLastRuneInString(text[:at])
+		after, _ := utf8.DecodeRuneInString(text[at+len(t):])
+		if (at == 0 || !word(before)) && (at+len(t) == len(text) || !word(after)) {
+			return true
+		}
+		i = at + 1
+	}
 }

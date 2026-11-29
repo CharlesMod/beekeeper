@@ -31,10 +31,10 @@ func Origins(c Call, owner string) []Origin {
 			from = Unknown // a source not given is never clean
 		}
 		whose := "outside"
-		switch from {
-		case owner:
+		switch {
+		case from == owner, throughOwn(from, owner):
 			whose = "yours"
-		case "model":
+		case from == "model":
 			whose = "the model's"
 		}
 		t, ok := v.(string)
@@ -87,4 +87,11 @@ func clipLong(t string) string {
 		return t
 	}
 	return clipRunes(t, 1500) + fmt.Sprintf(" ... (%d bytes more)", len(t)-1500)
+}
+
+// throughOwn says the text is her own words laid back from her own store
+// (Through: "board keeper", "agenda keeper", "order keeper"): still hers.
+func throughOwn(from, owner string) bool {
+	label, carried, ok := strings.Cut(from, " ")
+	return ok && carried == owner && (label == "board" || label == "agenda" || label == "order" || label == "record")
 }
