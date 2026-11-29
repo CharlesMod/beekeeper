@@ -140,7 +140,10 @@ type Recalled struct {
 // Memory is what keeper needs of memory (mushroomBody). keeper passes words
 // on; memory decides what is kept.
 type Memory interface {
-	Recall(situation []Field) []Recalled
+	// Recall asks for the rows that fit a situation; objective, if not "",
+	// is the goal store's id for what the rows are for, so a later verdict
+	// can score the cases offered.
+	Recall(situation []Field, objective string) []Recalled
 	// Note puts a pad note, unchecked.
 	Note(text string, situation []Field) (string, error)
 	// Heard passes on a person's words, word for word, as an event.

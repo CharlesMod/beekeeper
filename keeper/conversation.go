@@ -123,7 +123,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 	if c.Memory != nil {
 		_ = c.Memory.Heard(words)
 	}
-	budget := BudgetFor(c.Mind.Engine.Share().Context, c.Settings)
+	budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
 	probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
 	if c.Mind.Meter.Tokens(probe, c.tools) > budget.High {
 		if err := c.compact(ctx, budget, out); err != nil {
@@ -149,10 +149,13 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			}
 			return sent.String(), err
 		}
-		rel.flush()
 		ans := Read(rep, c.acts)
+		if !ans.Stopped {
+			rel.flush()
+		}
 		if ans.Stopped {
-			rel.settle(worked, tried, true)
+			// The person said stop: what was not yet sent is not sent.
+			rel.drop()
 			text := strings.TrimSpace(sent.String())
 			out("fact", "[beeKeeper] stopped on the person's word")
 			c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: text + " [beeKeeper: stopped by the person here]"})
@@ -198,7 +201,7 @@ func (c *Conversation) add(t Turn) error {
 func (c *Conversation) bottom() string {
 	var parts []string
 	if c.Memory != nil {
-		if r := recallLines(c.Memory.Recall(c.Situation)); r != "" {
+		if r := recallLines(c.Memory.Recall(c.Situation, "")); r != "" {
 			parts = append(parts, r)
 		}
 	}
@@ -411,7 +414,7 @@ type releaser struct {
 
 type heldLine struct {
 	text string
-	act  string // the act it claims; "" for a line held only to keep order
+	acts []string // the acts any of which would back its claim; none for a line held only to keep order
 }
 
 var sentenceEnd = regexp.MustCompile(`[.!?](\s+|$)|\n`)
@@ -430,6 +433,9 @@ func (r *releaser) feed(s string) {
 	}
 }
 
+// drop forgets what is held and unfinished: a stopped reply sends no more.
+func (r *releaser) drop() { r.buf.Reset(); r.held = nil }
+
 func (r *releaser) flush() {
 	if s := r.buf.String(); s != "" {
 		r.buf.Reset()
@@ -438,23 +444,39 @@ func (r *releaser) flush() {
 }
 
 func (r *releaser) line(s string) {
-	if act := r.claims(s); act != "" || len(r.held) > 0 {
-		r.held = append(r.held, heldLine{text: s, act: act})
+	if acts := r.claims(s); len(acts) > 0 || len(r.held) > 0 {
+		r.held = append(r.held, heldLine{text: s, acts: acts})
 		return
 	}
 	r.out(s)
 }
 
-func (r *releaser) claims(s string) string {
+var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me|us)\b`)
+
+// claims lists the acts whose claim words the sentence says, in the first
+// person: any one of them, done, backs it.
+func (r *releaser) claims(s string) []string {
 	low := strings.ToLower(s)
+	var out []string
+	if !firstPerson.MatchString(s) {
+		return nil
+	}
 	for _, a := range r.acts {
 		for _, w := range a.Claims {
 			if regexp.MustCompile(`\b` + regexp.QuoteMeta(strings.ToLower(w)) + `\b`).MatchString(low) {
-				return a.Name
+				out = append(out, a.Name)
+				break
 			}
 		}
 	}
-	return ""
+	return out
+}
+
+// mark puts the harness's mark at the end of a sentence, before its
+// trailing space.
+func mark(s, m string) string {
+	t := strings.TrimRight(s, " \t\n")
+	return t + " [beeKeeper: " + m + "]" + s[len(t):]
 }
 
 // settle releases held lines whose act has its receipt. At the end of a
@@ -462,16 +484,24 @@ func (r *releaser) claims(s string) string {
 func (r *releaser) settle(worked map[string]bool, tried map[string]string, end bool) {
 	for len(r.held) > 0 {
 		h := r.held[0]
-		if h.act != "" && !worked[h.act] {
-			if o, ok := tried[h.act]; ok {
-				r.out(h.text + fmt.Sprintf(" [beeKeeper: not so: %s came back %s]", h.act, o))
-			} else if end {
-				r.out(h.text + fmt.Sprintf(" [beeKeeper: not so: no %s was done]", h.act))
-			} else {
-				return
+		backed, came := len(h.acts) == 0, ""
+		for _, a := range h.acts {
+			if worked[a] {
+				backed = true
 			}
-		} else {
+			if o, ok := tried[a]; ok {
+				came = a + " came back " + o
+			}
+		}
+		switch {
+		case backed:
 			r.out(h.text)
+		case came != "":
+			r.out(mark(h.text, "not so: "+came))
+		case end:
+			r.out(mark(h.text, "not so: no "+strings.Join(h.acts, " or ")+" was done"))
+		default:
+			return
 		}
 		r.held = r.held[1:]
 	}

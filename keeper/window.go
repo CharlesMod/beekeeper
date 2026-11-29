@@ -114,20 +114,27 @@ func (m *Meter) Learn(msgs []engine.Message, tools []engine.Tool, read int) {
 type Budget struct {
 	Context int // tokens per slot given by the engine
 	Reply   int // kept back for the answer
+	Fixed   int // the top band and the tools, which never move
 	High    int // the high-water mark: the start of the window moves past it
 	Low     int // the low mark it moves back to
 	Tail    int // the recent turns kept word for word
 }
 
 // BudgetFor works out the marks from the share given, never from a model's
-// advertised length.
-func BudgetFor(given int, s Settings) Budget {
-	room := given - s.ReplyTokens
+// advertised length. fixed is the top band and the tools: what never moves
+// is not room to move. The marks are on the whole window.
+func BudgetFor(given, fixed int, s Settings) Budget {
+	room := given - s.ReplyTokens - fixed
 	if room < 0 {
 		room = 0
 	}
-	return Budget{Context: given, Reply: s.ReplyTokens, High: int(float64(room) * s.High),
-		Low: int(float64(room) * s.Low), Tail: int(float64(room) * s.TailShare)}
+	return Budget{Context: given, Reply: s.ReplyTokens, Fixed: fixed, High: fixed + int(float64(room)*s.High),
+		Low: fixed + int(float64(room)*s.Low), Tail: int(float64(room) * s.TailShare)}
+}
+
+// Fixed is the window's part that never moves: the top band and the tools.
+func (w *Window) Fixed(m *Meter, tools []engine.Tool) int {
+	return m.Tokens([]engine.Message{{Role: "system", Content: w.Top}}, tools)
 }
 
 // tailStart is the index of the first turn of the recent tail: the newest

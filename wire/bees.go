@@ -158,9 +158,13 @@ func situation(f []keeper.Field) mb.Situation {
 	return s
 }
 
-func (m Memory) Recall(f []keeper.Field) []keeper.Recalled {
+func (m Memory) Recall(f []keeper.Field, objective string) []keeper.Recalled {
 	var out []keeper.Recalled
-	for _, it := range m.Mem.Recall(situation(f)) {
+	items := m.Mem.Recall(situation(f))
+	if objective != "" {
+		items = m.Mem.RecallFor(objective, situation(f))
+	}
+	for _, it := range items {
 		out = append(out, keeper.Recalled{Kind: string(it.Kind), Text: it.Text, Check: string(it.Check),
 			Result: string(it.Result), Source: it.Source, Unchecked: it.Unchecked})
 	}
@@ -180,7 +184,7 @@ func (m Memory) Heard(words string) error {
 // claims are the words that, said to a person, claim a hand's act was done.
 var claims = map[string][]string{
 	"write": {"wrote", "written", "saved", "created the file"},
-	"edit":  {"edited", "changed the file", "replaced", "updated the file"},
+	"edit":  {"edited", "saved", "changed the file", "replaced", "updated the file", "added"},
 	"run":   {"ran", "executed"},
 }
 

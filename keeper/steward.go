@@ -139,7 +139,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		}
 		s.lay(w, it, board, feedback)
 		feedback = nil
-		budget := BudgetFor(s.Mind.Engine.Share().Context, s.Settings)
+		budget := BudgetFor(s.Mind.Engine.Share().Context, w.Fixed(&s.Mind.Meter, s.tools), s.Settings)
 		if s.Mind.Meter.Tokens(w.Messages(), s.tools) > budget.High {
 			n := w.clearOld(&s.Mind.Meter, budget.Tail)
 			s.say("window past its high mark: %d old results cleared to one-line stubs", n)
@@ -220,7 +220,7 @@ func (s *Steward) cleanWindow(it Item) *Window {
 	mid := fmt.Sprintf("[beeKeeper] The item you hold: %s (%s, %s).", it.Says, it.ID, it.Tier)
 	if s.Memory != nil {
 		sit := append(append([]Field{}, s.Situation...), Field{"objective", it.Goal})
-		if r := recallLines(s.Memory.Recall(sit)); r != "" {
+		if r := recallLines(s.Memory.Recall(sit, it.Goal)); r != "" {
 			mid += "\n" + r
 		}
 	}

@@ -1,0 +1,232 @@
+// Command conversation shows beeKeeper's conversation role against the
+// scripted stand-in engine: several turns, a tool call through the spine's
+// gate to a real starter-kit hand, a claim held for its receipt, a false
+// claim marked, a reply stopped part-way, enough turns to force a
+// compaction (the window printed in outline before and after), then a
+// restart, and the thread carries on. Run it and read it:
+//
+//	go run ./examples/conversation
+//
+// It asserts nothing.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
+	"github.com/CharlesMod/bees/anatomy/spine"
+
+	"github.com/CharlesMod/beekeeper/engine"
+	"github.com/CharlesMod/beekeeper/keeper"
+	standin "github.com/CharlesMod/beekeeper/standin/engine"
+	"github.com/CharlesMod/beekeeper/wire"
+)
+
+func must(err error) {
+	if err != nil {
+		fmt.Println("error:", err)
+		os.Exit(1)
+	}
+}
+
+var (
+	dir, work string
+	calls     []keeper.CallReport
+	reports   []string // this turn's call numbers, printed after it
+)
+
+func j(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+// summary answers a compaction request, on the same prefix, with the shape.
+func summary(q engine.Request) (standin.Step, bool) {
+	last := q.Messages[len(q.Messages)-1].Content
+	if !strings.HasPrefix(last, "[beeKeeper: compaction]") {
+		return standin.Step{}, false
+	}
+	return standin.Step{Say: j(keeper.Summary{
+		Intent:    "Ada keeps garden notes in notes.txt and wants them kept up to date.",
+		Decisions: "Herbs are watered on Fridays (Ada's word); the line was added to notes.txt.",
+		Tried:     "A long story about the garden was started and stopped by Ada: she did not want it.",
+		Open:      "Whether the build passes: the log was read, and nobody has run the tests.",
+		Person:    "Short answers."})}, true
+}
+
+func open(eng engine.Engine, mem *mb.Memory) *keeper.Conversation {
+	card, err := spine.ParseCard([]byte(`{"bee": "chat", "strictness": "held",
+		"acts": [{"verb": "read"}, {"verb": "write"}, {"verb": "edit"}, {"verb": "run"}]}`))
+	must(err)
+	sp := spine.New(card, nil, nil)
+	must(wire.PlugHands(sp, filepath.Join(dir, "keep"), work))
+	mind := &keeper.Mind{Engine: eng,
+		OnCall: func(r keeper.CallReport) { calls = append(calls, r); reports = append(reports, r.String()) },
+		OnAway: func(a *engine.Away) { fmt.Println("       [fact]", a.Error()) }}
+	s := keeper.Defaults()
+	s.ReplyTokens, s.ClipBytes, s.PreviewBytes, s.Low, s.TailShare = 512, 1500, 700, 0.5, 0.25
+	c := &keeper.Conversation{Mind: mind, Hands: wire.Gate{Spine: sp}, Memory: wire.Memory{Mem: mem},
+		Acts: wire.SystemActs(), Settings: s, Name: "ada",
+		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "person", Value: "ada"}}}
+	must(c.Open(filepath.Join(dir, "thread")))
+	return c
+}
+
+// turn is one person's turn; stopAfter > 0 stops the reply on the
+// person's word that long after it starts. If the turn compacts the window,
+// the window is printed in outline before and after.
+func turn(c *keeper.Conversation, words string, stopAfter time.Duration) {
+	fmt.Printf("\nperson> %s\n", words)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if stopAfter > 0 {
+		time.AfterFunc(stopAfter, func() { fmt.Print(" <the person says stop>"); cancel() })
+	}
+	before := c.Outline()
+	compacted := false
+	reports = nil
+	open := false
+	_, err := c.Say(ctx, words, func(kind, text string) {
+		if kind == "text" {
+			if !open {
+				fmt.Print("   bee> ")
+				open = true
+			}
+			fmt.Print(text)
+			return
+		}
+		if strings.Contains(text, "compaction:") {
+			compacted = true
+		}
+		if open {
+			fmt.Println()
+			open = false
+		}
+		fmt.Printf("   %s\n", text)
+	})
+	if open {
+		fmt.Println()
+	}
+	must(err)
+	for _, r := range reports {
+		fmt.Println("      ", r)
+	}
+	if compacted {
+		fmt.Println("\n=== this turn compacted the window. Before, in outline ===")
+		fmt.Print(before)
+		fmt.Println("=== after, in outline ===")
+		fmt.Print(c.Outline())
+	}
+}
+
+func main() {
+	var err error
+	dir, err = os.MkdirTemp("", "beekeeper-conversation-")
+	must(err)
+	work = filepath.Join(dir, "garden")
+	must(os.MkdirAll(work, 0o755))
+	notes := filepath.Join(work, "notes.txt")
+	must(os.WriteFile(notes, []byte("tomatoes: water daily\nroses: water twice a week\n"), 0o644))
+	var log strings.Builder
+	for i := 1; i <= 120; i++ {
+		fmt.Fprintf(&log, "step %03d: compiling module garden/bed%02d ... ok\n", i, i%9)
+		if i == 77 {
+			log.WriteString("garden/bed05/water.go:41: error: undefined: rainfall\n")
+		}
+	}
+	log.WriteString("build: 1 error\n")
+	buildLog := filepath.Join(work, "build.log")
+	must(os.WriteFile(buildLog, []byte(log.String()), 0o644))
+
+	// Memory, with one fact the person told on an earlier day.
+	mem, err := mb.Open(filepath.Join(dir, "memory"), mb.Options{})
+	must(err)
+	ev, err := mem.Record(mb.ByPerson, "said", "I'm Ada, and I like short answers")
+	must(err)
+	_, err = mem.Tell("the person is Ada; she likes short answers", nil, &mb.Pointer{Event: ev, Words: "I like short answers"})
+	must(err)
+
+	eng := standin.New(2500,
+		// 1: a plain answer
+		standin.Step{Say: "Hello Ada. I can read and change the garden notes for you."},
+		// 2: a tool call, then the answer after its result
+		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": notes})}}},
+		standin.Step{Say: "It says tomatoes are watered daily and roses twice a week."},
+		// 3: a claim said with its act: held until the receipt
+		standin.Step{Say: "I've saved the line to notes.txt. ", Calls: []standin.Call{{Name: "edit",
+			Args: j(map[string]string{"path": notes, "old": "roses: water twice a week\n", "new": "roses: water twice a week\nherbs: water on Friday\n"})}}},
+		standin.Step{Say: "Herbs are now on Fridays."},
+		// 4: a large result, clipped where it enters
+		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]any{"file_path": buildLog})}}},
+		standin.Step{Say: "The build has one error: rainfall is undefined in garden/bed05/water.go, line 41."},
+		// 5: a reply stopped part-way
+		standin.Step{Say: "Once upon a time, in a garden by a slow river, there lived a gardener who kept a notebook. " +
+			"In it she wrote every bed she ever planted, and every rain that ever fell on them. " +
+			"One spring the river rose, and the lowest beds went under for a week. " +
+			"When the water went down, the tomatoes were gone, but the herbs on the bank were thriving. " +
+			"She wrote that down too, and moved the tomatoes up the hill the next year, where they grew taller than she was. " +
+			"And so every page of the notebook became a map of what the garden had taught her."},
+		// 6: a false claim, with no act: marked
+		standin.Step{Say: "Yes. I ran the tests and they all passed."},
+		// 7, 8: more turns, to fill the window
+		standin.Step{Say: "Roses like a deep soak twice a week rather than a little every day; the roots go down after the water. Mulch keeps the soil from drying between soaks, and morning watering keeps the leaves dry by night. " +
+			"In a dry spell, give them more, but still deep and seldom. A rose in a pot dries faster than one in a bed, so check the pot with a finger: dry two knuckles down means water. " +
+			"Yellow leaves with green veins can mean too much water, not too little. And water the soil, not the flowers: wet petals brown and wet leaves take black spot."},
+		standin.Step{Say: "Tomatoes want steady water: an uneven week splits the fruit. Daily in the heat, every other day when it is cool, always at the root and never on the leaves."},
+		standin.Step{Say: "Herbs mostly like it dry: rosemary and thyme least of all, basil and parsley a little more. Friday suits them."},
+	)
+	eng.Pace = 2 * time.Millisecond
+	eng.Aside = summary
+	share, err := eng.Attach(context.Background(), engine.Profile{Name: "chat", Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 2048})
+	must(err)
+	fmt.Printf("=== attach: asked %d tokens a slot, given %d; the window is sized from %d\n", share.Asked, share.Context, share.Context)
+
+	c := open(eng, mem)
+	turn(c, "Hello!", 0)
+	turn(c, "What's in notes.txt?", 0)
+	turn(c, "Add that herbs are watered on Friday.", 0)
+	turn(c, "Read the build log, please.", 0)
+	turn(c, "Tell me a story about the garden.", 60*time.Millisecond)
+	turn(c, "Did you run the tests?", 0)
+	turn(c, "How should I water the roses?", 0)
+	turn(c, "And the tomatoes?", 0)
+	turn(c, "And the herbs?", 0)
+	must(c.Close())
+
+	fmt.Println("\n=== restart: a new process would open the same thread ===")
+	eng2 := standin.New(2500, standin.Step{Say: "We were on watering: tomatoes daily, roses twice a week, herbs on Friday. The build still has one error."})
+	eng2.Aside = summary
+	_, _ = eng2.Attach(context.Background(), engine.Profile{Name: "chat", Slots: 1, CtxMax: 32768})
+	var first engine.Request
+	eng2.Seen = func(q engine.Request) {
+		if first.Messages == nil {
+			first = q
+		}
+	}
+	c2 := open(eng2, mem)
+	turn(c2, "Where were we?", 0)
+	fmt.Println("\n=== the window after the restart, in outline ===")
+	fmt.Print(c2.Outline())
+	fmt.Println("\n=== its middle band, as laid ===")
+	sys := first.Messages[0].Content
+	if i := strings.Index(sys, "[beeKeeper] Earlier in this thread"); i >= 0 {
+		fmt.Println("    " + strings.ReplaceAll(sys[i:], "\n", "\n    "))
+	}
+	must(c2.Close())
+	must(mem.Close())
+
+	got, _ := os.ReadFile(notes)
+	fmt.Printf("\n=== notes.txt now ===\n%s", got)
+	fmt.Println("\n=== every call's numbers ===")
+	tr, tc := 0, 0
+	for _, r := range calls {
+		fmt.Printf("    %-12s step %d: read %4d, cached %4d, made %3d, %s\n", r.Role, r.Step, r.Numbers.Prompt, r.Numbers.Cached, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond))
+		tr += r.Numbers.Prompt
+		tc += r.Numbers.Cached
+	}
+	fmt.Printf("    in all: read %d tokens, %d of them (%d%%) from the cache\n", tr, tc, 100*tc/max(tr, 1))
+	fmt.Println("records:", dir)
+}
