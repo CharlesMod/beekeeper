@@ -3,6 +3,7 @@ package keeper
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -146,6 +147,9 @@ func Through(label, carried string) string {
 // another); her own reply, a pad note or a checked note, the model's; a
 // case, none (code's record of what she did, read by the task's order).
 func RecallFrom(r Recalled) string {
+	if r.Origin != "" {
+		return FromOrigin(r.Origin)
+	}
 	switch r.Kind {
 	case "said", "note", "checked note":
 		return "model"
@@ -160,6 +164,41 @@ func RecallFrom(r Recalled) string {
 		}
 	}
 	return ""
+}
+
+// KeeperIDs are the ids by which memory names the keeper among people
+// ("person:keeper"); her words read as "keeper". Kept as data, so a
+// household with its own ids can add to it.
+var KeeperIDs = []string{"keeper"}
+
+// FromOrigin is memory's origin ("person:<id>", "read:<what>", "fetch:<url>",
+// "model", "code", "unknown") in the spine's words for a source: "keeper"
+// for one of KeeperIDs, "person <id>" for anyone else, "read <what>" and
+// "fetch <url>" for text a hand read or fetched, "model" for her own. A
+// case's "code" carries none, so the gate reads it by the task's order;
+// "unknown" is Unknown.
+func FromOrigin(o string) string {
+	kind, rest, _ := strings.Cut(o, ":")
+	switch kind {
+	case "person":
+		if rest == "" {
+			return "person"
+		}
+		if slices.Contains(KeeperIDs, rest) {
+			return "keeper"
+		}
+		return "person " + rest
+	case "read", "fetch":
+		if rest == "" {
+			return kind
+		}
+		return kind + " " + rest
+	case "model":
+		return "model"
+	case "code":
+		return ""
+	}
+	return Unknown
 }
 
 // Unknown is the source of an argument whose source cannot be told. It is

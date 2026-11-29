@@ -49,8 +49,16 @@ The old Hive's window-building, mapped (`reference/`, the hive repository's `ori
 - done: standing lines said once as they change (`Conversation.Standing`; the doors give a thread's waiting holds) (old: `standing.go`).
 - done: a goal settled by a judge in place of a check (`Steward.Judges`).
 - done: a shared websocket with `wss://` (`kit/ws`), for the Discord door.
-- next: standing lines from the house (timers, tasks in the air, undo), when the runner hands them over.
-- later: a cold call told to the person with its predicted wait, from the prompt's length (old: `seat.go`); it needs the engine's read speed as a fact.
+- done: standing lines from the house: the keeper side is `Conversation.Standing`, which takes any host's lines. The runner hands the house's timers, tasks in the air and undo to it (asked of the runner).
+- done: a claim held for its receipt (the releaser), the filler's edge (`keeper.thinking`, said once a turn as her mind is asked, for a reflex to fill a silence), and the wake phrase taken off a spoken turn (`Conversation.Wake`, `StripWake`) (held ask K1).
+- done: an act's argument kinds read from its declaration (number, list, yes or no; `wire`'s mapping to `Param.Kind`) (K2).
+- done: memory's `origin` carried (`Recalled.Origin`, `FromOrigin`): the keeper's id is "keeper", "person:<id>" another person, "read:"/"fetch:" what a hand read or fetched, "model" hers, a case's "code" read by the task's order (K3).
+- done: a brief through the keeper's door (`-order FILE.json`, the runner's) (K4).
+- done: a goal settled by her eye or her reader in place of a check (K5).
+- done: only the verbs her card names offered (`OnlyVerbs`; the doors use it, the runner asked to) (K6).
+- done: `examples/one` lays her rubric cases whole (realm, undo, reads, the asking door), asks her model on every case, tallies it against `model_wants`, and says an answer off her shape as that (K7).
+- later (owed by centralComplex): an objective held out of the mind's sight. The board the store renders for her mind would leave it out, so the writer's mind cannot write to the reader's test (K4, writer-5's ask).
+- later (task 3 engine, owed by easyEngine): a cold call told to the person with its predicted wait, from the prompt's length (old: `seat.go`); it needs the engine's read speed as a fact.
 - not ours: recall scoring (rarity, age, folding duplicates) is mushroomBody's; reflexes on readings are the spine's.
 
 ## What is here
@@ -309,6 +317,12 @@ Each is a choice the page did not make, and the owner's to overrule.
 51. **`examples/steward` ends on its last event.** A spent stand-in script is the mind away with nothing coming (`script-spent`), and the steward hands its item back. Its loop was the watering held for a fingerprint (choice 49): the item stayed owed and the script ran out.
 52. **A cut is told apart** (the old Hive's room and guard cuts). When the reply was capped to the room left in the window (fewer tokens than a reply's budget) and it stopped at that cap, the fact says it "ran out of room in the window", with the tokens left. Otherwise it "reached its token cap".
 53. **Standing lines are said once as they change** (`Conversation.Standing`). A host gives what stands now: a hold waiting for her word, a timer, a task in the air. The lines are laid in the bottom band only in a turn where they differ from what was last laid, and "nothing stands now" is said once when they clear. The HTTP and Discord doors give a thread's waiting holds. `examples/conversation` shows a tea timer laid once and its clearing laid once.
+54. **Held asks of task 11.**
+    - A spoken door's wake phrase is taken off the person's words before they are laid or remembered (`Conversation.Wake`).
+    - The conversation says `thinking` once a turn as her mind is asked. The doors say it to the spine as `keeper.thinking`, so a reflex can fill a silence with her card's `quick.fillers`; the watchdog for the silence is the reflex's.
+    - `Recalled.Origin` takes memory's origin of a row's words, read by `FromOrigin` into the spine's words (`KeeperIDs` names the keeper).
+    - `OnlyVerbs` keeps to the acts her card names; the doors offer no more.
+    - `examples/one` runs her rubric row case by case as the gate would see it.
 
 ## Left out, and why it might matter
 

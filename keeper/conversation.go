@@ -23,7 +23,8 @@ How the work goes:
 
 // Out is where a conversation sends what the person should see, as it is
 // made: kind "text" is the reply's words, released a sentence at a time;
-// "fact" is the harness's own word to the person (the mind is away, a
+// "thinking", with the thread's name, is said once a turn as her mind is
+// first asked; "fact" is the harness's own word to the person (the mind is away, a
 // compaction ran); "act" is an act done and its outcome; "acting", with
 // the act's name, is said once in a turn when her mind's first move is an
 // act and no words, before the act runs.
@@ -60,6 +61,10 @@ type Conversation struct {
 	// lines): said once as they change, not again while the window holds
 	// them.
 	Standing func() []string
+	// Wake are the phrases that wake her through a spoken door ("hey
+	// hive", "hey rocky"): taken off the start of the person's words, so
+	// the trigger is not laid as part of what they asked.
+	Wake []string
 
 	th       *Thread
 	w        Window
@@ -167,6 +172,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 	if out == nil {
 		out = func(string, string) {}
 	}
+	words = StripWake(words, c.Wake)
 	if c.Memory != nil {
 		_ = c.Memory.Heard(words)
 	}
@@ -192,6 +198,10 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 	var sent strings.Builder
 	rel := &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes}
 	worked, tried := map[string]bool{}, map[string]string{}
+	// Her mind is asked now: said once a turn, so a reflex can say a
+	// filler if she stays silent (the reflex keeps its own watchdog for the
+	// silence; nothing here waits on a clock).
+	out("thinking", c.Name)
 	for round := 1; ; round++ {
 		if c.loop {
 			// Loop control's last step: the thread cannot start afresh, so
@@ -716,4 +726,26 @@ func (c *Conversation) room(msgs []engine.Message) int {
 		n = 64
 	}
 	return n
+}
+
+// StripWake takes a wake phrase off the start of words, with the comma or
+// stop after it, whatever its case: "Hey hive, the bins" is "the bins".
+// Words that are only the phrase are left as they are.
+func StripWake(words string, wake []string) string {
+	t := strings.TrimSpace(words)
+	low := strings.ToLower(t)
+	for _, w := range wake {
+		w = strings.ToLower(strings.TrimSpace(w))
+		if w == "" || !strings.HasPrefix(low, w) || len(t) == len(w) {
+			continue
+		}
+		if next := t[len(w)]; next != ' ' && next != ',' && next != '.' && next != '!' && next != ':' {
+			continue
+		}
+		rest := strings.TrimLeft(t[len(w):], " ,.!:")
+		if rest != "" {
+			return rest
+		}
+	}
+	return words
 }

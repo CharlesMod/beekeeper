@@ -582,3 +582,19 @@ func runaway(t string, limit int) string {
 	}
 	return ""
 }
+
+// OnlyVerbs is acts less any whose name is not among verbs: a bee is
+// offered only the acts her card names, however many hands the kit has
+// plugged. With no verbs, none.
+func OnlyVerbs(acts []Act, verbs []string) []Act {
+	var out []Act
+	for _, a := range acts {
+		for _, v := range verbs {
+			if a.Name == v {
+				out = append(out, a)
+				break
+			}
+		}
+	}
+	return out
+}

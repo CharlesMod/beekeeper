@@ -195,6 +195,11 @@ type Recalled struct {
 	// when memory knows it) and when.
 	By string
 	At time.Time
+	// Origin is the source of the words the row was made from, as memory
+	// carries it (mushroomBody's Item.Origin): "code", "model",
+	// "person:<id>" or "person", "read:<what said it>", "fetch:<url>",
+	// "unknown". RecallFrom reads it first.
+	Origin string
 }
 
 // Memory is what keeper needs of memory (mushroomBody). keeper passes words

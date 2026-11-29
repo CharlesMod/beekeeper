@@ -109,6 +109,9 @@ func turn(c *keeper.Conversation, words string, stopAfter int) {
 	reports = nil
 	open := false
 	_, err := c.Say(ctx, words, func(kind, text string) {
+		if kind == "thinking" {
+			return // her mind is asked: a reflex's edge, nothing to print
+		}
 		if kind == "text" {
 			if !open {
 				fmt.Print("   bee> ")
@@ -240,7 +243,9 @@ func main() {
 	turn(c, "Check notes.txt once more.", 0)
 	turn(c, "How should I water the roses?", 0)
 	turn(c, "And the tomatoes?", 0)
-	turn(c, "And the herbs?", 0)
+	c.Wake = []string{"hey hive", "hey rocky"} // a spoken door's wake phrases
+	turn(c, "Hey hive, and the herbs?", 0)
+	fmt.Printf("   (the wake phrase is the door's trigger, not her ask: laid as %q)\n", keeper.StripWake("Hey hive, and the herbs?", c.Wake))
 	must(c.Close())
 
 	fmt.Println("\n=== restart: a new process would open the same thread ===")

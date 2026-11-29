@@ -187,7 +187,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
 		if err := sp.Plug(contracts.Plug{Name: "typed:keeper", Kind: "lobe", Where: "this door",
-			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}}}, nil); err != nil {
+			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}, {Name: "keeper.thinking", Kind: contracts.Happening}}}, nil); err != nil {
 			return err
 		}
 		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
@@ -196,7 +196,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		fmt.Fprintf(os.Stderr, "[hands] read, write, edit and run, reaching %s\n", strings.Join(reach, ", "))
 		c.Hands = owner{gate: wire.Gate{Spine: sp}, lines: lines}
 		said = sp
-		c.Acts = wire.SystemActs()
+		c.Acts = keeper.OnlyVerbs(wire.SystemActs(), cardVerbs(card)) // only the verbs her card names
 		c.Owner = func(door string) bool { by, _ := sp.Owner(door); return by.Owner }
 	}
 	// The person at the keyboard is the keeper: her words come through the
@@ -274,6 +274,13 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		}
 		_, err := c.Say(ctx, line, func(kind, text string) {
 			switch kind {
+			case "thinking":
+				// her mind is asked: a reflex may say a filler if she is silent
+				if said != nil {
+					r := acting("typed:keeper", "", name)
+					r.Name, r.Says = "keeper.thinking", map[string]any{"thread": name}
+					said.Say(ctx, r)
+				}
 			case "acting":
 				// her mind answered with an act and no words: a reflex may
 				// speak while it runs
@@ -326,4 +333,13 @@ func order(door, by, words string) contracts.Reading {
 func acting(door, act, thread string) contracts.Reading {
 	return contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening, Says: map[string]any{"act": act, "thread": thread},
 		Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()}
+}
+
+// cardVerbs are the verbs her card names.
+func cardVerbs(c *spine.Card) []string {
+	var v []string
+	for _, a := range c.Acts {
+		v = append(v, a.Verb)
+	}
+	return v
 }

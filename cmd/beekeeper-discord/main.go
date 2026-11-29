@@ -118,7 +118,7 @@ func Hands(d *discord.Door, dir string, reach []string) error {
 	if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
 		return err
 	}
-	d.Spine, d.Gate, d.Acts = sp, wire.Gate{Spine: sp}, wire.SystemActs()
+	d.Spine, d.Gate, d.Acts = sp, wire.Gate{Spine: sp}, keeper.OnlyVerbs(wire.SystemActs(), cardVerbs(card))
 	return nil
 }
 
@@ -132,4 +132,13 @@ func folders(s string) []string {
 		}
 	}
 	return out
+}
+
+// cardVerbs are the verbs her card names.
+func cardVerbs(c *spine.Card) []string {
+	var v []string
+	for _, a := range c.Acts {
+		v = append(v, a.Verb)
+	}
+	return v
 }

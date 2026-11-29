@@ -148,7 +148,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		// The door is a sense of its own: it says the person's words as the
 		// reading keeper.order, through the door they came by.
 		if err := sp.Plug(contracts.Plug{Name: "http", Kind: "lobe", Where: "this door",
-			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}}}, nil); err != nil {
+			Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}, {Name: "keeper.thinking", Kind: contracts.Happening}}}, nil); err != nil {
 			return err
 		}
 		if err := wire.PlugHands(sp, filepath.Join(dir, "keep"), reach[0]); err != nil {
@@ -156,7 +156,7 @@ func run(addr, url, token string, useStd bool, dir string, withHands, withMemory
 		}
 		fmt.Fprintf(os.Stderr, "[hands] read, write, edit and run, reaching %s\n", strings.Join(reach, ", "))
 		s.gate, s.spine = &wire.Gate{Spine: sp}, sp
-		s.acts = wire.SystemActs()
+		s.acts = keeper.OnlyVerbs(wire.SystemActs(), cardVerbs(card)) // only the verbs her card names
 	}
 	if withMemory {
 		m, err := mb.Open(filepath.Join(dir, "memory"), mb.Options{})
@@ -328,6 +328,10 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	if !body.Stream {
 		var all strings.Builder
 		_, err := t.c.Say(r.Context(), words, func(kind, tx string) {
+			if kind == "thinking" {
+				s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
+				return
+			}
 			if kind == "acting" {
 				s.acting(r.Context(), tx, name)
 				return
@@ -361,6 +365,10 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	send(chunk(map[string]string{"role": "assistant", "content": ""}, nil))
 	_, err = t.c.Say(r.Context(), words, func(kind, tx string) {
+		if kind == "thinking" {
+			s.edge(r.Context(), "keeper.thinking", map[string]any{"thread": name})
+			return
+		}
 		if kind == "acting" {
 			s.acting(r.Context(), tx, name)
 			return
@@ -529,4 +537,23 @@ func (s *server) waiting(thread string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// cardVerbs are the verbs her card names.
+func cardVerbs(c *spine.Card) []string {
+	var v []string
+	for _, a := range c.Acts {
+		v = append(v, a.Verb)
+	}
+	return v
+}
+
+// edge says a reading of hers through the door (keeper.thinking: her mind
+// is asked), for a reflex to hang on.
+func (s *server) edge(ctx context.Context, name string, says map[string]any) {
+	if s.spine == nil {
+		return
+	}
+	s.spine.Say(ctx, contracts.Reading{Name: name, Kind: contracts.Happening, Says: says,
+		Known: contracts.Known{By: "http", How: contracts.Computed}, At: time.Now()})
 }

@@ -75,7 +75,7 @@ func OwnDoor(card *spine.Card) {
 // world, so they are said to the conversation only.
 func PlugInto(sp *spine.Spine) error {
 	return sp.Plug(contracts.Plug{Name: OwnerDoor, Kind: "lobe", Where: "the Discord door",
-		Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}}}, nil)
+		Senses: []contracts.SenseDecl{{Name: "keeper.order", Kind: contracts.Happening}, {Name: "keeper.acting", Kind: contracts.Happening}, {Name: "keeper.thinking", Kind: contracts.Happening}}}, nil)
 }
 
 var word = regexp.MustCompile(`(?i)^\s*(yes|y|no|n)\s+(\S+)\s*$`)
@@ -106,6 +106,11 @@ func (d *Door) Heard(ctx context.Context, m Message) {
 	var facts []string
 	reply, err := t.c.Say(ctx, m.Content, func(kind, text string) {
 		switch kind {
+		case "thinking":
+			if d.Spine != nil && door == OwnerDoor {
+				d.Spine.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening,
+					Says: map[string]any{"thread": t.c.Name}, Known: contracts.Known{By: door, How: contracts.Computed}, At: time.Now()})
+			}
 		case "acting":
 			if d.Spine != nil && door == OwnerDoor {
 				d.Spine.Say(ctx, contracts.Reading{Name: "keeper.acting", Kind: contracts.Happening,
