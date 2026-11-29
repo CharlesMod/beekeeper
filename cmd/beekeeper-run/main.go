@@ -1048,11 +1048,22 @@ func run(c conf) (int, error) {
 		rec = filepath.Join(c.State, "flight.json") // its first name
 	}
 	if b, err := os.ReadFile(rec); err == nil {
-		var rec struct{ ID, Asked, By string }
+		var rec struct {
+			ID, Asked, By string
+			Objectives    any `json:"objectives"` // the waker's objectives, when tend hands them on
+		}
 		json.Unmarshal(b, &rec)
 		recID = rec.ID
 		if rec.Asked != "" {
 			asked, by, door = rec.Asked, "tend", "tend"
+			if rec.Objectives != nil && len(world.Orders) > 0 {
+				if f := keeperOrder(world).Objectives; f != "" {
+					if brief == nil {
+						brief = map[string]any{}
+					}
+					brief[f] = rec.Objectives // her order comes with them: no model picks them
+				}
+			}
 			if rec.By != "" {
 				by = rec.By // woken by another frame: her task is the one she was woken for
 			}
