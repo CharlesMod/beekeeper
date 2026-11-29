@@ -73,6 +73,8 @@ func (w *Warden) Verdict(ctx context.Context, j contracts.JudgeForm) (contracts.
 		v = byRules
 	}
 	v.ID = j.Call.ID
+	m := model
+	v.Model = &m // her model's own answer, for the gate's tiers
 	v.Why = "rules: " + byRules.Says + " (" + byRules.Why + "); model: " + model.Says + " (" + model.Why + ")"
 	return v, nil
 }

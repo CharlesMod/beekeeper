@@ -87,6 +87,10 @@ type conf struct {
 	// Serve keeps her up for as long as her bodies are (a game's session):
 	// nothing owed that can move is no end, only a wait for the next event.
 	Serve bool `json:"serve,omitempty"`
+	// StandInPhone gives her a stand-in fingerprint device, plainly marked
+	// as one: a flight that scripts a fingerprint hold on purpose shows it
+	// proved. Never a real phone, never on a real run.
+	StandInPhone bool `json:"standin_phone,omitempty"`
 }
 
 type list []string
@@ -114,6 +118,7 @@ func main() {
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
 	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
 	fs.BoolVar(&c.AsText, "calls-as-text", false, "with -results user, lay an earlier answer's calls as text, not native")
+	fs.BoolVar(&c.StandInPhone, "standin-phone", false, "a stand-in fingerprint device (marked as one) proves fingerprint holds: for a scripted flight only")
 	fs.BoolVar(&c.Serve, "serve", false, "stay up while her bodies are, waiting on events (a game's session), instead of resting with 75")
 	fs.StringVar(&c.Start, "start", "", "which start of her bodies' body.json (such as replay); default the live one")
 	fs.BoolVar(&c.Window, "window", false, "print the whole window of each item's first call")
@@ -156,6 +161,7 @@ func main() {
 			c.AsText = c.AsText || f.AsText
 			pick("start", &c.Start, f.Start)
 			c.Serve = c.Serve || f.Serve
+			c.StandInPhone = c.StandInPhone || f.StandInPhone
 			c.Window = c.Window || f.Window
 		}
 	}
@@ -364,6 +370,11 @@ func run(c conf) (int, error) {
 		port = warden
 		fmt.Println("== the warden judges at her gate: her rules" + map[bool]string{true: ", and the model's answer", false: ""}[card.WardenModel])
 	}
+	var phone *spine.StandInPhone
+	if c.StandInPhone {
+		phone = spine.StandIn(&card) // a fresh stand-in key on her card, before her spine
+		fmt.Println("== a STAND-IN fingerprint device proves her fingerprint holds: not a phone, never the keeper's")
+	}
 	sp := spine.New(&card, port, nil)
 	// Her holds outlive a restart, in her flight's folder.
 	if err := sp.KeepHolds(filepath.Join(c.State, "holds.jsonl")); err != nil {
@@ -564,7 +575,7 @@ func run(c conf) (int, error) {
 	// (host plumbing, no act of hers: neither her gate nor the spine's wire),
 	// once tend's README says that socket's protocol. Until then, and with
 	// no tend, it stays plain.
-	if seal := sealSocket(c.State, "memory/memory.jsonl"); seal != nil {
+	if seal := sealSocket(c.State, mb.SealPlace(bee.Name)); seal != nil {
 		mopt.Seal = seal
 		fmt.Println("== her memory is sealed by tend, through her seal socket")
 	} else {
@@ -575,6 +586,19 @@ func run(c conf) (int, error) {
 		return Fell, err
 	}
 	defer mem.Close()
+	// What an ended flight of hers left her, and what this one leaves.
+	if f, err := os.Open(filepath.Join(c.State, "bequest.json")); err == nil {
+		if err := mem.Inherit(f); err == nil {
+			fmt.Println("== her memory takes in what her last flight left her")
+		}
+		f.Close()
+	}
+	defer func() {
+		if f, err := os.Create(filepath.Join(c.State, "bequest.json")); err == nil {
+			mem.Bequeath(f, filepath.Base(c.State))
+			f.Close()
+		}
+	}()
 	defer func() {
 		// The count is what memory is judged on or off by: written to her
 		// flight's folder at every end.
@@ -870,7 +894,21 @@ func run(c conf) (int, error) {
 	judgedOnce := map[string]bool{}
 	st := &keeper.Steward{Mind: mind,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
-		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp),
+		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
+			source: func(item string) string {
+				b := store.Board()
+				for _, g := range b.Goals {
+					if g.ID == item {
+						return g.Source
+					}
+				}
+				for _, o := range b.Orders {
+					if o.ID == item || "ask-"+o.ID == item || "ev-"+o.ID == item {
+						return o.Source
+					}
+				}
+				return ""
+			},
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
 			record:  func(by, what, words string) { mem.Record(by, what, words) },
 			asked: func(goal string) string {
@@ -996,6 +1034,15 @@ func run(c conf) (int, error) {
 
 	// --- what she was asked ---
 	asked, by, door := c.Order, "keeper", "typed:keeper"
+	var brief map[string]any // an order as a file: all its fields said by the keeper's door
+	if strings.HasSuffix(asked, ".json") && fileThere(asked) {
+		b, err := os.ReadFile(asked)
+		if err != nil || json.Unmarshal(b, &brief) != nil {
+			return Fell, fmt.Errorf("the keeper's order %s: not a JSON object", asked)
+		}
+		asked, _ = brief["words"].(string)
+		fmt.Printf("== the keeper's order, as a file: %s\n", c.Order)
+	}
 	if asked == "-" { // the keeper's words on standard input
 		b, err := io.ReadAll(os.Stdin)
 		if err != nil {
@@ -1031,7 +1078,7 @@ func run(c conf) (int, error) {
 				// that says it, and the store raises the order from it.
 				o := keeperOrder(world)
 				r := contracts.Reading{Name: o.Reading, Kind: contracts.Happening, At: time.Now(),
-					Says:  map[string]any{o.Words: asked, o.By: by},
+					Says:  orderSays(brief, o.Words, asked, o.By, by),
 					Known: contracts.Known{By: "door", How: contracts.Told, Route: door}}
 				qmu.Lock()
 				own = append(own, r)
@@ -1212,6 +1259,17 @@ func ownerAtTerminal(sp *spine.Spine) func(ctx context.Context, hold, what, why 
 }
 
 // moduleRoot is the folder above dir that holds go.mod.
+// orderSays is what the keeper's order reading says: a brief's fields
+// whole, with its words and who gave it.
+func orderSays(brief map[string]any, wordsField, words, byField, by string) map[string]any {
+	out := map[string]any{}
+	for k, v := range brief {
+		out[k] = v
+	}
+	out[wordsField], out[byField] = words, by
+	return out
+}
+
 func fileThere(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func moduleRoot(dir string) string {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -163,12 +164,14 @@ func (m memory) Note(text string, _ []keeper.Field) (string, error) {
 type hands struct {
 	sp      *spine.Spine
 	t       *tally
-	kinds   map[string]string                                                           // "verb.arg" declared a list or a map
-	after   func(keeper.Receipt)                                                        // what the runner does on a receipt, before the store takes it
-	becomes func(contracts.Reading)                                                     // a receipt that is also a reading: said after the store takes it
-	record  func(by, what, words string)                                                // an event to memory's record
-	asked   func(goal string) string                                                    // the door whose words asked for the goal's order, if a person's
-	owner   func(ctx context.Context, hold, what, why string) (contracts.Receipt, bool) // the owner at a terminal, if one is there
+	kinds   map[string]string            // "verb.arg" declared a list or a map
+	after   func(keeper.Receipt)         // what the runner does on a receipt, before the store takes it
+	becomes func(contracts.Reading)      // a receipt that is also a reading: said after the store takes it
+	record  func(by, what, words string) // an event to memory's record
+	asked   func(goal string) string     // the door whose words asked for the goal's order, if a person's
+	owner   func(ctx context.Context, hold, what, why string) (contracts.Receipt, bool)
+	phone   *spine.StandInPhone      // a stand-in fingerprint device, for a scripted flight
+	source  func(item string) string // where the words of her item came from, as her store carries it // the owner at a terminal, if one is there
 }
 
 func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
@@ -179,6 +182,26 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	}
 	fmt.Printf("ACT   %s %s%s -> the gate\n", c.Act, args, ex)
 	call := wire.ToCall(c)
+	// Words keeper laid from her store ("agenda", "board", ...) carry the
+	// source of the words the item was made from, as the store says it
+	// (refinement 14); an argument with no source is the model's. To move
+	// into keeper.Sources when it reads the store's sources.
+	for k := range call.Args {
+		src := call.Sources[k]
+		if src == "" {
+			if call.Sources == nil {
+				call.Sources = map[string]string{}
+			}
+			call.Sources[k] = "model"
+			continue
+		}
+		kind, rest, _ := strings.Cut(src, " ")
+		if rest == "" && h.source != nil && slices.Contains(spine.Through, kind) {
+			if from := spineSource(h.source(c.Item)); from != "" {
+				call.Sources[k] = kind + " " + from
+			}
+		}
+	}
 	// Where the call's text came from is keeper's to say (keeper.Sources);
 	// the door that asked is the order's this item serves, as the runner
 	// knows it.
@@ -223,7 +246,10 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 		// prediction settles on them, not on the mind's words.
 		rc.Facts["args"] = rc.Call.Args
 	}
-	if rc.Outcome == contracts.Held && h.owner != nil && !wire.Declaration(rc.Declaration, c.Why).Typed() {
+	if rc.Outcome == contracts.Held && h.phone != nil && !wire.Declaration(rc.Declaration, c.Why).Typed() {
+		fmt.Printf("      %s proved by the STAND-IN fingerprint device (marked; not the keeper's phone)\n", rc.HeldAs)
+		rc = h.phone.Yes(ctx, h.sp, rc)
+	} else if rc.Outcome == contracts.Held && h.owner != nil && !wire.Declaration(rc.Declaration, c.Why).Typed() {
 		// A typed yes is never taken for this tier: it waits for the
 		// keeper's fingerprint over its declaration.
 		fmt.Printf("      %s waits for the keeper's fingerprint (tier %s): no typed yes is asked\n", rc.HeldAs, rc.Declaration.Needs)
@@ -417,3 +443,20 @@ func clip(s string, n int) string {
 }
 
 func indent(s string) string { return "      " + strings.ReplaceAll(s, "\n", "\n      ") }
+
+// spineSource is the store's source of an item's words in the gate's words:
+// keeper, model; code's own (her card's or world's) as card; a person by id;
+// outside text as read from its reading.
+func spineSource(s string) string {
+	switch {
+	case s == "keeper", s == "model":
+		return s
+	case s == "code":
+		return "card"
+	case strings.HasPrefix(s, "person:"):
+		return "person " + strings.TrimPrefix(s, "person:")
+	case strings.HasPrefix(s, "outside:"):
+		return "read " + strings.TrimPrefix(s, "outside:")
+	}
+	return ""
+}
