@@ -6,6 +6,12 @@
 // restart, and the thread carries on. Run it and read it:
 //
 //	go run ./examples/conversation
+//	go run ./examples/conversation -queen DIR   # the queen's card from another folder
+//
+// Last, a character card: the queen's own (persona.json, Rocky) laid in
+// the window, answering a greeting in his manner; the same card in a tight
+// window, to show what is cut first; and a plain v2 card, as a game's
+// character would bring one.
 //
 // It asserts nothing.
 package main
@@ -13,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -126,6 +133,9 @@ func turn(c *keeper.Conversation, words string, stopAfter int) {
 }
 
 func main() {
+	home, _ := os.UserHomeDir()
+	queen := flag.String("queen", filepath.Join(home, "bees", "queen"), "the queen's folder, with her persona.json")
+	flag.Parse()
 	var err error
 	dir, err = os.MkdirTemp("", "beekeeper-conversation-")
 	must(err)
@@ -239,4 +249,48 @@ func main() {
 	fmt.Printf("    in all: %d calls read %d tokens, %d of them (%d%%) from the cache; %d tokens re-read per call\n",
 		len(calls), tr, tc, 100*tc/max(tr, 1), (tr-tc)/max(len(calls), 1))
 	fmt.Println("records:", dir)
+
+	wear(*queen)
+}
+
+// wear lays a character card in a conversation and prints the window as
+// laid, on the stand-in.
+func wear(queen string) {
+	fmt.Println("\n=== a character card: the queen's persona, Rocky ===")
+	card, err := keeper.LoadCard(filepath.Join(queen, "persona.json"), "")
+	must(err)
+	fmt.Printf("read %s (%s): %d registers, anchor %q\n", card.Name, card.Spec, len(card.Registers), card.Anchor)
+	say := func(ctx int, card *keeper.Card, words, reply string, show bool) {
+		eng := standin.New(ctx, standin.Step{Say: reply})
+		_, err := eng.Attach(context.Background(), engine.Profile{Name: "chat", Slots: 1, MinSlots: 1, CtxMax: ctx, CtxFloor: 1024})
+		must(err)
+		var laid engine.Request
+		eng.Seen = func(q engine.Request) { laid = q }
+		c := &keeper.Conversation{Mind: &keeper.Mind{Engine: eng}, Settings: keeper.Defaults(), Name: "card", Card: card}
+		must(c.Open(filepath.Join(dir, "card-"+card.Name+fmt.Sprint(ctx))))
+		_, tokens, cut := c.Voice()
+		fmt.Printf("context %d: the card as laid is %d tokens (at most %.0f%% of the context); cut to fit: %v\n", ctx, tokens, 100*keeper.Defaults().CardShare, cut)
+		got, err := c.Say(context.Background(), words, nil)
+		must(err)
+		if show {
+			fmt.Println("the window, as laid:")
+			for _, m := range laid.Messages {
+				fmt.Printf("    --- %s ---\n    %s\n", m.Role, strings.ReplaceAll(m.Content, "\n", "\n    "))
+			}
+		}
+		fmt.Printf("person: %s\n%s: %s\n", words, card.Name, got)
+		must(c.Close())
+	}
+	say(8192, card, "hey, how's it going?", "Good. Quiet morning. Been reading about rivers. Same river, never same water. You, question?", true)
+	fmt.Println("\n=== the same card in a tight window: the examples go first, never the name or the anchor ===")
+	say(4096, card, "rough day. really rough.", "Heard. Come sit. Tea, question?", false)
+
+	fmt.Println("\n=== any card in the common form: a v2 card, as a game's character brings one ===")
+	v2, err := keeper.ReadCard([]byte(`{"spec": "chara_card_v2", "spec_version": "2.0", "data": {"name": "Marta",
+ "description": "{{char}} keeps the ferry at the river crossing and knows everyone who has ever crossed.",
+ "personality": "gruff, kind underneath", "scenario": "{{user}} has come to the crossing at dusk.",
+ "first_mes": "Late for the ferry, {{user}}.", "mes_example": "<START>\n{{user}}: Can you take me across?\n{{char}}: Coin first. Then the river.",
+ "post_history_instructions": "Stay in the scene; {{char}} never speaks for {{user}}.", "alternate_greetings": [], "extensions": {}}}`), "Ada")
+	must(err)
+	say(8192, v2, "Can I cross tonight?", "Coin first, Ada. River's high, but Marta's crossed higher.", true)
 }

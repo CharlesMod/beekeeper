@@ -254,12 +254,16 @@ type Settings struct {
 	// task (Sources.Words): past it the first turn and the newest are kept
 	// and those between dropped, oldest first. 0 is no bound.
 	AskedForBytes int
+	// CardShare is the most of the context given that a character card may
+	// take in the top band (Card.Voice); past it the examples are cut
+	// first. 0 is no bound.
+	CardShare float64
 }
 
 // Defaults are first guesses, to be replaced by measurement.
 func Defaults() Settings {
 	return Settings{ReplyTokens: 768, High: 0.75, Low: 0.5, TailShare: 0.3, ClipBytes: 6000, PreviewBytes: 1600,
-		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12, SourceRun: 32, AskedForBytes: 4000}
+		Nudge: 2, Withdraw: 3, Fresh: 4, MaxSteps: 12, MaxRounds: 6, SectionBytes: 400, Results: ResultsInUser, ClaimNotes: true, MaxCalls: 8, Repeats: 12, SourceRun: 32, AskedForBytes: 4000, CardShare: 0.2}
 }
 
 // Outline is a short picture of a window, for a person to read.

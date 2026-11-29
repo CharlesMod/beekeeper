@@ -47,6 +47,10 @@ type Conversation struct {
 	// Call.AskedFor only when Door is: by the door, never by the speaker's
 	// name. Nil: no door is the owner's.
 	Owner func(door string) bool
+	// Card, if set, is the character she speaks as (LoadCard): its voice
+	// laid once in the stable prefix (Card.Voice), and its register and
+	// post-history words laid with each person's turn (Card.Late).
+	Card *Card
 
 	th      *Thread
 	w       Window
@@ -59,6 +63,8 @@ type Conversation struct {
 	pending []string         // what the next bottom band must say
 	loop    bool             // loop control's last step came: compact now
 	src     *Sources         // where the text this thread has laid came from, kept for the thread's life
+	voice   string           // the card as laid in the top band, fixed at Open
+	cut     []string         // what of the card was cut to fit
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
@@ -81,8 +87,24 @@ func (c *Conversation) Open(dir string) error {
 		c.tools = append(c.tools, a.Tool())
 	}
 	c.guard = NewGuard(c.Settings)
+	c.voice, c.cut = "", nil
+	if c.Card != nil {
+		// laid once, against the context given at Open, so the prefix stays
+		// the same call to call
+		budget := int(c.Settings.CardShare * float64(c.Mind.Engine.Share().Context))
+		c.voice, c.cut = c.Card.Voice(&c.Mind.Meter, budget)
+	}
 	c.relay()
 	return nil
+}
+
+// Voice is the card as laid in the top band, its tokens, and what of it
+// was cut to fit Settings.CardShare of the context; empty with no card.
+func (c *Conversation) Voice() (string, int, []string) {
+	if c.voice == "" {
+		return "", 0, nil
+	}
+	return c.voice, c.Mind.Meter.Tokens([]engine.Message{{Role: "system", Content: c.voice}}, nil), c.cut
 }
 
 // Close closes the thread's record.
@@ -92,7 +114,11 @@ func (c *Conversation) Close() error { return c.th.Close() }
 // (the summary and the record of what was done before the window's start),
 // and the turns since.
 func (c *Conversation) relay() {
-	c.w = Window{Top: conversationKit, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results, CallsAsText: c.Settings.CallsAsText}
+	top := conversationKit
+	if c.voice != "" {
+		top += "\n\n" + c.voice
+	}
+	c.w = Window{Top: top, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results, CallsAsText: c.Settings.CallsAsText}
 }
 
 func (c *Conversation) middle() string {
@@ -148,7 +174,7 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 			return "", err
 		}
 	}
-	extra := c.bottom()
+	extra := c.bottom(words)
 	u := Turn{Seq: c.th.Next(), Role: "user", Text: words, Extra: extra}
 	if err := c.add(u); err != nil {
 		return "", err
@@ -243,7 +269,7 @@ func (c *Conversation) add(t Turn) error {
 // bottom is the bottom band of a person's turn: recall, each row saying
 // what it is; what loop control says; the time. The person's words follow
 // it, last.
-func (c *Conversation) bottom() string {
+func (c *Conversation) bottom(words string) string {
 	var parts []string
 	if c.Memory != nil {
 		if r := recallLines(c.Memory.Recall(c.Situation, "")); r != "" {
@@ -253,6 +279,11 @@ func (c *Conversation) bottom() string {
 	parts = append(parts, c.pending...)
 	c.pending = nil
 	parts = append(parts, c.guard.TakeNotes()...)
+	if c.Card != nil {
+		if l := c.Card.Late(words); l != "" {
+			parts = append(parts, l)
+		}
+	}
 	parts = append(parts, "[beeKeeper] It is "+time.Now().Format("Monday 2 January 2006, 15:04")+". The person says:")
 	return strings.Join(parts, "\n")
 }

@@ -1,0 +1,332 @@
+package keeper
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+
+	"github.com/CharlesMod/beekeeper/engine"
+)
+
+// Card is a character card in the common form (SillyTavern's v1, and
+// chara_card_v2 and _v3): who a character is, for how she sounds. A card
+// shapes the voice only. What a bee chooses is weighed in code, and her
+// laws are in no card, so nothing here is laid as an instruction to choose
+// by. A card is someone's text: it names no tool, setting or secret.
+type Card struct {
+	Spec        string // "chara_card_v3", "chara_card_v2", or "v1"
+	Name        string
+	Description string
+	Personality string
+	Scenario    string
+	FirstMes    string
+	MesExample  string
+	// SystemPrompt and PostHistory are the card's own words for the top of
+	// the window and for after the history.
+	SystemPrompt string
+	PostHistory  string
+	Greetings    []string // alternate greetings
+	// Extensions are the card's extras, raw, by name ("hive", "depth_prompt").
+	Extensions map[string]json.RawMessage
+	// Anchor and Registers are the hive's extras (extensions.hive), when the
+	// card has them: a short line on how she sounds, and the registers to
+	// pick from by what was said.
+	Anchor    string
+	Registers []Register
+}
+
+// Register is one way of sounding, picked in code by what was said: its
+// exemplar is laid with the person's turn, with its length band.
+type Register struct {
+	Name     string `json:"name"`
+	Exemplar string `json:"exemplar"`
+	Words    int    `json:"words"` // the most words an answer in it runs to
+	Cue      struct {
+		Contains   []string `json:"contains"`
+		StartsWith []string `json:"starts_with"`
+		Default    bool     `json:"default"`
+	} `json:"cue"`
+}
+
+// LoadCard reads a character card from a JSON file (a PNG card is not
+// read yet). user is who the card's {{user}} is: the speaker's name when
+// it is known, else "the keeper".
+func LoadCard(path, user string) (*Card, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := ReadCard(b, user)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// ReadCard reads a card's JSON: v2 and v3 (fields under "data", spec
+// chara_card_v2 or _v3) or v1 (the fields at the top). Its macros are
+// filled: {{char}} and <BOT> with its name, {{user}} and <USER> with user
+// ("the keeper" if empty), {{original}} with nothing; others are left as
+// written. The card's words are not otherwise changed.
+func ReadCard(b []byte, user string) (*Card, error) {
+	var top struct {
+		Spec string          `json:"spec"`
+		Data json.RawMessage `json:"data"`
+		Name string          `json:"name"`
+	}
+	if err := json.Unmarshal(b, &top); err != nil {
+		return nil, fmt.Errorf("not a card: %w", err)
+	}
+	body, spec := b, "v1"
+	switch {
+	case len(top.Data) > 0 && (top.Spec == "chara_card_v2" || top.Spec == "chara_card_v3" || top.Spec == ""):
+		body, spec = top.Data, top.Spec
+		if spec == "" {
+			spec = "chara_card_v2"
+		}
+	case len(top.Data) > 0:
+		return nil, fmt.Errorf("a card of spec %q is not read", top.Spec)
+	case top.Name == "":
+		return nil, fmt.Errorf("not a card: no name, and no data")
+	}
+	var d struct {
+		Name         string                     `json:"name"`
+		Description  string                     `json:"description"`
+		Personality  string                     `json:"personality"`
+		Scenario     string                     `json:"scenario"`
+		FirstMes     string                     `json:"first_mes"`
+		MesExample   string                     `json:"mes_example"`
+		SystemPrompt string                     `json:"system_prompt"`
+		PostHistory  string                     `json:"post_history_instructions"`
+		Greetings    []string                   `json:"alternate_greetings"`
+		Extensions   map[string]json.RawMessage `json:"extensions"`
+	}
+	if err := json.Unmarshal(body, &d); err != nil {
+		return nil, fmt.Errorf("not a card: %w", err)
+	}
+	if strings.TrimSpace(d.Name) == "" {
+		return nil, fmt.Errorf("the card has no name")
+	}
+	if user == "" {
+		user = "the keeper"
+	}
+	fill := macros(d.Name, user)
+	c := &Card{Spec: spec, Name: d.Name, Description: fill(d.Description), Personality: fill(d.Personality),
+		Scenario: fill(d.Scenario), FirstMes: fill(d.FirstMes), MesExample: fill(d.MesExample),
+		SystemPrompt: fill(d.SystemPrompt), PostHistory: fill(d.PostHistory), Extensions: d.Extensions}
+	for _, g := range d.Greetings {
+		c.Greetings = append(c.Greetings, fill(g))
+	}
+	if raw, ok := d.Extensions["hive"]; ok {
+		var h struct {
+			Anchor    string `json:"anchor"`
+			Registers struct {
+				Registers []Register `json:"registers"`
+			} `json:"registers"`
+		}
+		if json.Unmarshal(raw, &h) == nil {
+			c.Anchor = fill(h.Anchor)
+			for _, r := range h.Registers.Registers {
+				// the hive's registers write the name as {name}
+				r.Exemplar = strings.ReplaceAll(fill(r.Exemplar), "{name}", d.Name)
+				c.Registers = append(c.Registers, r)
+			}
+		}
+	}
+	return c, nil
+}
+
+func macros(char, user string) func(string) string {
+	re := regexp.MustCompile(`(?i)\{\{char\}\}|<bot>|\{\{user\}\}|<user>|\{\{original\}\}`)
+	return func(s string) string {
+		return re.ReplaceAllStringFunc(s, func(m string) string {
+			switch strings.ToLower(m) {
+			case "{{char}}", "<bot>":
+				return char
+			case "{{user}}", "<user>":
+				return user
+			}
+			return ""
+		})
+	}
+}
+
+// Register picks the register that fits what was said, by the cues in
+// the order the card lists them; the default one if none fits; nil if the
+// card has none.
+func (c *Card) Register(words string) *Register {
+	w := strings.ToLower(strings.TrimSpace(words))
+	var def *Register
+	for i := range c.Registers {
+		r := &c.Registers[i]
+		for _, s := range r.Cue.Contains {
+			if strings.Contains(w, strings.ToLower(s)) {
+				return r
+			}
+		}
+		for _, s := range r.Cue.StartsWith {
+			s = strings.ToLower(s)
+			if w == s || strings.HasPrefix(w, s) && !isLetter(w[len(s)]) {
+				return r
+			}
+		}
+		if r.Cue.Default && def == nil {
+			def = r
+		}
+	}
+	return def
+}
+
+func isLetter(b byte) bool { return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+
+// examples splits the card's examples into a header (the lines before the
+// first exchange, such as the card's own word that they are not memories)
+// and exchanges: by <START> when the card uses it, else at each line a
+// speaker other than the character opens after the character has spoken.
+func (c *Card) examples() (string, []string) {
+	text := strings.TrimSpace(c.MesExample)
+	if text == "" {
+		return "", nil
+	}
+	if strings.Contains(strings.ToUpper(text), "<START>") {
+		var out []string
+		for _, p := range regexp.MustCompile(`(?i)<start>`).Split(text, -1) {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		return "", out
+	}
+	// The one who speaks to the character is the first speaker who is not
+	// her; an exchange opens at each line of theirs after she has spoken.
+	speaker := regexp.MustCompile(`^([^:\n]{1,32}):`)
+	who := func(line string) string {
+		if m := speaker.FindStringSubmatch(line); m != nil {
+			return strings.TrimSpace(m[1])
+		}
+		return ""
+	}
+	other := ""
+	var head, out, cur []string
+	charSpoke := false
+	for _, line := range strings.Split(text, "\n") {
+		w := who(line)
+		if other == "" && w != "" && !strings.EqualFold(w, c.Name) {
+			other = w
+		}
+		if w != "" && w == other && (charSpoke || cur == nil) {
+			if cur != nil {
+				out = append(out, strings.TrimSpace(strings.Join(cur, "\n")))
+			}
+			cur, charSpoke = []string{line}, false
+			continue
+		}
+		if strings.EqualFold(w, c.Name) {
+			charSpoke = true
+		}
+		if cur == nil {
+			head = append(head, line)
+		} else {
+			cur = append(cur, line)
+		}
+	}
+	if cur != nil {
+		out = append(out, strings.TrimSpace(strings.Join(cur, "\n")))
+	}
+	return strings.TrimSpace(strings.Join(head, "\n")), out
+}
+
+// Voice is the card as laid in the top band, within budget tokens (0 is
+// no bound), and what was cut to fit. It is laid once, in the stable
+// prefix, so it is cached and an idle call does not evict it. The examples
+// are laid as examples of manner, never as past turns she could take for
+// memory. When the window is tight, the examples go first, the newest-laid
+// first; then the scenario, the personality and the card's system prompt;
+// then the description is cut from its end. The name and the anchor are
+// never cut.
+func (c *Card) Voice(m *Meter, budget int) (string, []string) {
+	head, ex := c.examples()
+	desc, pers, scen, sys := c.Description, c.Personality, c.Scenario, c.SystemPrompt
+	lay := func() string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "[beeKeeper] Who you are, for how you sound. Your name is %s. This card shapes your voice only: what you do is weighed by the harness, not by it.\n", c.Name)
+		sec := func(name, v string) {
+			if strings.TrimSpace(v) != "" {
+				fmt.Fprintf(&b, "\n## %s\n%s\n", name, strings.TrimSpace(v))
+			}
+		}
+		sec("Who "+c.Name+" is", desc)
+		sec("How "+c.Name+" sounds", c.Anchor)
+		sec("Personality", pers)
+		sec("Scenario", scen)
+		sec("The card's own words", sys)
+		if len(ex) > 0 {
+			fmt.Fprintf(&b, "\n## Examples of %s's manner (never happened: not memories, not facts)\n", c.Name)
+			if head != "" {
+				b.WriteString(head + "\n\n")
+			}
+			b.WriteString(strings.Join(ex, "\n\n") + "\n")
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+	tokens := func(s string) int { return m.Tokens([]engine.Message{{Role: "system", Content: s}}, nil) }
+	var cut []string
+	s := lay()
+	for budget > 0 && tokens(s) > budget {
+		switch {
+		case len(ex) > 0:
+			ex = ex[:len(ex)-1]
+			if len(ex) == 0 {
+				cut = append(cut, "every example")
+			}
+		case scen != "":
+			scen, cut = "", append(cut, "the scenario")
+		case pers != "":
+			pers, cut = "", append(cut, "the personality")
+		case sys != "":
+			sys, cut = "", append(cut, "the card's system prompt")
+		case len(desc) > 80:
+			desc = clipRunes(desc, len(desc)*3/4)
+			if len(cut) == 0 || cut[len(cut)-1] != "the description's end" {
+				cut = append(cut, "the description's end")
+			}
+		default:
+			return s, cut // the name and the anchor alone: laid whole
+		}
+		s = lay()
+	}
+	if n := len(c.examplesOnly()); n > len(ex) && len(ex) > 0 {
+		cut = append(cut, fmt.Sprintf("%d of %d examples", n-len(ex), n))
+	}
+	return s, cut
+}
+
+func (c *Card) examplesOnly() []string { _, ex := c.examples(); return ex }
+
+// Late is what the card asks to have after the history, laid with the
+// person's turn: its register for what was said (the exemplar and the
+// length band), and, when the card gives post-history words, those words
+// with a short reminder of the anchor.
+func (c *Card) Late(words string) string {
+	var parts []string
+	if r := c.Register(words); r != nil {
+		line := fmt.Sprintf("[beeKeeper] %s's register for this answer: %s", c.Name, r.Name)
+		if r.Words > 0 {
+			line += fmt.Sprintf(", at most about %d words", r.Words)
+		}
+		if r.Exemplar != "" {
+			line += fmt.Sprintf(". In that register %s sounds like this (an example, not a memory):\n%s", c.Name, r.Exemplar)
+		}
+		parts = append(parts, line)
+	}
+	if strings.TrimSpace(c.PostHistory) != "" {
+		p := "[beeKeeper] The card asks: " + strings.TrimSpace(c.PostHistory)
+		if c.Anchor != "" {
+			p += "\nHow " + c.Name + " sounds: " + c.Anchor
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, "\n")
+}
