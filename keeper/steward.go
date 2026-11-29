@@ -109,7 +109,8 @@ func (s *Steward) setup() {
 				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list")},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
-				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"}}},
+				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"},
+				{Name: "last", Kind: "bool", Says: "only on an item that asks for an order's objectives: true on the order's last part, false while parts of it remain to propose"}}},
 		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and new objectives to add, each judged by the store as a proposal. Or say no change.",
 			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
@@ -230,7 +231,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		// Not passed on as it comes: the steward's answer is one required
 		// call, read whole once made, and no person reads it as it is made
 		// (the call to the mind still streams).
-		rep, err := s.Mind.ask(ctx, "steward", it.ID, steps, engine.Request{Messages: w.Messages(), Tools: s.tools,
+		rep, err := s.Mind.ask(ctx, "steward", it.ID, steps, engine.Request{Messages: w.Messages(), Tools: s.toolsFor(it),
 			ToolChoice: "required", Sampler: "structured", MaxTokens: s.Settings.ReplyTokens, Slot: s.Slot}, nil)
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
@@ -294,6 +295,22 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 }
 
 func (s *Steward) next() int { s.seq++; return s.seq }
+
+// toolsFor is what she is offered on an item: on an objective, her acts
+// work it, so propose is not offered (a goal is proposed on an item that
+// asks for one).
+func (s *Steward) toolsFor(it Item) []engine.Tool {
+	if it.Kind != "objective" {
+		return s.tools
+	}
+	var out []engine.Tool
+	for _, t := range s.tools {
+		if t.Function.Name != "propose" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 func (s *Steward) judges() []string { return s.Judges }
 
@@ -612,6 +629,8 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: s.checkName(str(p.Args["check"], "")),
 			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
+		last := p.Args["last"] == true || str(p.Args["last"], "") == "true" // declared, so said: unsaid is false
+		pr.Last = &last
 		ignored := s.strayJudge(&pr)
 		if r := s.settledBy(pr); r != nil {
 			return refuse("propose", r)
@@ -668,7 +687,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			}
 		}
 	}
-	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Act: p.Act, Realm: act.Realm, Args: args, Why: it.Says, Expect: expect,
+	call := Call{ID: fmt.Sprintf("%s-%d", it.ID, t.Seq), Item: it.Goal, Order: it.Order, Act: p.Act, Realm: act.Realm, Args: args, Why: it.Says, Expect: expect,
 		Asked: s.Door, AskedFor: s.AskedFor, Sources: s.Sources.Of(args)}
 	// The order for a mind's act: what she proposes, with what she expects,
 	// goes to the goal store first, which logs the prediction; then through

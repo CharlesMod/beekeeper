@@ -25,11 +25,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -102,6 +105,10 @@ type conf struct {
 	// KeeperKey is a file: the keeper's public key as tend hands it (leash's
 	// FingerKey). It stands in place of the bee.json's keeper_key.
 	KeeperKey string `json:"keeper_key,omitempty"`
+	// OwnerKey is a file: the owner's order key, JSON {"key": base64
+	// Ed25519 public key}. An order signed by it (record.json asked_sig)
+	// comes through her owner's door.
+	OwnerKey string `json:"owner_key,omitempty"`
 }
 
 type list []string
@@ -140,6 +147,7 @@ func main() {
 	fs.BoolVar(&c.AsText, "calls-as-text", false, "with -results user, lay an earlier answer's calls as text, not native")
 	fs.BoolVar(&c.StandInPhone, "standin-phone", false, "a stand-in fingerprint device (marked as one) proves fingerprint holds: for a scripted flight only")
 	fs.StringVar(&c.KeeperKey, "keeper-key", "", "the keeper's public key as tend hands it (a file: JSON {kind,key}, or the key's SPKI DER as base64, hex or PEM); used in place of bee.json's keeper_key")
+	fs.StringVar(&c.OwnerKey, "owner-key", "", "the owner's order key (a file: JSON {\"key\": base64 Ed25519}): an order tend hands on signed by it (record.json asked_sig) comes through her owner's door")
 	fs.BoolVar(&c.Serve, "serve", false, "stay up while her bodies are, waiting on events (a game's session), instead of resting with 75")
 	fs.StringVar(&c.Start, "start", "", "which start of her bodies' body.json (such as replay); default the live one")
 	fs.BoolVar(&c.Window, "window", false, "print the whole window of each item's first call")
@@ -185,6 +193,7 @@ func main() {
 			c.AsText = c.AsText || f.AsText
 			pick("start", &c.Start, f.Start)
 			pick("keeper-key", &c.KeeperKey, f.KeeperKey)
+			pick("owner-key", &c.OwnerKey, f.OwnerKey)
 			c.Serve = c.Serve || f.Serve
 			c.StandInPhone = c.StandInPhone || f.StandInPhone
 			c.Window = c.Window || f.Window
@@ -433,6 +442,19 @@ func run(c conf) (code int, err error) {
 	} else if card.KeeperKey != nil {
 		fmt.Printf("== the keeper's key in use: %s key from bee.json's keeper_key\n", card.KeeperKey.Kind)
 	}
+	if c.OwnerKey != "" {
+		b, err := os.ReadFile(c.OwnerKey)
+		var f struct{ Key string }
+		if err == nil {
+			err = json.Unmarshal(b, &f)
+		}
+		k, err2 := base64.StdEncoding.DecodeString(f.Key)
+		if err != nil || err2 != nil || len(k) != ed25519.PublicKeySize {
+			return Fell, fmt.Errorf("owner key %s: not JSON {\"key\": base64 Ed25519 public key}", c.OwnerKey)
+		}
+		card.OwnerKey = ed25519.PublicKey(k)
+		fmt.Println("== the owner's order key in use: an order signed by it comes through her owner's door")
+	}
 	// What the keeper approved beside her folder (named.json) is checked
 	// against the key his approval was signed with: bee.json's, or tend's,
 	// never the stand-in phone's fresh one.
@@ -442,6 +464,7 @@ func run(c conf) (code int, err error) {
 		fmt.Println("== a STAND-IN fingerprint device proves her fingerprint holds: not a phone, never the keeper's")
 	}
 	sp := spine.New(&card, port, nil)
+	sp.Own(bee.Dir) // her own folder: what she reads back from it is her own words
 	// Her holds outlive a restart, in her flight's folder.
 	if err := sp.KeepHolds(filepath.Join(c.State, "holds.jsonl")); err != nil {
 		return Fell, fmt.Errorf("her holds: %w", err)
@@ -771,7 +794,7 @@ func run(c conf) (code int, err error) {
 		}
 		eng = s
 	} else {
-		eng = engine.NewEasy(c.Engine, c.Token)
+		eng = mindClient(c)
 	}
 	// Two slots when the engine can give them: her steward keeps slot 0 and
 	// her reader and warden slot 1, so neither lays over the other's
@@ -1257,7 +1280,8 @@ func run(c conf) (code int, err error) {
 	if b, err := os.ReadFile(rec); err == nil {
 		var rec struct {
 			ID, Asked, By string
-			Objectives    any `json:"objectives"` // the waker's objectives, when tend hands them on
+			AskedSig      string `json:"asked_sig"`  // the owner's signature over the order (base64), when he signed it
+			Objectives    any    `json:"objectives"` // the waker's objectives, when tend hands them on
 		}
 		json.Unmarshal(b, &rec)
 		recID = rec.ID
@@ -1273,6 +1297,21 @@ func run(c conf) (code int, err error) {
 			}
 			if rec.By != "" {
 				by = rec.By // woken by another frame: her task is the one she was woken for
+			}
+			if rec.AskedSig != "" {
+				// Signed by the owner's order key: it comes through her owner's door,
+				// not tend's, so it does not rest at the fingerprint tier.
+				sig, err := base64.StdEncoding.DecodeString(rec.AskedSig)
+				d := ""
+				if err == nil {
+					d, err = sp.OrderDoor(filepath.Base(c.State), rec.Asked, sig)
+				}
+				if err == nil {
+					by, door = "keeper", d
+					fmt.Printf("== the order is signed by the owner: it comes through %s\n", d)
+				} else {
+					fmt.Println("== the order's signature is not taken, so it comes through tend:", err)
+				}
 			}
 		}
 	}
@@ -1427,6 +1466,9 @@ func run(c conf) (code int, err error) {
 		}
 		fmt.Printf("== FELL (%d): %s\n", Fell, t.stopped)
 		return Fell, nil
+	}
+	if mine != "" && orderOver(store, mine) {
+		sp.OrderEnded(mine) // its counts per order are let go
 	}
 	if mine != "" {
 		e := store.Ended(mine)
@@ -1614,4 +1656,26 @@ func answering(acts []keeper.Act) []keeper.Act {
 		}
 	}
 	return out
+}
+
+// mindClient is her client of the engine. With FLY_TASK set (fly-real.sh
+// exports it from the road's priority table), every call to the mind says
+// X-Easy-Priority, so the engine answers the lowest task first.
+func mindClient(c conf) *engine.Easy {
+	e := engine.NewEasy(c.Engine, c.Token)
+	if t := os.Getenv("FLY_TASK"); t != "" {
+		e.Client.Transport = priority{task: t, next: http.DefaultTransport}
+	}
+	return e
+}
+
+type priority struct {
+	task string
+	next http.RoundTripper
+}
+
+func (p priority) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("X-Easy-Priority", p.task)
+	return p.next.RoundTrip(r)
 }
