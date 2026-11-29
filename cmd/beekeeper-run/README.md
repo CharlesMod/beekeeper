@@ -31,7 +31,7 @@ Other flags: `-standin script.json` (no model), `-serve` (a game's session), `-s
 - done: the conversation: typed words as her persona arc's reading; `keeper.thinking` and `keeper.acting` said for her reflexes; her wake phrases taken off a turn; standing lines (tasks in the air, acts held for the keeper)
 - done: the engine: attach on the mind with two slots (her reader and warden on slot 1); attach again on `attachment_unknown`; the window's stable front and append-only turns, so the engine's cache serves all but the newest message; `cache_n` and `prompt_n` on every call
 - done: a body asks the frame's secrets socket itself: `-leash-sock` and `-leash-key` (and her `-grant`) are handed to her bodies as `$LEASH_SOCK`, `$LEASH_KEY`, `$LEASH_GRANT` in body.json or `-body` (her card lists `secret:NAME`, her grant carries it); never the secret
-- done: the narrow hands the keeper named: her folder's and each adapter's `named.json` loaded into ganglia's hands (the writer's `nonempty`)
+- done: the narrow hands the keeper named: her folder's and each adapter's `named.json`, each only under the keeper's approval (`named.LoadFor` with her card; a changed or unapproved file is refused, said in the trace)
 - done: only the verbs her card names are offered (her plugs' acts kept to her card)
 - done: the steward's note: up to 600 bytes; a second note with no act on the world between is refused ("do what the note says")
 - done: check names alone in propose (a name written with its signature is read as the name); a check refusal lays each check with its params and words

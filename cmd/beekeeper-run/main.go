@@ -606,10 +606,19 @@ func run(c conf) (int, error) {
 	// adapter's, each command its own verb.
 	var cmds []named.Command
 	for _, p := range append([]string{filepath.Join(bee.Dir, "named.json")}, adapterFiles(bee.Dir, "named.json")...) {
-		if cs, err := named.Load(p); err == nil && len(cs) > 0 {
-			cmds = append(cmds, cs...)
-			fmt.Printf("== named commands from %s: %d\n", p, len(cs))
+		if !fileThere(p) {
+			continue
 		}
+		// Each file stands only under the keeper's approval, beside it and
+		// checked with her card's key: a changed or unapproved one is refused,
+		// and her other hands plug as ever.
+		cs, err := named.LoadFor(p, &card)
+		if err != nil {
+			fmt.Printf("== named commands refused: %v\n", err)
+			continue
+		}
+		cmds = append(cmds, cs...)
+		fmt.Printf("== named commands from %s (approved): %d\n", p, len(cs))
 	}
 	if err := wire.PlugHandsWith(sp, filepath.Join(c.State, "keep"), cmds...); err != nil {
 		return Fell, err
