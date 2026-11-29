@@ -1,6 +1,7 @@
 package standin
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -77,6 +78,11 @@ func LoadScript(path string, ctx int) (*Engine, error) {
 				var text string
 				if json.Unmarshal(c.Args, &text) == nil {
 					args = text // written as text: passed as it is, malformed or not
+				} else {
+					var b bytes.Buffer
+					if json.Compact(&b, c.Args) == nil {
+						args = b.String()
+					}
 				}
 				st.Calls = append(st.Calls, Call{Name: c.Name, Args: args})
 			}

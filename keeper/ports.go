@@ -102,6 +102,7 @@ type Proposal struct {
 	Args   map[string]string `json:"args,omitempty"`
 	Order  string            `json:"order,omitempty"`
 	Parent string            `json:"parent,omitempty"`
+	Leans  []string          `json:"leans,omitempty"` // the world's values it leans on; the card weighs them
 }
 
 // Review is the steward's answer to a boundary review, in the store's

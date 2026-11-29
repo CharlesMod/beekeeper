@@ -184,12 +184,13 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 
 	// --- what happens when the world speaks ---
 	seenMoved := map[string]bool{}
+	verdictSeq := 0
 	status := statuses(store)
 	wakes := 0
 	route := func(ev contracts.Event) {
 		t.wakes++
 		wakes++
-		thing := ev.Reading.Thing()
+		thing := thingOf(ev.Reading)
 		says, _ := json.Marshal(ev.Reading.Says)
 		fmt.Printf("\nWAKE  %s (severity %d), on %s %s\n", ev.Rule, ev.Severity, thing, clip(string(says), 120))
 		for _, b := range world.Boundaries {
@@ -222,14 +223,14 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 		for _, r := range rs {
 			news, err := sp.Say(ctx, r)
 			if err != nil {
-				fmt.Printf("      the spine refused a reading %s: %v\n", r.Thing(), err)
+				fmt.Printf("      the spine refused a reading %s: %v\n", thingOf(r), err)
 				continue
 			}
 			if !news {
 				continue
 			}
 			if err := store.Read(r); err != nil {
-				fmt.Printf("      the store did not take %s: %v\n", r.Thing(), err)
+				fmt.Printf("      the store did not take %s: %v\n", thingOf(r), err)
 			}
 			names = append(names, readingLine(r))
 		}
@@ -252,6 +253,31 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 			}
 		}
 		status = now
+		// A verdict that landed goes to memory, as a case.
+		for _, v := range store.Verdicts(verdictSeq) {
+			verdictSeq = v.Seq
+			if tier := tierOf(b, v.Objective); strings.TrimSpace(v.Did) == "" || (tier != "objective" && tier != "idle") {
+				// Nothing was done for it (a standing goal read off the world):
+				// the present state alone is not a case.
+				continue
+			}
+			ev, err := mem.Record("centralComplex", "verdict", fmt.Sprintf("record line %d: %s %s by %s: %s", v.Seq, v.Objective, v.Result, v.Check, v.Came))
+			if err != nil {
+				fmt.Println("MEMORY did not take the verdict's event:", err)
+				continue
+			}
+			var sit mb.Situation
+			for _, p := range v.Situation {
+				sit = append(sit, mb.Field{Name: p.Name, Value: p.Value})
+			}
+			id, err := mem.Settle(mb.Verdict{Situation: sit, Did: v.Did, Came: v.Came, Result: mb.Result(v.Result),
+				Check: mb.Check(v.Check), Event: ev, Objective: v.Objective})
+			if err != nil {
+				fmt.Printf("MEMORY not kept (%s %s): %v\n", v.Objective, v.Result, err)
+			} else {
+				fmt.Printf("MEMORY case %s kept: on %s, did %s: %s by %s\n", id, v.Objective, clip(v.Did, 80), v.Result, v.Check)
+			}
+		}
 		for _, ev := range sp.Events() {
 			route(ev)
 		}
@@ -273,13 +299,13 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 	st := &keeper.Steward{Mind: mind,
 		Agenda:    agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
 		Hands:     hands{gate: wire.Gate{Spine: sp}, t: t},
-		Memory:    wire.Memory{Mem: mem},
+		Memory:    memory{wire.Memory{Mem: mem}, store},
 		Acts:      wire.WorldActs(body.Plug.Does, world),
 		Settings:  set,
 		Shelf:     &keeper.Shelf{Dir: filepath.Join(stateDir, "kept")},
 		Situation: []keeper.Field{{Name: "bee", Value: bee.Name}, {Name: "world", Value: world.Name}},
 		OnStep: func(s string) {
-			if strings.Contains(s, ": refused (") {
+			if strings.HasPrefix(s, "proposed ") && strings.Contains(s, ": refused (") {
 				t.harness++
 			}
 			switch {
@@ -300,7 +326,9 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 		apply()
 		if wakes > 0 {
 			wakes = 0
-			work(ctx, st, items)
+			if away := work(ctx, st, items); away {
+				wakes = 0 // what woke during it waits for the next wake
+			}
 			continue
 		}
 		if body.Ended() {
@@ -318,28 +346,29 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 
 // work takes items, at a step boundary each, and works each until code ends
 // it, until the agenda has nothing to do, the mind is away, or the bound.
-func work(ctx context.Context, st *keeper.Steward, most int) {
+func work(ctx context.Context, st *keeper.Steward, most int) (away bool) {
 	for n := 0; n < most && ctx.Err() == nil; n++ {
 		it, err := st.Agenda.Next()
 		if err != nil {
 			fmt.Println("      the store:", err)
-			return
+			return false
 		}
 		if it.Kind == "rest" {
 			fmt.Printf("\nREST  %s: the mind is not asked\n", it.Says)
-			return
+			return false
 		}
 		end, err := st.WorkItem(ctx, it)
 		if err != nil {
 			fmt.Println("      the steward:", err)
-			return
+			return false
 		}
 		fmt.Printf("ENDED %s after %d step(s): %s\n", it.ID, end.Steps, end.Status)
 		if end.Away != nil {
 			fmt.Println("      the mind is away; the next wake asks again")
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // agenda is the store, saying what the world said before every step: a
@@ -358,6 +387,22 @@ func (a agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
 	f, err := a.Agenda.Receipt(r)
 	a.apply()
 	return f, err
+}
+
+// memory recalls for the present situation as the store says it (the
+// world, and the objective held with its check), the same fields a verdict
+// is kept under, so a case comes back where it was made.
+type memory struct {
+	wire.Memory
+	store *cc.Store
+}
+
+func (m memory) Recall(_ []keeper.Field, objective string) []keeper.Recalled {
+	var f []keeper.Field
+	for _, p := range m.store.Situation() {
+		f = append(f, keeper.Field{Name: p.Name, Value: p.Value})
+	}
+	return m.Memory.Recall(f, objective)
 }
 
 // hands is the gate, telling each act and its receipt.
@@ -403,7 +448,15 @@ func (e traced) Chat(ctx context.Context, q engine.Request, onDelta func(string)
 	lines := strings.Split(strings.TrimSpace(last), "\n")
 	asked := lines[len(lines)-1]
 	var told []string
-	for _, l := range lines[:len(lines)-1] {
+	for i, l := range lines[:len(lines)-1] {
+		if strings.HasSuffix(l, "Still owed:") {
+			for _, o := range lines[i+1 : len(lines)-1] {
+				if !strings.HasPrefix(o, "  ") {
+					break
+				}
+				l += " " + strings.TrimSpace(o)
+			}
+		}
 		if strings.HasPrefix(l, "[beeKeeper] ") && !strings.HasPrefix(l, "[beeKeeper] The board") && !strings.HasPrefix(l, "[beeKeeper] Done on") &&
 			!strings.HasPrefix(l, "[beeKeeper] What your last") && !strings.Contains(l, "):") {
 			told = append(told, l)
@@ -492,16 +545,32 @@ func account(s *cc.Store, t *tally) {
 		t.wakes, t.calls, t.read, t.cached, pct, t.made, t.took.Round(time.Millisecond))
 }
 
+func tierOf(b cc.Board, goal string) string {
+	for _, g := range b.Goals {
+		if g.ID == goal {
+			return g.Tier
+		}
+	}
+	return ""
+}
+
+func thingOf(r contracts.Reading) string {
+	if r.Key != "" {
+		return r.Name + "/" + r.Key
+	}
+	return r.Name
+}
+
 func readingLine(r contracts.Reading) string {
 	switch {
 	case r.Unknown:
-		return r.Thing() + " unknown"
+		return thingOf(r) + " unknown"
 	case r.Gone:
-		return r.Thing() + " gone"
+		return thingOf(r) + " gone"
 	case r.Unseen:
-		return r.Thing() + " unseen"
+		return thingOf(r) + " unseen"
 	}
-	return r.Thing()
+	return thingOf(r)
 }
 
 func clip(s string, n int) string {

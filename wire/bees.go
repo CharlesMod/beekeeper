@@ -147,7 +147,7 @@ func (a Agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
 }
 
 func proposal(p keeper.Proposal) cc.Proposal {
-	pr := cc.Proposal{Kind: p.Kind, Says: p.Says, Order: p.Order, Parent: p.Parent}
+	pr := cc.Proposal{Kind: p.Kind, Says: p.Says, Order: p.Order, Parent: p.Parent, Leans: p.Leans}
 	if p.Check != "" {
 		pr.Check = &cc.Check{Kind: p.Check, Args: p.Args}
 	}

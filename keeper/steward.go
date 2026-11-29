@@ -17,7 +17,7 @@ const stewardKit = `You are the steward of a bee. You work one agenda item at a 
 How the work goes:
 - Each message gives you the board, computed by code from the world, the item you hold, what was done on it so far, and what your last acts returned. Answer with one act.
 - You cannot end an item by saying so. Code ends it: an objective when a check of the world says its goal passed, failed or stalled; an item that asks for a proposal when the store accepts one, or after a few refused; a review when the store takes your review. The act "done" asks code to check; if the check does not back it, you are told what is still owed.
-- An item that asks for a proposal is answered with "propose". A review is answered with "review": the current objectives to keep and to drop, at most one to add, or no change.
+- An item that asks for a proposal is answered with "propose". A review is answered with "review": the current objectives to keep and to drop, any to add (each judged as a proposal), or no change.
 - A refusal names the rule, what lifts it, and what is valid. Read it and change what you propose.
 - Your pad ("note") keeps a short note for later. It is not checked by anyone.`
 
@@ -84,14 +84,16 @@ func (s *Steward) setup() {
 			Params: []Param{{Name: "says", Kind: "text", Says: "what the goal is, in words", Required: true, MaxLen: 200},
 				{Name: "check", Kind: "text", Says: "the name of a check on the world's list", Required: true},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
-				{Name: "kind", Kind: "text", Says: "objective or idle"}}},
-		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and at most one new objective to add, judged by the store as a proposal. Or say no change.",
+				{Name: "kind", Kind: "text", Says: "objective or idle"},
+				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"}}},
+		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and new objectives to add, each judged by the store as a proposal. Or say no change.",
 			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
 				{Name: "add", Kind: "objects", Says: "new objectives to add, each judged by the store as a proposal, in order",
 					Items: []Param{{Name: "says", Kind: "text", Says: "the objective, in words", Required: true, MaxLen: 200},
 						{Name: "check", Kind: "text", Says: "its check: the name of a check on the world's list", Required: true},
-						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"}}},
+						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
+						{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated"}}},
 				{Name: "no_change", Kind: "bool", Says: "true: the board stands as it is"}}},
 	)
 	// An act that has checks on the world's list fitting it is offered
@@ -359,7 +361,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		return t, false, false
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: str(p.Args["check"], ""),
-			Args: kv(str(p.Args["params"], "")), Order: orderOf(it)}
+			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], ""))}
 		g, ref, err := s.Agenda.Propose(pr)
 		if err != nil {
 			return refuse("propose", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
@@ -376,7 +378,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		rv.NoChange, _ = p.Args["no_change"].(bool)
 		adds, _ := p.Args["add"].([]map[string]any)
 		for _, a := range adds {
-			rv.Add = append(rv.Add, Proposal{Kind: "objective", Says: str(a["says"], ""), Check: str(a["check"], ""), Args: kv(str(a["params"], ""))})
+			rv.Add = append(rv.Add, Proposal{Kind: "objective", Says: str(a["says"], ""), Check: str(a["check"], ""), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], ""))})
 		}
 		added, ref, err := s.Agenda.Review(rv)
 		if err != nil {

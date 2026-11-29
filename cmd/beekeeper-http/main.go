@@ -55,10 +55,11 @@ func main() {
 		reach   = flag.String("reach", "", "folders the hands may reach, comma separated (default: the folder the door was started in)")
 		results = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid for this model: user (in the next user message) or tool (native tool-role messages)")
 		notes   = flag.Bool("claim-notes", true, "add a note to a reply when a sentence seems to claim an act no receipt backs")
+		asText  = flag.Bool("calls-as-text", false, "with -results user, lay an earlier answer's calls as text in its turn, not as native tool calls (to be measured)")
 	)
 	flag.Parse()
 	set := keeper.Defaults()
-	set.Results, set.ClaimNotes = *results, *notes
+	set.Results, set.ClaimNotes, set.CallsAsText = *results, *notes, *asText
 	if err := run(*addr, *url, *token, *useStd, *dirFlag, *hands, *memory, folders(*reach), set); err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-http:", err)
 		os.Exit(1)
