@@ -138,7 +138,10 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	}
 	defer cv.Close()
 	// turn is one turn: the words, whether an arc has answered them, and the
-	// door they came by (typed:keeper, or voice for a body that hears).
+	// door her reply names: typed:keeper for typed words; none for words a
+	// body heard, as her reply is her own words to whoever is in the room
+	// (a door that is not the owner's would hold every reply for his
+	// fingerprint). What she does on the world for them still meets her gate.
 	turn := func(words string, answered bool, asked string) error {
 		if answered {
 			// A reflex answered; her mind is not asked. The words are still
@@ -197,7 +200,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				continue
 			}
 			fmt.Printf("\nHEARD %s: %s (%s, by %s)\n", m.speaker, words, r.Name, r.Known.By)
-			if err := turn(words, answeredOnSpine(r), "voice"); err != nil {
+			if err := turn(words, answeredOnSpine(r), ""); err != nil {
 				return Fell, err
 			}
 		}
