@@ -10,17 +10,19 @@ import (
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 )
 
-// Body is a bee's body in another process, joined over the spine's wire as
-// lines of JSON: it says its plug first, then readings and receipts; it is
-// sent calls. It is the spine's hand for the acts it declares.
+// Body is a sense in another process that is told receipts: a plug of kind
+// "lobe", joined over the spine's wire as lines of JSON. It says its plug
+// first, then readings; it is sent the receipt of every act that worked, and
+// answers each with the same receipt back once it has said what it makes of
+// it (the edge the runner waits on, so its readings are on the board at the
+// next step).
 //
-// The spine has its own join for such a plug (PlugLines), which says each
-// reading to the spine apart from the receipts. The runner needs two things
-// it does not give: every reading handed on to centralComplex too, and the
-// readings a body said before a receipt said before that receipt is
-// answered, so an act's effect is on the board at the next step. So the
-// readings are queued here, in the order they came, and the host says them
-// to the spine and the store at its step boundaries (README, misfits).
+// WORKAROUND, marked: the spine's own join (PlugLinesWith, with a tap, since
+// f53938d) serves every other plug, and the runner uses it for bodies. It
+// has no way to tell a plug a receipt it did not make, so a sense the writer
+// asks to be called on her write and edit receipts is joined here. When the
+// spine carries a told receipt (or a plug's wish to hear some verbs), this
+// file goes.
 type Body struct {
 	Plug contracts.Plug
 
@@ -100,6 +102,26 @@ func (b *Body) Ended() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.ended
+}
+
+// Tell sends the sense a receipt and waits for it back: the sense has then
+// said its readings. A sense that ends first is not waited on.
+func (b *Body) Tell(ctx context.Context, r contracts.Receipt) {
+	ch := make(chan contracts.Receipt, 1)
+	b.mu.Lock()
+	if b.ended {
+		b.mu.Unlock()
+		return
+	}
+	b.waiting[r.Call.ID] = ch
+	b.mu.Unlock()
+	b.wmu.Lock()
+	b.w.Write(contracts.Message{Receipt: &r}.Line())
+	b.wmu.Unlock()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	}
 }
 
 // Do sends the body a call and waits for its receipt: the spine's Hand. A

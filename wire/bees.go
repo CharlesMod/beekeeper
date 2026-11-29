@@ -218,11 +218,10 @@ func (a Agenda) ProposeAct(c keeper.Call) (*keeper.Refusal, error) {
 	return nil, err
 }
 
-// WorldActs are a body's declared acts as keeper's acts, each with the
-// checks on the world's list that fit it: a picture check whose params all
-// name arguments of the act (zone_grows {zone, plant} fits an act that takes
-// zone and plant). Only those acts are offered "expect". A check with no
-// params fits nothing, since it names nothing the act does.
+// WorldActs are the declared acts as keeper's acts, each with the checks on
+// the world's list that it can make hold: a picture check whose made_by
+// names the act (world data, centralComplex's MadeBy). Only those acts are
+// offered "expect".
 func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 	var out []keeper.Act
 	for _, d := range does {
@@ -231,25 +230,24 @@ func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 		for _, x := range d.Args {
 			takes[x.Name] = true
 			kind := "text"
-			if ints[x.Name] {
+			if ints[x.Name] || x.Kind == "number" {
 				kind = "int"
+			}
+			if lists[x.Name] || x.Kind == "list" {
+				kind = "words"
 			}
 			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
 		}
 		if w != nil && !d.Reads {
 			for _, k := range w.Checks {
-				if k.On != "picture" || len(k.Params) == 0 {
-					continue
-				}
-				fits := true
-				for _, p := range k.Params {
-					fits = fits && takes[p]
-				}
-				if fits {
-					a.Expects = append(a.Expects, keeper.Expect{Check: k.Name, Params: k.Params, Says: k.Says})
+				for _, m := range k.MadeBy {
+					if k.On == "picture" && m.Act == d.Verb {
+						a.Expects = append(a.Expects, keeper.Expect{Check: k.Name, Params: k.Params, Says: k.Says})
+					}
 				}
 			}
 		}
+		_ = takes
 		out = append(out, a)
 	}
 	return out
@@ -345,4 +343,14 @@ func PlugHands(sp *spine.Spine, keep, home string) error {
 	}
 	_ = home // ganglia's kit no longer has a home: run now needs its folder (bees d2550ab)
 	return ganglia.Plug(sp, k)
+}
+
+// PlugHandsWith plugs ganglia's hands with their keep under keep; with
+// commands, run says each command it ran as a "command" reading.
+func PlugHandsWith(sp *spine.Spine, keep string, commands bool) error {
+	k, err := kit.New(keep)
+	if err != nil {
+		return err
+	}
+	return ganglia.PlugWith(sp, k, ganglia.Options{Commands: commands})
 }

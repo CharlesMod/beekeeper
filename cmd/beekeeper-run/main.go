@@ -1,30 +1,43 @@
-// beekeeper-run runs one bee from her folder on one machine, with no Hive.
+// beekeeper-run runs one bee from her folder on one machine, with no Hive,
+// and is how the Hive's tend starts a flight:
 //
-//	beekeeper-run -bee DIR -body 'CMD ARGS' -standin SCRIPT.json   offline, a scripted stand-in mind
-//	beekeeper-run -bee DIR -body 'CMD ARGS' -engine URL -token T   a real engine (NOT YET TRIED)
+//	beekeeper-run -bee DIR -role ROLE -state DIR -grant FILE
 //
-// It loads the bee as data (caste), starts her body as a process speaking
-// the spine's wire, plugs it into the spine under her card, gives
-// centralComplex her world, opens her memory, and asks the engine for a
-// share. Then it works the agenda on events only: a reading arrives and is
-// said to the spine and the store; a wake rule fires; code takes the next
-// item; the mind is asked about it in a clean window; what it proposes goes
-// to the store and then through the gate; the receipt comes back; the check
-// runs when the world's next reading arrives. Nothing in it sleeps or ticks.
-// It holds nothing about any one game or bee.
+// It loads the bee as data (caste), narrows her card to the grant, starts
+// the bodies her adapters name (body.json) and plugs them into the spine,
+// plugs ganglia's hands, gives centralComplex her world, opens her memory,
+// and asks the engine for a share. Then it works the agenda on events only:
+// a reading arrives; a wake rule fires (or, for a card with no wake rules,
+// her start is her wake); code takes the next item; the mind is asked about
+// it in a clean window; what it proposes goes to the store and then through
+// the gate; the receipt comes back; the check runs on the next reading. An
+// act may also come from outside, on a socket in her state folder, and goes
+// through the same gate. Nothing in it sleeps or ticks, and it holds nothing
+// about any one game or bee.
+//
+// Everything a flight keeps is under -state, so a flight that rests is
+// roused from that folder alone; -state/run.json may give any other flag.
+// It exits 0 when she has landed (nothing is owed), 75 when she rests
+// (something is owed that cannot move until an event), and 1 when she fell.
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
@@ -39,32 +52,111 @@ import (
 	"github.com/CharlesMod/beekeeper/wire"
 )
 
+// The exit codes tend reads (tend/runner.json and its two constants).
+const (
+	Landed = 0
+	Rests  = 75
+	Fell   = 1
+)
+
+// conf is every setting of a flight. -state/run.json gives it; a flag given
+// on the command line wins.
+type conf struct {
+	Bee      string              `json:"bee,omitempty"`
+	Role     string              `json:"role,omitempty"`
+	Adapter  string              `json:"adapter,omitempty"`
+	State    string              `json:"state,omitempty"`
+	Grant    string              `json:"grant,omitempty"`
+	Way      string              `json:"way,omitempty"`       // tend's socket: her line to the Hive
+	Bodies   []string            `json:"body,omitempty"`      // more bodies, each a command line (for an adapter with no body.json)
+	BodyArgs map[string][]string `json:"body_args,omitempty"` // more arguments for an adapter's body, by adapter
+	Bridge   string              `json:"bridge,omitempty"`
+	Standin  string              `json:"standin,omitempty"`
+	Engine   string              `json:"engine,omitempty"`
+	Token    string              `json:"token,omitempty"`
+	Order    string              `json:"order,omitempty"` // a person's order, given at the start
+	Items    int                 `json:"items,omitempty"`
+	Results  string              `json:"results,omitempty"`
+	AsText   bool                `json:"calls_as_text,omitempty"`
+	Window   bool                `json:"window,omitempty"`
+}
+
+type list []string
+
+func (l *list) String() string     { return strings.Join(*l, " | ") }
+func (l *list) Set(s string) error { *l = append(*l, s); return nil }
+
 func main() {
-	var (
-		beeDir   = flag.String("bee", "", "the bee's folder")
-		roleName = flag.String("role", "", "which card (role) to run; default her first")
-		adName   = flag.String("adapter", "", "which adapter's world to give centralComplex; default the first with one")
-		bodyCmd  = flag.String("body", "", "the command that starts her body, a process speaking the spine's wire on stdin/stdout")
-		bodyIn   = flag.String("body-dir", "", "where the body's command runs (default here)")
-		bridge   = flag.String("bridge", "", "for a live body: its bridge file, passed as RIMWORLD_BRIDGE_JSON... (any NAME=VALUE is passed as it is)")
-		script   = flag.String("standin", "", "a stand-in engine answering from this script (no model)")
-		url      = flag.String("engine", "http://127.0.0.1:47480", "easyEngine base URL (when not -standin)")
-		token    = flag.String("token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
-		stateDir = flag.String("dir", "", "where her state is kept (default ~/.local/share/beekeeper/bees/<bee>)")
-		items    = flag.Int("items", 8, "items worked at most on one wake")
-		results  = flag.String("results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
-		asText   = flag.Bool("calls-as-text", false, "with -results user, lay an earlier answer's calls as text, not native")
-		window   = flag.Bool("window", false, "print the whole window of each item's first call")
-	)
+	var c conf
+	var bodies list
+	fs := flag.CommandLine
+	fs.StringVar(&c.Bee, "bee", "", "the bee's folder")
+	fs.StringVar(&c.Role, "role", "", "which card (role) to run; default her first")
+	fs.StringVar(&c.Adapter, "adapter", "", "which adapter's world to give centralComplex; default the first with one")
+	fs.StringVar(&c.State, "state", "", "the flight's folder: all she keeps is under it (default ~/.local/share/beekeeper/bees/<bee>)")
+	fs.StringVar(&c.State, "dir", "", "the same as -state")
+	fs.StringVar(&c.Grant, "grant", "", "the grant's file (leash's grant, or {acts, reach}): what she may do, kept to as well as her card")
+	fs.StringVar(&c.Way, "way", "", "tend's socket: dialled, tend is plugged in on it, and a call it sends goes through her gate")
+	fs.Var(&bodies, "body", "a body to start, as a command line speaking the spine's wire (may be given again)")
+	fs.StringVar(&c.Bridge, "bridge", "", "passed to every body as RIMWORLD_BRIDGE_JSON, or as it is when NAME=VALUE")
+	fs.StringVar(&c.Standin, "standin", "", "a stand-in engine answering from this script (no model)")
+	fs.StringVar(&c.Engine, "engine", "http://127.0.0.1:47480", "easyEngine base URL (when not -standin)")
+	fs.StringVar(&c.Token, "token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
+	fs.StringVar(&c.Order, "order", "", "a person's order, given to the store at the start")
+	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
+	fs.StringVar(&c.Results, "results", keeper.ResultsInUser, "how a tool's result is laid: user or tool")
+	fs.BoolVar(&c.AsText, "calls-as-text", false, "with -results user, lay an earlier answer's calls as text, not native")
+	fs.BoolVar(&c.Window, "window", false, "print the whole window of each item's first call")
 	flag.Parse()
-	if *beeDir == "" || *bodyCmd == "" {
-		fmt.Fprintln(os.Stderr, "usage: beekeeper-run -bee DIR -body 'CMD ARGS' (-standin SCRIPT | -engine URL -token T)")
+	c.Bodies = bodies
+
+	// run.json under -state gives what the command line does not.
+	if c.State != "" {
+		if b, err := os.ReadFile(filepath.Join(c.State, "run.json")); err == nil {
+			var f conf
+			if err := json.Unmarshal(b, &f); err != nil {
+				fmt.Fprintln(os.Stderr, "beekeeper-run: run.json:", err)
+				os.Exit(Fell)
+			}
+			set := map[string]bool{}
+			fs.Visit(func(x *flag.Flag) { set[x.Name] = true })
+			pick := func(name string, dst *string, v string) {
+				if !set[name] && v != "" {
+					*dst = v
+				}
+			}
+			pick("bee", &c.Bee, f.Bee)
+			pick("role", &c.Role, f.Role)
+			pick("adapter", &c.Adapter, f.Adapter)
+			pick("grant", &c.Grant, f.Grant)
+			pick("way", &c.Way, f.Way)
+			pick("bridge", &c.Bridge, f.Bridge)
+			pick("standin", &c.Standin, f.Standin)
+			pick("engine", &c.Engine, f.Engine)
+			pick("token", &c.Token, f.Token)
+			pick("order", &c.Order, f.Order)
+			pick("results", &c.Results, f.Results)
+			if !set["body"] {
+				c.Bodies = f.Bodies
+			}
+			if !set["items"] && f.Items > 0 {
+				c.Items = f.Items
+			}
+			c.BodyArgs = f.BodyArgs
+			c.AsText = c.AsText || f.AsText
+			c.Window = c.Window || f.Window
+		}
+	}
+	if c.Bee == "" {
+		fmt.Fprintln(os.Stderr, "usage: beekeeper-run -bee DIR [-role R] [-state DIR] [-grant FILE] [-standin SCRIPT | -engine URL -token T]")
 		os.Exit(2)
 	}
-	if err := run(*beeDir, *roleName, *adName, *bodyCmd, *bodyIn, *bridge, *script, *url, *token, *stateDir, *items, *results, *asText, *window); err != nil {
+	code, err := run(c)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "beekeeper-run:", err)
-		os.Exit(1)
+		os.Exit(Fell)
 	}
+	os.Exit(code)
 }
 
 // tally is what the closing account counts as the run goes.
@@ -79,104 +171,357 @@ type tally struct {
 	wakes    int
 }
 
-func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, stateDir string, items int, results string, asText, showWindow bool) error {
+// grant is the least of leash's grant the runner reads (tend.Grant): the
+// verbs she may act with and the folders she may reach. "*" is anything.
+type grant struct {
+	Flight string   `json:"flight"`
+	Acts   []string `json:"acts"`
+	Reach  []string `json:"reach"`
+	// Links is leash's form: a chain, whose last link says what she may do
+	// (leash.Grant's Acts() and Reach()). The runner judges nothing of the
+	// chain; tend has, before it started her.
+	Links []struct {
+		Acts  []string `json:"acts"`
+		Reach []string `json:"reach"`
+	} `json:"links"`
+}
+
+// narrow keeps her card to the grant: only the acts both hold, and the
+// folders the grant reaches inside what the card reaches. A card that
+// reaches no folder (one the keeper is to fill, as the writer's and the
+// queen's) takes the grant's folders, since the grant is the keeper's word.
+func narrow(card *spine.Card, g grant) []string {
+	var notes []string
+	has := func(l []string, s string) bool {
+		for _, x := range l {
+			if x == s {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(g.Acts, "*") {
+		var keep []spine.CardAct
+		for _, a := range card.Acts {
+			if has(g.Acts, a.Verb) {
+				keep = append(keep, a)
+			} else {
+				notes = append(notes, "act "+a.Verb+" is on her card and not in the grant: left out")
+			}
+		}
+		card.Acts = keep
+	}
+	if has(g.Reach, "*") {
+		return notes
+	}
+	home, _ := os.UserHomeDir()
+	clean := func(p string) string {
+		if p == "~" || strings.HasPrefix(p, "~/") {
+			p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+		}
+		return filepath.Clean(p)
+	}
+	inside := func(a, b string) bool { a, b = clean(a), clean(b); return a == b || strings.HasPrefix(a, b+"/") }
+	if len(card.Reach) == 0 {
+		for _, r := range g.Reach {
+			card.Reach = append(card.Reach, clean(r))
+		}
+		return notes
+	}
+	var reach []string
+	for _, cr := range card.Reach {
+		for _, gr := range g.Reach {
+			switch {
+			case inside(cr, gr):
+				reach = append(reach, clean(cr))
+			case inside(gr, cr):
+				reach = append(reach, clean(gr))
+			}
+		}
+	}
+	if len(reach) < len(card.Reach) {
+		notes = append(notes, fmt.Sprintf("reach narrowed to the grant: %v", reach))
+	}
+	card.Reach = reach
+	return notes
+}
+
+// proc is one process the runner started: a body, or a sense told receipts.
+type proc struct {
+	name string
+	cmd  *exec.Cmd
+	in   io.WriteCloser
+	lobe *wire.Body // a sense joined to be told receipts (WORKAROUND, wire/body.go)
+	line *spine.LinePlug
+}
+
+func run(c conf) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	t := &tally{outcomes: map[string]int{}}
 
 	// --- the bee, as data ---
-	bee, err := caste.Load(beeDir)
+	bee, err := caste.Load(c.Bee)
 	if err != nil {
-		return fmt.Errorf("her folder: %w", err)
+		return Fell, fmt.Errorf("her folder: %w", err)
 	}
 	role := bee.Roles[0]
 	for _, r := range bee.Roles {
-		if r.Name == roleName {
+		if r.Name == c.Role {
 			role = r
+		}
+	}
+	if c.Role != "" && role.Name != c.Role {
+		return Fell, fmt.Errorf("%s has no role %q", bee.Name, c.Role)
+	}
+	for _, n := range role.Card.NeverClosed {
+		if n == "thread" {
+			return Fell, fmt.Errorf("role %s keeps a thread that is never closed: it is a conversation, and the runner works a steward (owed: a door for a person's words, keeper.Conversation joined to wake rules)", role.Name)
 		}
 	}
 	var world *cc.World
 	for _, a := range bee.Adapters {
-		if a.World != nil && (adName == "" || a.Name == adName) && world == nil {
+		if a.World != nil && (c.Adapter == "" || a.Name == c.Adapter) && world == nil {
 			world = a.World
 		}
 	}
 	if world == nil {
-		return fmt.Errorf("no adapter of %s speaks for a world", bee.Name)
+		return Fell, fmt.Errorf("no adapter of %s speaks for a world", bee.Name)
 	}
-	if stateDir == "" {
+	if c.State == "" {
 		home, _ := os.UserHomeDir()
-		stateDir = filepath.Join(home, ".local/share/beekeeper/bees", bee.Name)
+		c.State = filepath.Join(home, ".local/share/beekeeper/bees", bee.Name)
 	}
-	fmt.Printf("== %s, role %s, world %s; state under %s\n", bee.Name, role.Name, world.Name, stateDir)
+	if err := os.MkdirAll(c.State, 0o700); err != nil {
+		return Fell, err
+	}
+	fmt.Printf("== %s, role %s, world %s; her flight's folder %s\n", bee.Name, role.Name, world.Name, c.State)
 
-	// --- the spine, under her card, with her body plugged in ---
-	sp := spine.New(&role.Card, nil, nil)
-	argv := strings.Fields(bodyCmd)
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = bodyIn
-	cmd.Stderr = os.Stderr
-	if bridge != "" {
-		kv := bridge
-		if !strings.Contains(kv, "=") {
-			kv = "RIMWORLD_BRIDGE_JSON=" + bridge
+	// --- her card, kept to her grant ---
+	card := role.Card
+	if c.Grant != "" {
+		b, err := os.ReadFile(c.Grant)
+		if err != nil {
+			return Fell, fmt.Errorf("her grant: %w", err)
 		}
-		cmd.Env = append(os.Environ(), kv)
+		var g grant
+		if err := json.Unmarshal(b, &g); err != nil {
+			return Fell, fmt.Errorf("her grant: %w", err)
+		}
+		if n := len(g.Links); n > 0 {
+			g.Acts, g.Reach = g.Links[n-1].Acts, g.Links[n-1].Reach
+		}
+		for _, n := range narrow(&card, g) {
+			fmt.Println("== grant:", n)
+		}
+		var verbs []string
+		for _, a := range card.Acts {
+			verbs = append(verbs, a.Verb)
+		}
+		fmt.Printf("== her grant %s: acts %s; reach %v\n", g.Flight, strings.Join(verbs, " "), card.Reach)
 	}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("her body: %w", err)
-	}
-	defer func() { in.Close(); cmd.Wait() }()
-	body, err := wire.JoinBody(out, in)
-	if err != nil {
-		return err
-	}
-	if err := sp.Plug(body.Plug, body); err != nil {
-		return fmt.Errorf("plugging her body: %w", err)
-	}
-	var verbs []string
-	for _, d := range body.Plug.Does {
-		verbs = append(verbs, d.Verb)
-	}
-	fmt.Printf("== her body %q is plugged in: %d senses, acts %s\n", body.Plug.Name, len(body.Plug.Senses), strings.Join(verbs, " "))
+	sp := spine.New(&card, nil, nil)
 
-	// --- centralComplex, with her world; mushroomBody ---
-	store, err := cc.Open(filepath.Join(stateDir, "store"), world, &role.Character)
-	if err != nil {
-		return err
+	// --- what the world says, queued for the store at a step boundary ---
+	var qmu sync.Mutex
+	var tapped []contracts.Reading  // said by the spine already (line plugs): for the store
+	var own []contracts.Reading     // the runner's own readings and its senses': for the spine and the store
+	var outside []contracts.Receipt // receipts of acts that came from outside
+	poke := make(chan struct{}, 1)
+	nudge := func() {
+		select {
+		case poke <- struct{}{}:
+		default:
+		}
 	}
-	defer store.Close()
-	mem, err := mb.Open(filepath.Join(stateDir, "memory"), mb.Options{})
-	if err != nil {
-		return err
-	}
-	defer mem.Close()
 
-	// --- the engine, and a share ---
-	var eng engine.Engine
-	if script != "" {
-		s, err := standin.LoadScript(script, 16384)
+	// --- her bodies, each a process on the spine's wire ---
+	var procs []*proc
+	movers := 0 // bodies whose stream is open: the world can still move
+	var moversMu sync.Mutex
+	start := func(name string, argv []string, dir string, env []string) error {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir, cmd.Stderr = dir, os.Stderr
+		cmd.Env = append(os.Environ(), env...)
+		if c.Bridge != "" {
+			kv := c.Bridge
+			if !strings.Contains(kv, "=") {
+				kv = "RIMWORLD_BRIDGE_JSON=" + c.Bridge
+			}
+			cmd.Env = append(cmd.Env, kv)
+		}
+		in, err := cmd.StdinPipe()
 		if err != nil {
 			return err
 		}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		p := &proc{name: name, cmd: cmd, in: in}
+		procs = append(procs, p)
+		br := bufio.NewReader(out)
+		first, err := br.ReadBytes('\n')
+		if err != nil {
+			return fmt.Errorf("%s said nothing before its stream ended", name)
+		}
+		m, err := contracts.ParseMessage(first)
+		if err != nil || m.Plug == nil {
+			return fmt.Errorf("%s: its first line is not a plug", name)
+		}
+		rest := io.MultiReader(bytes.NewReader(first), br)
+		if m.Plug.Kind == "lobe" && len(m.Plug.Does) == 0 {
+			body, err := wire.JoinBody(rest, in)
+			if err != nil {
+				return err
+			}
+			if err := sp.Plug(body.Plug, body); err != nil {
+				return fmt.Errorf("plugging %s: %w", name, err)
+			}
+			p.lobe = body
+			go func() {
+				for range body.Arrived() {
+					qmu.Lock()
+					own = append(own, body.Take()...)
+					qmu.Unlock()
+					nudge()
+				}
+			}()
+			fmt.Printf("== %s plugged in as a sense told receipts: %q, %d senses\n", name, body.Plug.Name, len(body.Plug.Senses))
+			return nil
+		}
+		lp, err := sp.PlugLinesWith(ctx, rest, in, spine.LineOptions{Tap: func(m contracts.Message) {
+			if m.Reading != nil {
+				qmu.Lock()
+				tapped = append(tapped, *m.Reading)
+				qmu.Unlock()
+				nudge()
+			}
+		}})
+		if err != nil {
+			return fmt.Errorf("plugging %s: %w", name, err)
+		}
+		p.line = lp
+		moversMu.Lock()
+		movers++
+		moversMu.Unlock()
+		go func() {
+			<-lp.Done
+			moversMu.Lock()
+			movers--
+			moversMu.Unlock()
+			fmt.Printf("\n== %s's stream has ended\n", name)
+			nudge()
+		}()
+		var verbs []string
+		for _, d := range lp.Plug.Does {
+			verbs = append(verbs, d.Verb)
+		}
+		fmt.Printf("== %s plugged in: %q, %d senses, acts %s\n", name, lp.Plug.Name, len(lp.Plug.Senses), strings.Join(verbs, " "))
+		return nil
+	}
+	defer func() {
+		for _, p := range procs {
+			p.in.Close()
+			p.cmd.Wait()
+		}
+	}()
+	for _, a := range bee.Adapters {
+		if a.Body == nil {
+			continue
+		}
+		var argv []string
+		var dir string
+		if a.Body.Go != "" {
+			// Built from her folder into her flight's folder, and run at the
+			// top of the module, where a body's own arguments are read from.
+			bin := filepath.Join(c.State, "bin", a.Name+"-body")
+			gobin, err := exec.LookPath("go")
+			if err != nil {
+				gobin = filepath.Join(runtime.GOROOT(), "bin", "go")
+			}
+			build := exec.CommandContext(ctx, gobin, "build", "-o", bin, a.Body.Go)
+			build.Dir, build.Stdout, build.Stderr = bee.Dir, os.Stderr, os.Stderr
+			if err := build.Run(); err != nil {
+				return Fell, fmt.Errorf("building %s's body: %w", a.Name, err)
+			}
+			argv, dir = []string{bin}, moduleRoot(bee.Dir)
+		} else {
+			argv, dir = append([]string{}, a.Body.Run...), filepath.Join(bee.Dir, "adapters", a.Name)
+		}
+		argv = append(append(argv, a.Body.Args...), c.BodyArgs[a.Name]...)
+		var env []string
+		for k, v := range a.Body.Env {
+			env = append(env, k+"="+v)
+		}
+		if err := start(a.Name+" body", argv, dir, env); err != nil {
+			return Fell, err
+		}
+	}
+	for i, b := range c.Bodies {
+		if err := start(fmt.Sprintf("body %d", i+1), strings.Fields(b), "", nil); err != nil {
+			return Fell, err
+		}
+	}
+
+	// --- ganglia's hands, under her flight's folder ---
+	// A run is said as a "command" reading, once, for every bee, by ganglia's
+	// run hand, unless a body of hers says commands itself.
+	commands := true
+	for _, p := range sp.Plugged() {
+		for _, x := range p.Senses {
+			if x.Name == "command" {
+				commands = false
+			}
+		}
+	}
+	if err := wire.PlugHandsWith(sp, filepath.Join(c.State, "keep"), commands); err != nil {
+		return Fell, err
+	}
+
+	// --- centralComplex, with her world; mushroomBody ---
+	store, err := cc.Open(filepath.Join(c.State, "store"), world, &role.Character)
+	if err != nil {
+		return Fell, err
+	}
+	defer store.Close()
+	var mopt mb.Options
+	if o, err := mb.ReadOptions(filepath.Join(bee.Dir, "memory.json")); err == nil {
+		mopt = o // her own limits
+	}
+	mem, err := mb.Open(filepath.Join(c.State, "memory"), mopt)
+	if err != nil {
+		return Fell, err
+	}
+	defer mem.Close()
+	defer func() {
+		// The count is what memory is judged by: written at every end.
+		if f, err := os.Create(filepath.Join(c.State, "memory", "count.jsonl")); err == nil {
+			mem.WriteCount(f)
+			f.Close()
+		}
+	}()
+
+	// --- the engine, and a share ---
+	var eng engine.Engine
+	if c.Standin != "" {
+		s, err := standin.LoadScript(c.Standin, 16384)
+		if err != nil {
+			return Fell, err
+		}
 		eng = s
 	} else {
-		eng = engine.NewEasy(url, token)
+		eng = engine.NewEasy(c.Engine, c.Token)
 	}
 	share, err := eng.Attach(ctx, engine.Profile{Name: bee.Name, Slots: 1, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192})
 	if err != nil {
 		if a, ok := err.(*engine.Away); ok {
 			fmt.Println("== [fact]", a.Error())
 		} else {
-			return fmt.Errorf("attach: %w", err)
+			return Fell, fmt.Errorf("attach: %w", err)
 		}
 	} else {
 		fmt.Printf("== the engine gave a share: context %d, model %s\n", share.Context, share.Model)
@@ -210,25 +555,35 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 				}
 			}
 		}
-		id, err := store.Ordered("wake: "+ev.Rule, fmt.Sprintf("%s: %s %s", ev.Rule, thing, clip(string(says), 200)))
+		for _, a := range world.Asks {
+			if a.Reading == ev.Reading.Name {
+				fmt.Println("      an ask of her world: the store raises it as an order")
+				return
+			}
+		}
+		// A wake no goal covers is an ask with no person behind it: the
+		// store takes it at its door for that (Woken), tracked like an order.
+		id, err := store.Woken(ev.Rule, fmt.Sprintf("%s: %s %s", ev.Rule, thing, clip(string(says), 200)))
 		if err != nil {
 			fmt.Println("      the store did not take it:", err)
 			return
 		}
-		fmt.Printf("      no goal covers it: handed to the store as order %s, by the wake rule\n", id)
+		fmt.Printf("      no goal covers it: the store takes it as an ask, order %s, raised by the wake rule\n", id)
 	}
 	apply := func() {
-		rs := body.Take()
+		qmu.Lock()
+		said, ours, outs := tapped, own, outside
+		tapped, own, outside = nil, nil, nil
+		qmu.Unlock()
 		var names []string
-		for _, r := range rs {
-			news, err := sp.Say(ctx, r)
-			if err != nil {
+		for _, r := range ours {
+			if _, err := sp.Say(ctx, r); err != nil {
 				fmt.Printf("      the spine refused a reading %s: %v\n", thingOf(r), err)
 				continue
 			}
-			if !news {
-				continue
-			}
+			said = append(said, r)
+		}
+		for _, r := range said {
 			if err := store.Read(r); err != nil {
 				fmt.Printf("      the store did not take %s: %v\n", thingOf(r), err)
 			}
@@ -236,6 +591,13 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 		}
 		if len(names) > 0 {
 			fmt.Printf("\nWORLD %d readings: %s\n", len(names), clip(strings.Join(names, "; "), 600))
+		}
+		for _, rc := range outs {
+			if rc.Outcome == contracts.Refused && rc.Refusal != nil {
+				store.Refused(rc)
+			} else if err := store.Receipt(rc); err != nil {
+				fmt.Println("      the store did not take an outside receipt:", err)
+			}
 		}
 		b := store.Board()
 		for _, m := range b.Moved {
@@ -256,14 +618,9 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 		// A verdict that landed goes to memory, as a case.
 		for _, v := range store.Verdicts(verdictSeq) {
 			verdictSeq = v.Seq
-			if tier := tierOf(b, v.Objective); strings.TrimSpace(v.Did) == "" || (tier != "objective" && tier != "idle") {
-				// Nothing was done for it (a standing goal read off the world):
-				// the present state alone is not a case.
-				continue
-			}
-			id, err := mem.SettleFrom(v)
+			id, err := mem.SettleFrom(v) // memory refuses the kinds it does not take
 			if err != nil {
-				fmt.Printf("MEMORY not kept (%s %s): %v\n", v.Objective, v.Result, err)
+				fmt.Printf("MEMORY not a case (%s on %s %s): %v\n", v.On, v.Objective, v.Result, err)
 			} else {
 				fmt.Printf("MEMORY case %s kept: on %s, did %s: %s by %s\n", id, v.Objective, clip(v.Did, 80), v.Result, v.Check)
 			}
@@ -273,10 +630,99 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 		}
 	}
 
+	// What the runner does on a receipt of hers, before the store takes it:
+	// a sense told receipts is told, and a run is said as a command.
+	after := func(r keeper.Receipt) {
+		rc := wire.ToReceipt(r, bee.Name)
+		worked := rc.Outcome == contracts.Ran || rc.Outcome == contracts.AlreadySo || rc.Outcome == contracts.Failed
+		if !worked {
+			return
+		}
+		for _, p := range procs {
+			if p.lobe != nil {
+				p.lobe.Tell(ctx, rc) // its readings came before its answer
+				rs := p.lobe.Take()
+				qmu.Lock()
+				own = append(own, rs...)
+				qmu.Unlock()
+			}
+		}
+	}
+
+	// --- acts from outside: those left while she rested, then a socket ---
+	doOutside := func(call contracts.Call, from string) contracts.Receipt {
+		rc := sp.Act(ctx, call)
+		fmt.Printf("\nOUTSIDE act %s %v (%s) -> %s %s\n", call.Act, call.Args, from, rc.Outcome, clip(rc.Said, 120))
+		qmu.Lock()
+		outside = append(outside, rc)
+		qmu.Unlock()
+		nudge()
+		return rc
+	}
+	if c.Way != "" {
+		// Her line to the Hive: tend is a plug on her spine (its first line
+		// is its plug, then readings; her "wake" goes to it), and a call it
+		// sends up the line is an act from outside, put through her gate and
+		// answered with its one receipt.
+		conn, err := net.Dial("unix", c.Way)
+		if err != nil {
+			return Fell, fmt.Errorf("tend's line: %w", err)
+		}
+		defer conn.Close()
+		var wmu sync.Mutex
+		w := writerFunc(func(b []byte) (int, error) { wmu.Lock(); defer wmu.Unlock(); return conn.Write(b) })
+		plugSide, toPlug := io.Pipe()
+		go func() {
+			sc := bufio.NewScanner(conn)
+			sc.Buffer(make([]byte, 64<<10), 16<<20)
+			for sc.Scan() {
+				if m, err := contracts.ParseMessage(sc.Bytes()); err == nil && m.Call != nil {
+					go func(call contracts.Call) {
+						rc := doOutside(call, "from outside, by tend's line")
+						w.Write(contracts.Message{Receipt: &rc}.Line())
+					}(*m.Call)
+					continue
+				}
+				toPlug.Write(append(append([]byte{}, sc.Bytes()...), '\n'))
+			}
+			toPlug.Close()
+		}()
+		lp, err := sp.PlugLinesWith(ctx, plugSide, w, spine.LineOptions{Tap: func(m contracts.Message) {
+			if m.Reading != nil {
+				qmu.Lock()
+				tapped = append(tapped, *m.Reading)
+				qmu.Unlock()
+				nudge()
+			}
+		}})
+		if err != nil {
+			return Fell, fmt.Errorf("plugging tend: %w", err)
+		}
+		fmt.Printf("== tend's line is up: %q plugged in\n", lp.Plug.Name)
+	}
+
+	// The door: the runner says a person's order as the happening her world
+	// takes orders by, unless a body says it.
+	doors := map[string]string{} // order id -> the door whose words asked
+	if len(world.Orders) > 0 {
+		claimed := false
+		for _, p := range sp.Plugged() {
+			for _, x := range p.Senses {
+				claimed = claimed || x.Name == world.Orders[0].Reading
+			}
+		}
+		if !claimed {
+			if err := sp.Plug(contracts.Plug{Name: "door", Kind: "lobe",
+				Senses: []contracts.SenseDecl{{Name: world.Orders[0].Reading, Kind: contracts.Happening}}}, nil); err != nil {
+				return Fell, err
+			}
+		}
+	}
+
 	// --- the steward ---
 	set := keeper.Defaults()
-	set.Results, set.CallsAsText = results, asText
-	mind := &keeper.Mind{Engine: traced{eng, showWindow},
+	set.Results, set.CallsAsText = c.Results, c.AsText
+	mind := &keeper.Mind{Engine: traced{eng, c.Window},
 		OnCall: func(r keeper.CallReport) {
 			t.calls++
 			t.read += r.Numbers.Prompt
@@ -286,13 +732,44 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 			fmt.Printf("      tokens: %d read, %d from the cache, %d made, %s\n", r.Numbers.Prompt, r.Numbers.Cached, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond))
 		},
 		OnAway: func(a *engine.Away) { fmt.Println("      [fact] the mind is away:", a.Error()) }}
+	var does []contracts.ActDecl
+	onCard := map[string]bool{}
+	for _, a := range card.Acts {
+		onCard[a.Verb] = true
+	}
+	for _, p := range sp.Plugged() {
+		for _, d := range p.Does {
+			if onCard[d.Verb] {
+				does = append(does, d)
+			}
+		}
+	}
+	sort.Slice(does, func(i, j int) bool { return does[i].Verb < does[j].Verb })
+	lists := map[string]bool{}
+	for _, d := range does {
+		for _, x := range d.Args {
+			if x.Kind == "list" {
+				lists[d.Verb+"."+x.Name] = true
+			}
+		}
+	}
 	st := &keeper.Steward{Mind: mind,
-		Agenda:    agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
-		Hands:     hands{gate: wire.Gate{Spine: sp}, t: t},
+		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
+		Hands: hands{sp: sp, t: t, lists: lists, after: after,
+			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
+			record:  func(s string) { mem.Record("spine", "receipt", s) },
+			asked: func(goal string) string {
+				for _, g := range store.Board().Goals {
+					if g.ID == goal && g.Order != "" {
+						return doors[g.Order]
+					}
+				}
+				return ""
+			}},
 		Memory:    memory{wire.Memory{Mem: mem}, store},
-		Acts:      wire.WorldActs(body.Plug.Does, world),
+		Acts:      wire.WorldActs(does, world),
 		Settings:  set,
-		Shelf:     &keeper.Shelf{Dir: filepath.Join(stateDir, "kept")},
+		Shelf:     &keeper.Shelf{Dir: filepath.Join(c.State, "kept")},
 		Situation: []keeper.Field{{Name: "bee", Value: bee.Name}, {Name: "world", Value: world.Name}},
 		OnStep: func(s string) {
 			if strings.HasPrefix(s, "proposed ") && strings.Contains(s, ": refused (") {
@@ -307,271 +784,233 @@ func run(beeDir, roleName, adName, bodyCmd, bodyIn, bridge, script, url, token, 
 				fmt.Printf("      %s\n", s)
 			}
 		}}
-	if showWindow {
+	if c.Window {
 		windowOnce = true
+	}
+	var verbs []string
+	for _, d := range does {
+		verbs = append(verbs, d.Verb)
+	}
+	fmt.Printf("== offered to the mind: %s\n", strings.Join(verbs, " "))
+
+	inbox := filepath.Join(c.State, "inbox")
+	if ents, err := os.ReadDir(inbox); err == nil {
+		for _, e := range ents {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".receipt.json") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(inbox, name))
+			var call contracts.Call
+			if err == nil {
+				err = json.Unmarshal(b, &call)
+			}
+			if err != nil {
+				fmt.Printf("== inbox %s: %v\n", name, err)
+				continue
+			}
+			rc := doOutside(call, "left in her inbox while she rested")
+			out, _ := json.MarshalIndent(rc, "", "  ")
+			os.WriteFile(filepath.Join(inbox, strings.TrimSuffix(name, ".json")+".receipt.json"), out, 0o600)
+			os.Remove(filepath.Join(inbox, name))
+		}
+	}
+	// With no Hive (no -way), acts from outside come on a socket in her folder.
+	sock := filepath.Join(c.State, "act.sock")
+	var ln net.Listener
+	if c.Way == "" {
+		os.Remove(sock)
+		ln, err = net.Listen("unix", sock)
+		if err != nil {
+			return Fell, fmt.Errorf("the socket for acts from outside: %w", err)
+		}
+		defer func() { ln.Close(); os.Remove(sock) }()
+	}
+	go func() {
+		if ln == nil {
+			return
+		}
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				sc := bufio.NewScanner(conn)
+				sc.Buffer(make([]byte, 64<<10), 4<<20)
+				if !sc.Scan() {
+					return
+				}
+				m, err := contracts.ParseMessage(sc.Bytes())
+				if err != nil || m.Call == nil {
+					conn.Write([]byte(`{"problem": {"about": "line", "why": "send one line: {\"call\": ...}"}}` + "\n"))
+					return
+				}
+				rc := doOutside(*m.Call, "from outside, on her socket")
+				conn.Write(contracts.Message{Receipt: &rc}.Line())
+			}()
+		}
+	}()
+
+	// --- what she was asked ---
+	asked, by, door, woken, mine := c.Order, "keeper", "typed:keeper", false, ""
+	rec := filepath.Join(c.State, "record.json") // tend's record of the flight
+	if _, err := os.Stat(rec); err != nil {
+		rec = filepath.Join(c.State, "flight.json") // its first name
+	}
+	if b, err := os.ReadFile(rec); err == nil {
+		var rec struct{ Asked, By string }
+		json.Unmarshal(b, &rec)
+		if rec.Asked != "" {
+			asked, by, door = rec.Asked, "tend", "tend"
+			if rec.By != "" {
+				by, woken = rec.By, true // a woken flight ends with the one task she was woken for
+			}
+		}
+	}
+	if asked != "" {
+		known := false
+		for _, o := range store.Board().Orders {
+			known = known || o.Words == asked
+		}
+		if !known {
+			who := by
+			if by == "keeper" {
+				who = "person"
+			}
+			mem.Record(who, "words", by+": "+asked)
+			if len(world.Orders) > 0 {
+				// Her world takes orders as a happening: the runner is the door
+				// that says it, and the store raises the order from it.
+				o := world.Orders[0]
+				r := contracts.Reading{Name: o.Reading, Kind: contracts.Happening, At: time.Now(),
+					Says:  map[string]any{o.Words: asked, o.By: by},
+					Known: contracts.Known{By: "door", How: contracts.Told, Route: door}}
+				qmu.Lock()
+				own = append(own, r)
+				qmu.Unlock()
+				fmt.Printf("== asked, by %s, through %s: said as %s\n", by, door, o.Reading)
+			} else {
+				id, err := store.Ordered(by, asked)
+				if err != nil {
+					return Fell, err
+				}
+				fmt.Printf("== asked, by %s: %q (order %s)\n", by, asked, id)
+			}
+		}
+	}
+	apply()
+	for _, o := range store.Board().Orders {
+		if o.Words == asked && asked != "" {
+			doors[o.ID] = door
+			if woken {
+				mine = o.ID
+			}
+		}
+	}
+	if len(card.Wakes) == 0 {
+		// A card with no wake rules is woken by being started: tend's start,
+		// or a rousing, is the event.
+		fmt.Println("\nWAKE  her start: her card has no wake rules, so being flown is what wakes her")
+		t.wakes++
+		wakes++
 	}
 
 	// --- the run: on events only ---
+	code := Landed
 	for ctx.Err() == nil {
 		apply()
+		if mine != "" && orderOver(store, mine) {
+			break
+		}
 		if wakes > 0 {
 			wakes = 0
-			if away := work(ctx, st, items); away {
+			if away := work(ctx, st, c.Items, func() bool { return mine != "" && orderOver(store, mine) }); away {
 				wakes = 0 // what woke during it waits for the next wake
+				moversMu.Lock()
+				m := movers
+				moversMu.Unlock()
+				if m == 0 {
+					break
+				}
 			}
 			continue
 		}
-		if body.Ended() {
-			fmt.Println("\n== her body has ended; nothing is waiting")
-			break
+		moversMu.Lock()
+		m := movers
+		moversMu.Unlock()
+		if m == 0 {
+			break // no body can move the world: what is owed waits for an event
 		}
 		select {
-		case <-body.Arrived():
+		case <-poke:
+		case <-sp.Woken(): // an event is waiting
 		case <-ctx.Done():
 		}
 	}
+	apply()
 	account(store, t)
-	return nil
+	if mine != "" {
+		for _, o := range store.Board().Orders {
+			if o.ID == mine && o.State == "done" {
+				fmt.Printf("== LANDED (%d): the task she was woken for is done: %s\n", Landed, o.Why)
+				return Landed, nil
+			}
+			if o.ID == mine && o.State == "blocked" {
+				fmt.Printf("== FELL (%d): the task she was woken for is blocked: %s\n", Fell, o.Why)
+				return Fell, nil
+			}
+		}
+	}
+	if owed := owedNow(store); len(owed) > 0 {
+		code = Rests
+		fmt.Printf("== RESTS (%d): owed, and nothing can move it until an event: %s\n", Rests, strings.Join(owed, "; "))
+	} else {
+		fmt.Printf("== LANDED (%d): nothing is owed\n", Landed)
+	}
+	return code, nil
 }
 
-// work takes items, at a step boundary each, and works each until code ends
-// it, until the agenda has nothing to do, the mind is away, or the bound.
-func work(ctx context.Context, st *keeper.Steward, most int) (away bool) {
-	for n := 0; n < most && ctx.Err() == nil; n++ {
-		it, err := st.Agenda.Next()
-		if err != nil {
-			fmt.Println("      the store:", err)
-			return false
-		}
-		if it.Kind == "rest" {
-			fmt.Printf("\nREST  %s: the mind is not asked\n", it.Says)
-			return false
-		}
-		end, err := st.WorkItem(ctx, it)
-		if err != nil {
-			fmt.Println("      the steward:", err)
-			return false
-		}
-		why := end.Status
-		if why == "" && end.Away != nil {
-			why = "the mind is away"
-		}
-		fmt.Printf("ENDED %s after %d step(s): %s\n", it.ID, end.Steps, why)
-		if end.Away != nil {
-			fmt.Println("      the mind is away; the next wake asks again")
-			return true
+// orderOver says whether an order is done or blocked.
+func orderOver(s *cc.Store, id string) bool {
+	for _, o := range s.Board().Orders {
+		if o.ID == id {
+			return o.State == "done" || o.State == "blocked"
 		}
 	}
 	return false
 }
 
-// agenda is the store, saying what the world said before every step: a
-// step boundary is where readings enter the board.
-type agenda struct {
-	wire.Agenda
-	apply func()
-}
-
-func (a agenda) Wake() (keeper.Board, error) { a.apply(); return a.Agenda.Wake() }
-func (a agenda) Peek() keeper.Item           { a.apply(); return a.Agenda.Peek() }
-
-// Receipt hands the store the receipt first, then what the world said after
-// it, so the check runs on the next reading.
-func (a agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
-	f, err := a.Agenda.Receipt(r)
-	a.apply()
-	return f, err
-}
-
-// memory recalls for the present situation as the store says it (the
-// world, and the objective held with its check), the same fields a verdict
-// is kept under, so a case comes back where it was made.
-type memory struct {
-	wire.Memory
-	store *cc.Store
-}
-
-func (m memory) Recall(_ []keeper.Field, objective string) []keeper.Recalled {
-	var f []keeper.Field
-	for _, p := range m.store.Situation() {
-		f = append(f, keeper.Field{Name: p.Name, Value: p.Value})
-	}
-	return m.Memory.Recall(f, objective)
-}
-
-// hands is the gate, telling each act and its receipt.
-type hands struct {
-	gate wire.Gate
-	t    *tally
-}
-
-func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
-	args, _ := json.Marshal(c.Args)
-	ex := ""
-	if c.Expect != nil {
-		ex = fmt.Sprintf(", expecting %s %v", c.Expect.Kind, c.Expect.Args)
-	}
-	fmt.Printf("ACT   %s %s%s -> the gate\n", c.Act, args, ex)
-	r := h.gate.Act(ctx, c)
-	h.t.outcomes[r.Outcome]++
-	line := fmt.Sprintf("      receipt: %s", r.Outcome)
-	if r.Said != "" {
-		line += ": " + clip(r.Said, 160)
-	}
-	if f := r.Refusal; f != nil {
-		line += fmt.Sprintf(" [rule %s; lifts: %s", f.Rule, f.Lifts)
-		if len(f.Valid) > 0 {
-			line += "; valid: " + strings.Join(f.Valid, ", ")
-		}
-		line += "]"
-	}
-	fmt.Println(line)
-	return r
-}
-
-var windowOnce bool
-
-// traced is the engine, telling what was asked and what was proposed.
-type traced struct {
-	engine.Engine
-	window bool
-}
-
-func (e traced) Chat(ctx context.Context, q engine.Request, onDelta func(string)) (engine.Reply, error) {
-	last := q.Messages[len(q.Messages)-1].Content
-	lines := strings.Split(strings.TrimSpace(last), "\n")
-	asked := lines[len(lines)-1]
-	var told []string
-	for i, l := range lines[:len(lines)-1] {
-		if strings.HasSuffix(l, "Still owed:") {
-			for _, o := range lines[i+1 : len(lines)-1] {
-				if !strings.HasPrefix(o, "  ") {
-					break
-				}
-				l += " " + strings.TrimSpace(o)
-			}
-		}
-		if strings.HasPrefix(l, "[beeKeeper] ") && !strings.HasPrefix(l, "[beeKeeper] The board") && !strings.HasPrefix(l, "[beeKeeper] Done on") &&
-			!strings.HasPrefix(l, "[beeKeeper] What your last") && !strings.Contains(l, "):") {
-			told = append(told, l)
+// owedNow is what is still owed: an open order, or an objective or idle goal
+// open and neither stalled nor dropped.
+func owedNow(s *cc.Store) []string {
+	b := s.Board()
+	var out []string
+	for _, o := range b.Orders {
+		if o.State == "open" {
+			out = append(out, "order "+o.ID)
 		}
 	}
-	fmt.Printf("ASKED %s\n", strings.TrimPrefix(asked, "[beeKeeper] "))
-	for _, l := range told {
-		fmt.Printf("      told: %s\n", clip(strings.TrimPrefix(l, "[beeKeeper] "), 300))
-	}
-	if e.window && windowOnce {
-		windowOnce = false
-		for _, m := range q.Messages {
-			fmt.Printf("      ---- %s ----\n%s\n", m.Role, indent(m.Content))
+	for _, g := range b.Goals {
+		if (g.Tier == "objective" || g.Tier == "idle") && (g.Status == cc.Owed || g.Status == cc.Unchecked) && !g.Stalled && !g.Dropped {
+			out = append(out, g.ID)
 		}
-	}
-	rep, err := e.Engine.Chat(ctx, q, onDelta)
-	if err != nil {
-		return rep, err
-	}
-	for _, c := range rep.ToolCalls {
-		fmt.Printf("PROP  %s %s\n", c.Function.Name, c.Function.Arguments)
-	}
-	if len(rep.ToolCalls) == 0 && rep.Content != "" {
-		fmt.Printf("PROP  (words) %s\n", clip(rep.Content, 200))
-	}
-	return rep, nil
-}
-
-func statuses(s *cc.Store) map[string]string {
-	out := map[string]string{}
-	for _, g := range s.Board().Goals {
-		if g.Tier == "long" {
-			continue
-		}
-		st := string(g.Status)
-		if g.Stalled {
-			st += ", stalled"
-		}
-		if g.Dropped {
-			st += ", dropped"
-		}
-		if g.Backing != nil {
-			st += " (" + g.Backing.Rung + ")"
-		}
-		out[g.ID] = st
 	}
 	return out
 }
 
-func account(s *cc.Store, t *tally) {
-	b := s.Board()
-	fmt.Println("\n== the account")
-	group := map[string][]string{}
-	for _, g := range b.Goals {
-		if g.Tier != "objective" && g.Tier != "idle" {
-			continue
-		}
-		k := string(g.Status)
-		switch {
-		case g.Dropped:
-			k = "dropped"
-		case g.Stalled:
-			k = "stalled"
-		}
-		group[k] = append(group[k], g.ID+" ("+g.Says+")")
-	}
-	for _, k := range []string{"backed", "failed", "stalled", "no attempt", "dropped", "owed", "unchecked"} {
-		if len(group[k]) > 0 {
-			fmt.Printf("objectives %-10s %s\n", k+":", strings.Join(group[k], "; "))
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+// moduleRoot is the folder above dir that holds go.mod.
+func moduleRoot(dir string) string {
+	d, _ := filepath.Abs(dir)
+	for x := d; x != "/"; x = filepath.Dir(x) {
+		if _, err := os.Stat(filepath.Join(x, "go.mod")); err == nil {
+			return x
 		}
 	}
-	var outs []string
-	for k, n := range t.outcomes {
-		outs = append(outs, fmt.Sprintf("%s %d", k, n))
-	}
-	sort.Strings(outs)
-	fmt.Printf("acts through the gate: %s; proposals refused before the gate (harness or store): %d\n", strings.Join(outs, ", "), t.harness)
-	for _, o := range b.Orders {
-		fmt.Printf("order %s by %s: %s (%s)\n", o.ID, o.By, o.State, clip(o.Why, 120))
-	}
-	pct := 0
-	if t.read > 0 {
-		pct = 100 * t.cached / t.read
-	}
-	fmt.Printf("totals: %d wakes, %d calls, %d tokens read, %d from the cache (%d%%), %d made, %s on the mind\n",
-		t.wakes, t.calls, t.read, t.cached, pct, t.made, t.took.Round(time.Millisecond))
+	return d
 }
-
-func tierOf(b cc.Board, goal string) string {
-	for _, g := range b.Goals {
-		if g.ID == goal {
-			return g.Tier
-		}
-	}
-	return ""
-}
-
-func thingOf(r contracts.Reading) string {
-	if r.Key != "" {
-		return r.Name + "/" + r.Key
-	}
-	return r.Name
-}
-
-func readingLine(r contracts.Reading) string {
-	switch {
-	case r.Unknown:
-		return thingOf(r) + " unknown"
-	case r.Gone:
-		return thingOf(r) + " gone"
-	case r.Unseen:
-		return thingOf(r) + " unseen"
-	}
-	return thingOf(r)
-}
-
-func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
-}
-
-func indent(s string) string { return "      " + strings.ReplaceAll(s, "\n", "\n      ") }

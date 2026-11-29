@@ -1,0 +1,301 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
+	"github.com/CharlesMod/bees/anatomy/spine"
+	"github.com/CharlesMod/bees/anatomy/spine/contracts"
+
+	"github.com/CharlesMod/beekeeper/engine"
+	"github.com/CharlesMod/beekeeper/keeper"
+	"github.com/CharlesMod/beekeeper/wire"
+)
+
+// work takes items, at a step boundary each, and works each until code ends
+// it, until the agenda has nothing to do, the mind is away, or the bound.
+func work(ctx context.Context, st *keeper.Steward, most int, over func() bool) (away bool) {
+	for n := 0; n < most && ctx.Err() == nil && !over(); n++ {
+		it, err := st.Agenda.Next()
+		if err != nil {
+			fmt.Println("      the store:", err)
+			return false
+		}
+		if it.Kind == "rest" {
+			fmt.Printf("\nREST  %s: the mind is not asked\n", it.Says)
+			return false
+		}
+		end, err := st.WorkItem(ctx, it)
+		if err != nil {
+			fmt.Println("      the steward:", err)
+			return false
+		}
+		why := end.Status
+		if why == "" && end.Away != nil {
+			why = "the mind is away"
+		}
+		fmt.Printf("ENDED %s after %d step(s): %s\n", it.ID, end.Steps, why)
+		if end.Away != nil {
+			fmt.Println("      the mind is away; the next wake asks again")
+			return true
+		}
+	}
+	return false
+}
+
+// agenda is the store, saying what the world said before every step: a
+// step boundary is where readings enter the board.
+type agenda struct {
+	wire.Agenda
+	apply func()
+}
+
+func (a agenda) Wake() (keeper.Board, error) { a.apply(); return a.Agenda.Wake() }
+func (a agenda) Peek() keeper.Item           { a.apply(); return a.Agenda.Peek() }
+
+// Receipt hands the store the receipt first, then what the world said after
+// it, so the check runs on the next reading.
+func (a agenda) Receipt(r keeper.Receipt) (*keeper.Refusal, error) {
+	f, err := a.Agenda.Receipt(r)
+	a.apply()
+	return f, err
+}
+
+// memory recalls for the present situation as the store says it (the
+// world, and the objective held with its check), the same fields a verdict
+// is kept under, so a case comes back where it was made.
+type memory struct {
+	wire.Memory
+	store *cc.Store
+}
+
+func (m memory) situation() []keeper.Field {
+	var f []keeper.Field
+	for _, p := range m.store.Situation() {
+		f = append(f, keeper.Field{Name: p.Name, Value: p.Value})
+	}
+	return f
+}
+
+func (m memory) Recall(_ []keeper.Field, objective string) []keeper.Recalled {
+	return m.Memory.Recall(m.situation(), objective)
+}
+
+// Note keeps a pad note under the same situation recall asks for, so it
+// comes back.
+func (m memory) Note(text string, _ []keeper.Field) (string, error) {
+	return m.Memory.Note(text, m.situation())
+}
+
+// hands is the gate, telling each act and its receipt.
+type hands struct {
+	sp      *spine.Spine
+	t       *tally
+	lists   map[string]bool          // "verb.arg" declared a list
+	after   func(keeper.Receipt)     // what the runner does on a receipt, before the store takes it
+	becomes func(contracts.Reading)  // a receipt that is also a reading: said after the store takes it
+	record  func(string)             // the receipt, to memory's record
+	asked   func(goal string) string // the door whose words asked for the goal's order, if a person's
+}
+
+func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
+	args, _ := json.Marshal(c.Args)
+	ex := ""
+	if c.Expect != nil {
+		ex = fmt.Sprintf(", expecting %s %v", c.Expect.Kind, c.Expect.Args)
+	}
+	fmt.Printf("ACT   %s %s%s -> the gate\n", c.Act, args, ex)
+	call := wire.ToCall(c)
+	// Where the call's text came from, for the warden: every argument is the
+	// model's; the door that asked is the order's, when a person gave one.
+	call.Sources = map[string]string{}
+	for k := range call.Args {
+		call.Sources[k] = "model"
+	}
+	if h.asked != nil {
+		call.Asked = h.asked(c.Item)
+	}
+	for k, v := range call.Args {
+		// One line given for an argument declared a list is its words.
+		if s, ok := v.(string); ok && h.lists[c.Act+"."+k] {
+			call.Args[k] = strings.Fields(s)
+		}
+	}
+	rc := h.sp.Act(ctx, call)
+	r := wire.FromReceipt(rc)
+	if rc.Becomes != nil && h.becomes != nil {
+		h.becomes(*rc.Becomes)
+	}
+	if h.record != nil {
+		h.record(fmt.Sprintf("%s %s -> %s: %s", c.Act, args, r.Outcome, clip(r.Said, 200)))
+	}
+	h.t.outcomes[r.Outcome]++
+	line := fmt.Sprintf("      receipt: %s", r.Outcome)
+	if r.Said != "" {
+		line += ": " + clip(r.Said, 160)
+	}
+	if f := r.Refusal; f != nil {
+		line += fmt.Sprintf(" [rule %s; lifts: %s", f.Rule, f.Lifts)
+		if len(f.Valid) > 0 {
+			line += "; valid: " + strings.Join(f.Valid, ", ")
+		}
+		line += "]"
+	}
+	fmt.Println(line)
+	if h.after != nil {
+		h.after(r)
+	}
+	return r
+}
+
+var windowOnce bool
+
+// traced is the engine, telling what was asked and what was proposed.
+type traced struct {
+	engine.Engine
+	window bool
+}
+
+func (e traced) Chat(ctx context.Context, q engine.Request, onDelta func(string)) (engine.Reply, error) {
+	last := q.Messages[len(q.Messages)-1].Content
+	lines := strings.Split(strings.TrimSpace(last), "\n")
+	asked := lines[len(lines)-1]
+	var told []string
+	for i, l := range lines[:len(lines)-1] {
+		if strings.HasSuffix(l, "Still owed:") {
+			for _, o := range lines[i+1 : len(lines)-1] {
+				if !strings.HasPrefix(o, "  ") {
+					break
+				}
+				l += " " + strings.TrimSpace(o)
+			}
+		}
+		if strings.HasPrefix(l, "[beeKeeper] ") && !strings.HasPrefix(l, "[beeKeeper] The board") && !strings.HasPrefix(l, "[beeKeeper] Done on") &&
+			!strings.HasPrefix(l, "[beeKeeper] What your last") && !strings.Contains(l, "):") {
+			told = append(told, l)
+		}
+	}
+	fmt.Printf("ASKED %s\n", strings.TrimPrefix(asked, "[beeKeeper] "))
+	for _, l := range told {
+		fmt.Printf("      told: %s\n", clip(strings.TrimPrefix(l, "[beeKeeper] "), 300))
+	}
+	if e.window && windowOnce {
+		windowOnce = false
+		for _, m := range q.Messages {
+			fmt.Printf("      ---- %s ----\n%s\n", m.Role, indent(m.Content))
+		}
+	}
+	rep, err := e.Engine.Chat(ctx, q, onDelta)
+	if err != nil {
+		return rep, err
+	}
+	for _, c := range rep.ToolCalls {
+		fmt.Printf("PROP  %s %s\n", c.Function.Name, c.Function.Arguments)
+	}
+	if len(rep.ToolCalls) == 0 && rep.Content != "" {
+		fmt.Printf("PROP  (words) %s\n", clip(rep.Content, 200))
+	}
+	return rep, nil
+}
+
+func statuses(s *cc.Store) map[string]string {
+	out := map[string]string{}
+	for _, g := range s.Board().Goals {
+		if g.Tier == "long" {
+			continue
+		}
+		st := string(g.Status)
+		if g.Stalled {
+			st += ", stalled"
+		}
+		if g.Dropped {
+			st += ", dropped"
+		}
+		if g.Backing != nil {
+			st += " (" + g.Backing.Rung + ")"
+		}
+		out[g.ID] = st
+	}
+	return out
+}
+
+func account(s *cc.Store, t *tally) {
+	b := s.Board()
+	fmt.Println("\n== the account")
+	group := map[string][]string{}
+	for _, g := range b.Goals {
+		if g.Tier != "objective" && g.Tier != "idle" {
+			continue
+		}
+		k := string(g.Status)
+		switch {
+		case g.Dropped:
+			k = "dropped"
+		case g.Stalled:
+			k = "stalled"
+		}
+		group[k] = append(group[k], g.ID+" ("+g.Says+")")
+	}
+	for _, k := range []string{"backed", "failed", "stalled", "no attempt", "dropped", "owed", "unchecked"} {
+		if len(group[k]) > 0 {
+			fmt.Printf("objectives %-10s %s\n", k+":", strings.Join(group[k], "; "))
+		}
+	}
+	var outs []string
+	for k, n := range t.outcomes {
+		outs = append(outs, fmt.Sprintf("%s %d", k, n))
+	}
+	sort.Strings(outs)
+	fmt.Printf("acts through the gate: %s; proposals refused before the gate (harness or store): %d\n", strings.Join(outs, ", "), t.harness)
+	for _, o := range b.Orders {
+		fmt.Printf("order %s by %s: %s (%s)\n", o.ID, o.By, o.State, clip(o.Why, 120))
+	}
+	pct := 0
+	if t.read > 0 {
+		pct = 100 * t.cached / t.read
+	}
+	fmt.Printf("totals: %d wakes, %d calls, %d tokens read, %d from the cache (%d%%), %d made, %s on the mind\n",
+		t.wakes, t.calls, t.read, t.cached, pct, t.made, t.took.Round(time.Millisecond))
+}
+
+func tierOf(b cc.Board, goal string) string {
+	for _, g := range b.Goals {
+		if g.ID == goal {
+			return g.Tier
+		}
+	}
+	return ""
+}
+
+func thingOf(r contracts.Reading) string {
+	if r.Key != "" {
+		return r.Name + "/" + r.Key
+	}
+	return r.Name
+}
+
+func readingLine(r contracts.Reading) string {
+	switch {
+	case r.Unknown:
+		return thingOf(r) + " unknown"
+	case r.Gone:
+		return thingOf(r) + " gone"
+	case r.Unseen:
+		return thingOf(r) + " unseen"
+	}
+	return thingOf(r)
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+func indent(s string) string { return "      " + strings.ReplaceAll(s, "\n", "\n      ") }
