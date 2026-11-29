@@ -166,6 +166,9 @@ type Budget struct {
 // advertised length. fixed is the top band and the tools: what never moves
 // is not room to move. The marks are on the whole window.
 func BudgetFor(given, fixed int, s Settings) Budget {
+	if s.WindowTokens > 0 && s.WindowTokens < given {
+		given = s.WindowTokens // a window kept smaller than the share (a cast's member)
+	}
 	room := given - s.ReplyTokens - fixed
 	if room < 0 {
 		room = 0
@@ -258,6 +261,11 @@ type Settings struct {
 	// take in the top band (Card.Voice); past it the examples are cut
 	// first. 0 is no bound.
 	CardShare float64
+	// WindowTokens, if set, keeps the window below the share given: a
+	// member of a cast that shares one slot with others keeps a short
+	// thread, since every switch to it reads its card and thread again.
+	// 0 is the whole share.
+	WindowTokens int
 }
 
 // Defaults are first guesses, to be replaced by measurement.
