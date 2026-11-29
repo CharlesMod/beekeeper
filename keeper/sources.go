@@ -16,8 +16,12 @@ import (
 // An argument's source is:
 //   - what a hand read, as "<act> <what it named>" ("read /home/k/notes.txt",
 //     "fetch https://..."), when the text is found in a result laid as data;
-//   - "board", when it is found in the board, which code computed from what
-//     the senses said; "summary", in the summary of what left the window;
+//   - for the board, the agenda, recall, the record and a summary, which
+//     are not sources (the spec's refinement 14): the label with the
+//     source the store carried for the words they were made from
+//     (Through: "board keeper"), or the label alone, which the gate reads
+//     by the order the task serves; "card", in her card and her acts'
+//     declarations;
 //   - "keeper" (or the speaker named), when it is found in a person's words;
 //   - "model" otherwise: the model wrote it.
 //
@@ -111,8 +115,52 @@ func clipRunes(t string, n int) string {
 	return t[:n]
 }
 
-// Reset forgets what was laid: a new window.
-func (s *Sources) Reset() { s.pieces = nil }
+// Reset forgets what was laid: a new window. A person's words are kept:
+// what the keeper said in the task is still hers when the window is laid
+// again (a host's Said survives the steward's every lay).
+func (s *Sources) Reset() {
+	var kept []sourced
+	for _, p := range s.pieces {
+		if p.person {
+			kept = append(kept, p)
+		}
+	}
+	s.pieces = kept
+}
+
+// Through is a source for text laid from her own store (the board, the
+// agenda, an order, recall, the record, a summary), which is not a source
+// (the spec's refinement 14): the label, then the source the store
+// carried for the words it was made from ("board keeper", "recall fetch
+// https://..."). With none carried it is the label alone, and the gate
+// reads it by the order the task serves (the call's asked).
+func Through(label, carried string) string {
+	if carried == "" {
+		return label
+	}
+	return label + " " + carried
+}
+
+// RecallFrom is the source a recall row carries: a told fact or a
+// person's words, who said them ("keeper" for her, "person <name>" for
+// another); her own reply, a pad note or a checked note, the model's; a
+// case, none (code's record of what she did, read by the task's order).
+func RecallFrom(r Recalled) string {
+	switch r.Kind {
+	case "said", "note", "checked note":
+		return "model"
+	case "fact", "words":
+		switch {
+		case r.By == "keeper":
+			return "keeper"
+		case r.By != "":
+			return "person " + r.By
+		case r.Source != "" && r.Source != "person":
+			return r.Source
+		}
+	}
+	return ""
+}
 
 // Unknown is the source of an argument whose source cannot be told. It is
 // never clean: it reads as outside (its first word is no kind the warden
@@ -237,7 +285,7 @@ func windowSources(w Window, speaker string, run int) *Sources {
 	for _, t := range w.Turns {
 		switch t.Role {
 		case "user":
-			s.Read("recall", t.Extra)
+			s.Read("recall", t.Extra) // the bottom band; its recall rows are named as they are laid (Conversation.bottom)
 			s.Said(speaker, t.Text)
 		case "assistant":
 			for _, c := range t.Calls {

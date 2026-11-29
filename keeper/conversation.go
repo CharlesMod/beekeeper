@@ -290,6 +290,9 @@ func (c *Conversation) bottom(words string) string {
 		for _, r := range c.Memory.Recall(c.Situation, "") {
 			if !c.inWindow(r.Text) {
 				fresh = append(fresh, r)
+				if c.src != nil {
+					c.src.Read(Through("recall", RecallFrom(r)), r.Text) // recall is not a source; the row carries one
+				}
 			}
 		}
 		if r := recallLines(fresh); r != "" {

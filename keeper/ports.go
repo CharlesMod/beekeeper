@@ -90,6 +90,12 @@ type Item struct {
 	Goal  string // the goal it is for, if any
 	Order string // the person's order it answers, if any
 	Says  string // what it is, in words
+	// From is where the item's words came from, as the store carries it:
+	// "keeper" for an order of her typed words, an outside source for one
+	// made from a game's letter or a page, "model" for an objective the
+	// model proposed. Empty: the store says nothing, and the gate reads
+	// the item's words by the order the task serves.
+	From string
 }
 
 // Goal status words keeper reads. Done is never the model's word: an item
@@ -105,6 +111,7 @@ const (
 // Board is the state computed by the goal store, laid before the steward.
 type Board struct {
 	Text  string   // the board, as the store renders it
+	From  string   // where its words came from, when the store says (else the item's)
 	Owed  []string // what is still owed, one line each
 	Moved []string // what changed since the last wake
 }
