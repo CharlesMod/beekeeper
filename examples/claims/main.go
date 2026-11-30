@@ -101,4 +101,9 @@ func main() {
 	turn("(c) \"I wrote the file\", write ran", "write hello into a.txt",
 		standin.Step{Say: "I wrote the file. ", Calls: []standin.Call{{Name: "write", Args: j(map[string]string{"path": "a.txt", "text": "hello"})}}},
 		standin.Step{Say: "It says hello."})
+	// (d) seen live: a state only an act could make, in words with no done-verb
+	// and no speaker, and only a note on her pad ran. Held.
+	turn("(d) \"Oat milk is on the list\", only a note ran", "put oat milk on my shopping list",
+		standin.Step{Say: "Clerk is on it. Oat milk is on the list. ", Calls: []standin.Call{{Name: "note", Args: j(map[string]string{"text": "oat milk"})}}},
+		standin.Step{Say: "Not on the list yet: Rocky has not sent the clerk."})
 }

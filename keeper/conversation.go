@@ -878,11 +878,14 @@ var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me
 // here. An offered act's own Claims add to it.
 var doneWords = []string{"added", "put", "saved", "sent", "set", "made", "created", "wrote", "written",
 	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
-	"noted on", "noted down", "noted in", "done"}
+	"noted on", "noted down", "noted in", "done",
+	// a thing's state that only an act could have made so
+	"on the list", "on your list", "on the shopping list", "on your shopping list",
+	"on the calendar", "on your calendar", "in your calendar", "playing now", "now playing"}
 
 // notYet marks a sentence that is a plan, an offer or a question, not a
 // report: "I'll put it there" claims nothing yet.
-var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|will|going to|let me|shall|would|can|could|should|want|need|if)\b|\?\s*$`)
+var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|will|going to|let me|shall|would|can|could|should|want|need|if|not|no|nothing|never|yet|isn't|hasn't|haven't|wasn't|didn't|won't|cannot|can't)\b|\?\s*$`)
 
 // pseudoAct is a bracketed line made to look like an act's record: "[note:
 // added milk]". Only the harness writes those; hers is words.
@@ -925,10 +928,15 @@ func (r *releaser) claimed(s string) (acts []string, any bool) {
 	if pseudoAct.MatchString(s) {
 		return nil, true
 	}
-	if notYet.MatchString(s) || !r.ownWords(s) {
+	if notYet.MatchString(s) {
 		return nil, false
 	}
 	low := strings.ToLower(s)
+	// a done-word, whoever the sentence names, is a claim about the world:
+	// only an act of this turn backs it ("Oat milk is on the list.")
+	if !r.ownWords(s) {
+		return nil, doneRe.MatchString(s)
+	}
 	for _, a := range r.acts {
 		for _, w := range a.Claims {
 			if wordRe(w).MatchString(low) {
