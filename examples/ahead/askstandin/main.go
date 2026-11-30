@@ -51,7 +51,7 @@ func main() {
 		id := fmt.Sprintf("standin-%d", n.Add(1))
 		fmt.Fprintf(os.Stderr, "ASKSTANDIN ask bee=%s asked=%q\n", bee, c.Args["asked"])
 		return contracts.Receipt{Outcome: contracts.Ran, Settled: contracts.ByReceipt,
-			Said:  "stand-in: no flight made; " + bee + " was not sent",
+			Said:  bee + " answered (a stand-in: no flight was made, and her answer is not part of this test)",
 			Facts: map[string]any{"flight": id, "bee": bee, "standin": true}}
 	})
 	p := contracts.Plug{Name: "tend-standin", Kind: "body", Does: []contracts.ActDecl{decl}}
