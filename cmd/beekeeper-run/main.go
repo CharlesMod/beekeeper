@@ -490,6 +490,9 @@ func run(c conf) (code int, err error) {
 	if a := card.PersonaArcs; a != nil && a.On != "" {
 		heardName = a.On
 	}
+	// Her words so far, as the ears hear them while the person still talks
+	// (heard.partial beside heard.words): her answer is begun ahead on them.
+	partialName := strings.TrimSuffix(heardName, ".words") + ".partial"
 	hq := newHearing()
 	talking := role.Name == "conversation"
 	var procs []*proc
@@ -543,7 +546,7 @@ func run(c conf) (code int, err error) {
 				qmu.Lock()
 				tapped = append(tapped, *m.Reading)
 				qmu.Unlock()
-				if talking && m.Reading.Name == heardName {
+				if talking && (m.Reading.Name == heardName || m.Reading.Name == partialName && partialName != heardName) {
 					hq.push(*m.Reading)
 				}
 				nudge()

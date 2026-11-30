@@ -285,6 +285,12 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if len(q.JSONSchema) > 0 {
 		body["json_schema"] = q.JSONSchema
 	}
+	switch q.Think {
+	case "off":
+		body["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	case "on":
+		body["chat_template_kwargs"] = map[string]any{"enable_thinking": true}
+	}
 	r, err := e.req(ctx, "POST", "/v1/chat/completions", body)
 	if err != nil {
 		return Reply{}, err
@@ -356,6 +362,9 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 		}
 		for _, c := range ch.Choices {
 			if c.Delta.Content != "" {
+				if content.Len() == 0 {
+					rep.Numbers.First = time.Since(start)
+				}
 				content.WriteString(c.Delta.Content)
 				if onDelta != nil {
 					onDelta(c.Delta.Content)
@@ -382,6 +391,7 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 			rep.Numbers.Prompt = ch.Timings.PromptN + ch.Timings.CacheN
 			rep.Numbers.Cached = ch.Timings.CacheN
 			rep.Numbers.Completion = ch.Timings.PredictedN
+			rep.Numbers.Reading = time.Duration(ch.Timings.PromptMS * float64(time.Millisecond))
 		} else if ch.Usage != nil && rep.Numbers.Prompt == 0 {
 			rep.Numbers.Prompt = ch.Usage.Prompt
 			rep.Numbers.Completion = ch.Usage.Completion
@@ -436,9 +446,10 @@ type chunk struct {
 		Finish string `json:"finish_reason"`
 	} `json:"choices"`
 	Timings *struct {
-		PromptN    int `json:"prompt_n"`
-		CacheN     int `json:"cache_n"`
-		PredictedN int `json:"predicted_n"`
+		PromptN    int     `json:"prompt_n"`
+		PromptMS   float64 `json:"prompt_ms"`
+		CacheN     int     `json:"cache_n"`
+		PredictedN int     `json:"predicted_n"`
 	} `json:"timings"`
 	Usage *struct {
 		Prompt     int `json:"prompt_tokens"`

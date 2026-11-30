@@ -71,7 +71,11 @@ type Conversation struct {
 	// hive", "hey rocky"): taken off the start of the person's words, so
 	// the trigger is not laid as part of what they asked.
 	Wake []string
+	// Think is her mind's reasoning on Say's calls ("off", "on"; "" the
+	// mind's own). A turn begun ahead (Ahead, Final) is a voice turn: off.
+	Think string
 
+	ahead    *ahead // the answer begun on the person's words so far, if any
 	th       *Thread
 	w        Window
 	acts     []Act
@@ -175,6 +179,23 @@ func (c *Conversation) Outline() string { return c.w.Outline(&c.Mind.Meter, c.to
 // made. Cancelling ctx stops the reply on the person's word: what was said
 // so far is kept, marked as stopped.
 func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, error) {
+	c.Drop() // words that come another way: an answer begun ahead is not theirs
+	return c.say(ctx, words, turnWay{think: c.Think}, out)
+}
+
+// turnWay is how a turn is taken: the bottom band already laid for it (by
+// an answer begun ahead, so the cached prefix stays the same), the mind's
+// reasoning, the first clause released on its own, and an answer begun
+// ahead that now stands as the turn's first round.
+type turnWay struct {
+	extra  string
+	laid   bool
+	think  string
+	clause bool
+	first  *ahead
+}
+
+func (c *Conversation) say(ctx context.Context, words string, way turnWay, out Out) (string, error) {
 	if out == nil {
 		out = func(string, string) {}
 	}
@@ -189,26 +210,44 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 		}
 		c.src.Said(sp, words)
 	}
-	budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
-	probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
-	if c.Mind.Meter.Tokens(probe, c.tools) > budget.High {
-		if err := c.compact(ctx, budget, out); err != nil {
-			return "", err
+	if way.first == nil {
+		// (an answer begun ahead was laid on a window it found under the mark)
+		budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+		probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
+		if c.Mind.Meter.Tokens(probe, c.tools) > budget.High {
+			if err := c.compact(ctx, budget, out); err != nil {
+				return "", err
+			}
 		}
 	}
-	extra := c.bottom(words)
-	u := Turn{Seq: c.th.Next(), Role: "user", Text: words, Extra: extra}
+	extra := way.extra
+	if !way.laid {
+		extra = c.bottom(words)
+	}
+	text := words
+	if way.first != nil {
+		text = way.first.words // as her mind read them: the cached prefix stays hers
+	}
+	u := Turn{Seq: c.th.Next(), Role: "user", Text: text, Extra: extra}
 	if err := c.add(u); err != nil {
 		return "", err
 	}
 	var sent strings.Builder
-	rel := &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes,
-		harness: c.w.Top + "\n" + c.w.Middle + "\n" + extra}
+	var rel *releaser
+	if a := way.first; a != nil {
+		// The answer begun ahead stands: what it released so far was
+		// given as "ahead" and is now the turn's (the door was told
+		// "confirmed"); what it releases from now on is "text".
+		rel = a.adopt(&sent, out)
+	} else {
+		rel = &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes,
+			harness: c.w.Top + "\n" + c.w.Middle + "\n" + extra, clause: way.clause}
+		// Her mind is asked now: said once a turn, so a reflex can say a
+		// filler if she stays silent (the reflex keeps its own watchdog for the
+		// silence; nothing here waits on a clock).
+		out("thinking", c.Name)
+	}
 	worked, tried := map[string]bool{}, map[string]string{}
-	// Her mind is asked now: said once a turn, so a reflex can say a
-	// filler if she stays silent (the reflex keeps its own watchdog for the
-	// silence; nothing here waits on a clock).
-	out("thinking", c.Name)
 	for round := 1; ; round++ {
 		if c.loop {
 			// Loop control's last step: the thread cannot start afresh, so
@@ -227,8 +266,14 @@ func (c *Conversation) Say(ctx context.Context, words string, out Out) (string, 
 		if tok := c.OnToken; tok != nil {
 			feed = func(s string) { tok(s); rel.feed(s) }
 		}
-		rep, err := c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
-			ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot}, feed)
+		var rep engine.Reply
+		var err error
+		if round == 1 && way.first != nil {
+			rep, err = way.first.wait() // already asked, on these very messages
+		} else {
+			rep, err = c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
+				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: way.think}, feed)
+		}
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
 				out("fact", "[beeKeeper] "+a.Error())
@@ -697,6 +742,11 @@ type releaser struct {
 	// of hers that only echoes it (or any line marked "[beeKeeper") is
 	// never passed on.
 	harness string
+	// clause releases her first clause on its own (at a comma, a colon or
+	// a dash after a few words), so a voice can begin on it; then a
+	// sentence at a time.
+	clause bool
+	given  bool // a piece has been released
 }
 
 type heldLine struct {
@@ -706,11 +756,18 @@ type heldLine struct {
 
 var sentenceEnd = regexp.MustCompile(`[.!?](\s+|$)|\n`)
 
+var clauseEnd = regexp.MustCompile(`[,;:]\s+|\s+(-|–|—)\s+`)
+
 func (r *releaser) feed(s string) {
 	r.buf.WriteString(s)
 	for {
 		b := r.buf.String()
 		loc := sentenceEnd.FindStringIndex(b)
+		if r.clause && !r.given {
+			if k := clauseEnd.FindStringIndex(b); k != nil && (loc == nil || k[0] < loc[0]) && len(strings.Fields(b[:k[0]])) >= 3 {
+				loc = k
+			}
+		}
 		if loc == nil || loc[1] == len(b) && !strings.HasSuffix(b, "\n") && !strings.HasSuffix(b, " ") {
 			return
 		}
@@ -734,6 +791,7 @@ func (r *releaser) line(s string) {
 	if r.echo(s) {
 		return
 	}
+	r.given = true
 	if r.notes {
 		if acts := r.claimed(s); len(acts) > 0 {
 			r.claims = append(r.claims, heldLine{text: strings.TrimSpace(s), acts: acts})

@@ -1,0 +1,13 @@
+# The keeper's turns for examples/ahead (see its README). One line a turn.
+# The guess holds: her answer was begun on these very words.
+Rocky, what could I cook tonight with leftover rice and two eggs?
+# The last words change it: the partials never heard "but keep it to one sentence".
+Tell me something about the moon => but keep it to one sentence
+# The guess holds again.
+Thanks. And what would be a nice drink to go with that?
+# A fresh answer, with no partials, for comparison.
+! What should I put on my shopping list for tomorrow?
+# The guess holds, a longer turn.
+Can you remind me why bread goes stale faster in the fridge than on the counter?
+# Fresh again.
+! Give me one good reason to go for a walk this evening.

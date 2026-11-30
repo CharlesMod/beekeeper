@@ -85,7 +85,9 @@ func (m *Mind) do(ctx context.Context, role, item string, step int, msgs []engin
 			return rep, err
 		}
 		m.Meter.Learn(msgs, tools, rep.Numbers.Prompt)
-		if m.OnCall != nil {
+		if m.OnCall != nil && !(rep.Finish == "stopped" && rep.Numbers.Prompt == 0) {
+			// (a call stopped by its caller before the engine said its numbers,
+			// as an answer begun ahead and begun again, is no call to count)
 			m.OnCall(CallReport{Role: role, Item: item, Step: step, Numbers: rep.Numbers,
 				Window: m.Meter.Tokens(msgs, tools), Context: m.Engine.Share().Context})
 		}

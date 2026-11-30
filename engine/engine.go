@@ -88,6 +88,11 @@ type Request struct {
 	Sampler string
 	// Slot is the client's own slot number, from 0. One slot per role.
 	Slot int
+	// Think turns the mind's reasoning on or off for this call alone: "off"
+	// for a voice turn, so her first words come first (the chat template's
+	// enable_thinking, which the engine passes through to the model server);
+	// "on"; "" leaves the mind's own setting.
+	Think string
 	// again is the client's own: asked once more after attaching again.
 	again bool
 }
@@ -98,6 +103,8 @@ type Numbers struct {
 	Cached     int           // of those, served from the cache; -1 when not known
 	Completion int           // tokens made
 	Took       time.Duration // wall time of the call
+	First      time.Duration // from the call to its first word (0: no word came)
+	Reading    time.Duration // the model server's time reading the uncached prompt (0: not said)
 }
 
 func (n Numbers) String() string {

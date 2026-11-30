@@ -132,6 +132,34 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			fmt.Printf("      her reply did not pass her gate: %s %s\n", rc.Outcome, rc.Said)
 		}
 	}
+	// Her answer begun ahead, on the person's words so far (a body's
+	// heard.partial): what it has made ready, said once her answer stands.
+	// Her mouth today takes only whole lines to say at once, so what is
+	// ready is the words, not yet their sound (dorsalLobe's to make ready).
+	var rmu sync.Mutex
+	var ready []string
+	var begun time.Time // when the answer now ahead was begun
+	aheadOut := func(kind, text string) {
+		rmu.Lock()
+		defer rmu.Unlock()
+		since := time.Since(begun).Round(time.Millisecond)
+		switch kind {
+		case "ahead":
+			if t := strings.TrimSpace(text); t != "" {
+				if len(ready) == 0 {
+					fmt.Printf("      AHEAD her first clause is ready, %s after it was begun: %q\n", since, t)
+				} else {
+					fmt.Printf("      AHEAD and next, at %s: %q\n", since, t)
+				}
+				ready = append(ready, t)
+			}
+		case "ahead-end":
+			fmt.Printf("      AHEAD whole at %s: %s\n", since, text)
+		case "replaced", "changed", "dropped":
+			fmt.Printf("      %s: the answer begun on %q (%d ready pieces void)\n", strings.ToUpper(kind), text, len(ready))
+			ready = nil
+		}
+	}
 	m := &talkMemory{mem: mem, speaker: cv.Speaker}
 	if m.speaker == "" {
 		m.speaker = "keeper"
@@ -149,8 +177,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	// body heard, as her reply is her own words to whoever is in the room
 	// (a door that is not the owner's would hold every reply for his
 	// fingerprint). What she does on the world for them still meets her gate.
-	turn := func(words string, answered bool, asked string) error {
+	turn := func(words string, answered bool, asked string, voice bool) error {
 		if answered {
+			cv.Drop() // a reflex answered: nothing begun ahead is said
 			// A reflex answered; her mind is not asked. The words are still
 			// the person's, kept as such.
 			mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
@@ -171,7 +200,36 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		windowOnce = true // -window: the window of each turn's first call
 		held := ""        // her newest sentence, spoken when the next comes or the turn ends
-		reply, err := cv.Say(ctx, words, func(kind, text string) {
+		ended, first := time.Now(), true
+		said := func(how string) {
+			if first {
+				first = false
+				fmt.Printf("      FIRST WORDS %s after the person's last word (%s)\n", time.Since(ended).Round(time.Millisecond), how)
+			}
+		}
+		var out keeper.Out
+		out = func(kind, text string) {
+			if kind == "confirmed" {
+				// Her answer begun ahead stands: what it made ready is said
+				// now, as her first lines, and the rest follows as it comes.
+				rmu.Lock()
+				r := ready
+				ready = nil
+				rmu.Unlock()
+				fmt.Printf("      CONFIRMED: the answer begun ahead stands (%d pieces ready)\n", len(r))
+				for _, t := range r {
+					said("made ready ahead")
+					out("text", t)
+				}
+				return
+			}
+			if kind == "changed" {
+				aheadOut(kind, text)
+				return
+			}
+			if kind == "text" && strings.TrimSpace(text) != "" {
+				said("made after the last word")
+			}
 			if kind == "thinking" {
 				// her mind is first asked this turn: a filler reflex may answer it
 				sp.Say(ctx, contracts.Reading{Name: "keeper.thinking", Kind: contracts.Happening, At: time.Now(),
@@ -201,7 +259,14 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				return
 			}
 			fmt.Printf("      [%s] %s\n", kind, text)
-		})
+		}
+		var reply string
+		var err error
+		if voice {
+			reply, _, err = cv.Final(ctx, words, out)
+		} else {
+			reply, err = cv.Say(ctx, words, out)
+		}
 		if held != "" {
 			// The turn's last line, unless her own speak call answered the
 			// turn after it (then that call was her last line).
@@ -211,7 +276,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	}
 	typed := func(words string) error {
 		fmt.Printf("\nHEARD %s: %s\n", m.speaker, words)
-		return turn(words, answeredByArc(words), "typed:keeper")
+		return turn(words, answeredByArc(words), "typed:keeper", false)
 	}
 	if first != "" {
 		if err := typed(first); err != nil {
@@ -235,8 +300,27 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			if words == "" {
 				continue
 			}
+			if r.Name != heard {
+				// The person's words so far: her answer is begun ahead on
+				// them, or begun again when they have grown.
+				if prev, on := cv.Aheading(); on && keeper.SameWords(prev, words) || answeredOnSpine(r) {
+					continue
+				}
+				_, again := cv.Aheading()
+				t := time.Now()
+				rmu.Lock()
+				begun = t
+				rmu.Unlock()
+				cv.Ahead(ctx, words, aheadOut)
+				how := "begun"
+				if again {
+					how = "begun again (the old call cancelled, its slot's cache kept)"
+				}
+				fmt.Printf("\nHEARING %s so far: %s (%s, by %s): her answer %s in %s\n", m.speaker, words, r.Name, r.Known.By, how, time.Since(t).Round(time.Millisecond))
+				continue
+			}
 			fmt.Printf("\nHEARD %s: %s (%s, by %s)\n", m.speaker, words, r.Name, r.Known.By)
-			if err := turn(words, answeredOnSpine(r), ""); err != nil {
+			if err := turn(words, answeredOnSpine(r), "", true); err != nil {
 				return Fell, err
 			}
 		}
@@ -264,6 +348,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		case <-ctx.Done():
 		}
 	}
+	cv.Drop() // words begun and never finished: nothing of them is said
 	fmt.Printf("\n== RESTS (%d): the words have ended; her thread is never closed, and the next words rouse her\n", Rests)
 	return Rests, nil
 }
