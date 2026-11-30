@@ -1291,6 +1291,8 @@ func run(c conf) (code int, err error) {
 		}
 		asked = strings.TrimSpace(string(b))
 	}
+	// heard is the keeper's own words that woke her, when tend says so.
+	heard := ""
 	rec := filepath.Join(c.State, "record.json") // tend's record of the flight
 	if _, err := os.Stat(rec); err != nil {
 		rec = filepath.Join(c.State, "flight.json") // its first name
@@ -1300,6 +1302,12 @@ func run(c conf) (code int, err error) {
 			ID, Asked, By string
 			AskedSig      string `json:"asked_sig"`  // the owner's signature over the order (base64), when he signed it
 			Objectives    any    `json:"objectives"` // the waker's objectives, when tend hands them on
+			// Heard is the keeper's own words of the turn that woke her, and
+			// HeardDoor the door they came through, both set by tend's code
+			// from the waker's call (never from a model's argument) and only
+			// when the waker's turn was the keeper's own, at the owner's door.
+			Heard     string `json:"heard"`
+			HeardDoor string `json:"heard_door"`
 		}
 		json.Unmarshal(b, &rec)
 		recID = rec.ID
@@ -1331,6 +1339,22 @@ func run(c conf) (code int, err error) {
 					fmt.Println("== the order's signature is not taken, so it comes through tend:", err)
 				}
 			}
+			if rec.Heard != "" && rec.HeardDoor != "" && door == "tend" {
+				// Woken on the keeper's own words at the owner's door (tend's
+				// record says so, set by its code): her order comes through her
+				// own owner rule's first door, as an order the keeper signed
+				// does, so her reads and undoable acts run with receipts and
+				// what cannot be undone still waits for the keeper's word.
+				// The order's words stay the waker's; the keeper's are Heard.
+				rule := card.Owner
+				if rule == nil {
+					rule = &spine.DefaultOwner
+				}
+				if len(rule.Doors) > 0 {
+					door, heard = rule.Doors[0], rec.Heard
+					fmt.Printf("== woken on the keeper's own words (heard at %s): her order comes through %s\n", rec.HeardDoor, door)
+				}
+			}
 		}
 	}
 	if asked != "" {
@@ -1340,6 +1364,9 @@ func run(c conf) (code int, err error) {
 		}
 		if !known {
 			// A person's words, word for word, about who said them.
+			if heard != "" {
+				mem.RecordAbout(mb.ByPerson, "words", heard, []string{"keeper"}) // the keeper's, not the waker's paraphrase
+			}
 			mem.RecordAbout(mb.ByPerson, "words", asked, []string{by})
 			if len(world.Orders) > 0 {
 				// Her world takes orders as a happening: the runner is the door
@@ -1377,6 +1404,10 @@ func run(c conf) (code int, err error) {
 		// warden as hers (Sources.Words).
 		st.Sources.Said(by, asked)
 		st.AskedFor = st.Sources.Words(by, set.AskedForBytes)
+		if heard != "" { // the warden reads what the keeper said, not what the waker made of it
+			st.Sources.Said("keeper", heard)
+			st.AskedFor = st.Sources.Words("keeper", set.AskedForBytes)
+		}
 	}
 	apply()
 	for _, o := range store.Board().Orders {
