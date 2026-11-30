@@ -145,7 +145,7 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 	msgs := w.Messages()
 	a.sink = func(s string) { out("ahead", s) }
 	a.rel = &releaser{out: a.release, acts: c.acts, notes: c.Settings.ClaimNotes,
-		harness: c.w.Top + "\n" + c.w.Middle + "\n" + a.extra, clause: true}
+		harness: c.w.Top + "\n" + c.w.Middle + "\n" + a.extra, clause: true, own: c.examples()}
 	cctx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
 	c.ahead = a

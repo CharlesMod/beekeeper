@@ -69,19 +69,64 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	if !mouth {
 		// No mouth plugged in: her speak is printed, and the run says so.
 		fmt.Println("== no mouth is plugged in: what she speaks is printed")
+		// It takes what dorsalLobe's mouth takes: a turn's last line
+		// (args.last), a line held and released (args.hold, args.release),
+		// and a held line dropped (hush args.held).
+		var pmu sync.Mutex
+		printedHeld := map[string]string{}
 		if err := sp.Plug(contracts.Plug{Name: "printed mouth", Kind: "body", Does: []contracts.ActDecl{{Verb: "speak", Realm: contracts.World,
 			What: "say words aloud (printed: no mouth plugged in)", Undo: "nothing to undo: words printed",
-			Args: []contracts.ArgDecl{{Name: "words", Need: true}}}}},
+			Args: []contracts.ArgDecl{{Name: "words", Need: true},
+				{Name: "last", Means: "true: the turn's last line"},
+				{Name: "hold", Means: "true: make the line and keep it, saying nothing, until a speak names this call in args.release"},
+				{Name: "release", Means: "a held call's id: say the line it made"}}},
+			{Verb: "hush", Realm: contracts.World, What: "stop speaking (printed: nothing to stop), or drop a held line", Undo: "nothing to undo",
+				Args: []contracts.ArgDecl{{Name: "held", Means: "a held call's id: drop its line, never said"}}}}},
 			spine.HandFunc(func(_ context.Context, c contracts.Call) contracts.Receipt {
+				if c.Act == "hush" {
+					id, _ := c.Args["held"].(string)
+					pmu.Lock()
+					w, ok := printedHeld[id]
+					delete(printedHeld, id)
+					pmu.Unlock()
+					if !ok {
+						return contracts.Receipt{Outcome: contracts.AlreadySo, Said: "nothing was being said"}
+					}
+					fmt.Printf("DROPPED %q, held as %s, never said (printed)\n", w, id)
+					return contracts.Receipt{Said: "dropped " + id}
+				}
 				by := "her mind"
 				if c.From == contracts.Spine {
 					by = "the reflex " + c.Reflex + ", with no mind"
 				}
-				fmt.Printf("SPOKE %q, by %s (printed: no mouth plugged in)\n", c.Args["words"], by)
+				w := fmt.Sprint(c.Args["words"])
+				if c.Args["hold"] == true {
+					pmu.Lock()
+					printedHeld[c.ID] = w
+					pmu.Unlock()
+					fmt.Printf("HELD %q as %s, said when released (printed)\n", w, c.ID)
+					return contracts.Receipt{Said: fmt.Sprintf("held: a speak with args.release %q says it", c.ID)}
+				}
+				if rel, _ := c.Args["release"].(string); rel != "" {
+					pmu.Lock()
+					hw, ok := printedHeld[rel]
+					delete(printedHeld, rel)
+					pmu.Unlock()
+					if !ok {
+						return contracts.Receipt{Outcome: contracts.Refused, Refusal: &contracts.Refusal{Rule: "not-held", Why: rel + " is not held"}}
+					}
+					w = hw
+				}
+				last := ""
+				if c.Args["last"] == true {
+					last = " (her last line)"
+				}
+				fmt.Printf("SPOKE %q, by %s%s (printed: no mouth plugged in)\n", w, by, last)
 				return contracts.Receipt{Said: "printed"}
 			})); err != nil {
 			return Fell, err
 		}
+		holds = true
 	}
 	answeredByArc := func(words string) bool {
 		sp.Told() // what the spine did before this turn is not this turn's
