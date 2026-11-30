@@ -97,7 +97,7 @@ type Request struct {
 	// streams: the call's index in the answer, a piece of its name, a piece
 	// of its arguments' JSON. (So an act that carries her words, such as
 	// speak, can be passed on as it comes.)
-	OnTool func(index int, name, args string)
+	OnTool func(index int, name, args string) `json:"-"` // a func: never on the wire (a door between frames marshals Request)
 	// again is the client's own: asked once more after attaching again.
 	again bool
 }
