@@ -191,7 +191,6 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		return rc
 	}
-	speak := func(reply, asked string, last bool) { speakWith("", reply, asked, last, nil) }
 	// Her answer begun ahead, on the person's words so far (a body's
 	// heard.partial): what it has made ready, said once her answer stands.
 	// Her mouth today takes only whole lines to say at once, so what is
@@ -302,6 +301,43 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		windowOnce = true // -window: the window of each turn's first call
 		held := ""        // her newest sentence, spoken when the next comes or the turn ends
+		// A person who cuts in ends her answer: once her mouth says a line
+		// was cut off, the rest of it is not said (nor any line held for
+		// it), her mind's answer is stopped, and the person's words are
+		// the next turn.
+		tctx, tcancel := context.WithCancel(ctx)
+		defer tcancel()
+		cutOff := false
+		var cutMu sync.Mutex
+		cutBy := func(rc contracts.Receipt) {
+			if rc.Outcome != contracts.Failed || !(strings.Contains(rc.Said, "cut off") || rc.Facts["cut_by"] != nil) {
+				return
+			}
+			cutMu.Lock()
+			cutOff = true
+			cutMu.Unlock()
+			fmt.Printf("      CUT OFF: %s; the rest of her answer is dropped, and the person's words come next\n", rc.Said)
+			tcancel()
+			rmu.Lock()
+			h := hold
+			hold, ready = nil, nil
+			rmu.Unlock()
+			if h != nil {
+				<-h.done
+				if h.ok {
+					sp.Act(ctx, contracts.Call{ID: "hush-" + h.id, Act: "hush", Realm: contracts.World, From: contracts.Mind,
+						Why: "she was cut off", Args: map[string]any{"held": h.id}, Sources: map[string]string{"held": "code"}})
+				}
+			}
+		}
+		isCut := func() bool { cutMu.Lock(); defer cutMu.Unlock(); return cutOff }
+		line := func(t string, last bool) {
+			if isCut() {
+				fmt.Printf("      NOT SAID (she was cut off): %q\n", t)
+				return
+			}
+			cutBy(speakWith("", t, asked, last, nil))
+		}
 		ended, first := time.Now(), true
 		said := func(how string) {
 			if first {
@@ -327,8 +363,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 						// answer and the answer has ended.
 						said("its sound made ahead, released")
 						rc := speakWith("", h.words, asked, w && len(r) == 1, map[string]any{"release": h.id})
+						cutBy(rc)
 						fmt.Printf("      RELEASED her held line %s: %s %s\n", h.id, rc.Outcome, strings.SplitN(rc.Said, "\n", 2)[0])
-						if rc.Outcome != contracts.Ran {
+						if rc.Outcome != contracts.Ran && !isCut() {
 							r[0] = h.words // not played: her words are said as any line
 						} else {
 							r = r[1:]
@@ -370,7 +407,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				// turn's last line is known when it is spoken.
 				if t := strings.TrimSpace(text); t != "" {
 					if held != "" {
-						speak(held, asked, false)
+						line(held, false)
 					}
 					held = t
 				}
@@ -381,14 +418,14 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		var reply string
 		var err error
 		if voice {
-			reply, _, err = cv.Final(ctx, words, out)
+			reply, _, err = cv.Final(tctx, words, out)
 		} else {
-			reply, err = cv.Say(ctx, words, out)
+			reply, err = cv.Say(tctx, words, out)
 		}
 		if held != "" {
 			// The turn's last line, unless her own speak call answered the
 			// turn after it (then that call was her last line).
-			speak(held, asked, strings.HasSuffix(strings.TrimSpace(reply), held))
+			line(held, strings.HasSuffix(strings.TrimSpace(reply), held))
 		}
 		return err
 	}

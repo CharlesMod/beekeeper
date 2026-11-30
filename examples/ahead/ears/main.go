@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,9 @@ const likely = "heard.likely"
 
 type mouth struct {
 	last chan struct{}
+	cut  chan struct{} // her line was cut off by the person (-cut)
+	n    int           // her lines said so far (not held)
+	at   int           // -cut: the line of hers the person cuts off (0: none)
 	mu   sync.Mutex
 	held map[string]string // a held line's call id: its words
 }
@@ -68,6 +72,18 @@ func (m *mouth) Do(_ context.Context, call contracts.Call) contracts.Receipt {
 			}
 			w = hw
 		}
+		m.mu.Lock()
+		m.n++
+		n := m.n
+		m.mu.Unlock()
+		if m.at > 0 && n == m.at && call.Reflex == "" {
+			fmt.Fprintf(os.Stderr, "MOUTH %s cut off %q: the person speaks over her\n", now, w)
+			select {
+			case m.cut <- struct{}{}:
+			default:
+			}
+			return contracts.Receipt{Outcome: contracts.Failed, Exit: 2, Said: "cut off by the spine after 0.40 s of sound: said 0 of 1 sentences, and part of " + strconv.Quote(w)}
+		}
 		fmt.Fprintf(os.Stderr, "MOUTH %s said %q%s\n", now, w, map[bool]string{true: " (her last line)"}[last])
 		if last {
 			select {
@@ -94,6 +110,7 @@ func main() {
 	script := flag.String("script", "", "a file of lines a person says, one a turn")
 	word := flag.Duration("word", 300*time.Millisecond, "a person's pace: from one word to the next")
 	end := flag.Duration("end", 250*time.Millisecond, "from the person's last word to the ears' final words")
+	cutAt := flag.Int("cut", 0, "the line of hers (counted over the flight) the person cuts off by speaking the next script line over it (0: none)")
 	likelyAt := flag.Duration("likely", 60*time.Millisecond, "from the last word of a closed thought to heard.likely (0: none)")
 	flag.Parse()
 	lobe := dorsallobe.New(dorsallobe.Config{Where: "kitchen"}, nil).Plug()
@@ -132,7 +149,7 @@ func main() {
 	if !sawLikely {
 		p.Senses = append(p.Senses, contracts.SenseDecl{Name: likely, Kind: contracts.Happening})
 	}
-	m := &mouth{last: make(chan struct{}, 1), held: map[string]string{}}
+	m := &mouth{last: make(chan struct{}, 1), cut: make(chan struct{}, 1), held: map[string]string{}, at: *cutAt}
 	ctx := context.Background()
 	lb := spine.ServeLines(ctx, p, m, os.Stdin, os.Stdout, os.Stderr)
 	ended := make(chan struct{})
@@ -186,7 +203,10 @@ func main() {
 			time.Sleep(*end - *likelyAt) // the rest of the ears' silence before a final
 			fmt.Fprintf(os.Stderr, "EARS  %s final %q\n", time.Now().Format("15:04:05.000"), final)
 			say(dorsallobe.Words, map[string]any{"words": final})
-			<-m.last // her answer is said
+			select {
+			case <-m.last: // her answer is said
+			case <-m.cut: // the person speaks over her: the next line is theirs, at once
+			}
 		}
 		fmt.Fprintln(os.Stderr, "EARS  the person has ended: no one else speaks")
 	}()

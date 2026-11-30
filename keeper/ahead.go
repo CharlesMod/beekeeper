@@ -84,8 +84,15 @@ func (a *ahead) stop() {
 	<-a.done
 }
 
-func (a *ahead) wait() (engine.Reply, error) {
-	<-a.done
+// wait waits for the answer begun ahead to end; a turn stopped meanwhile
+// (the person cut in) stops it at once.
+func (a *ahead) wait(ctx context.Context) (engine.Reply, error) {
+	select {
+	case <-a.done:
+	case <-ctx.Done():
+		a.stop()
+		a.rep.Finish = "stopped"
+	}
 	return a.rep, a.err
 }
 

@@ -270,7 +270,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		var err error
 		tap := newSpoken(c.acts, feed) // her words in a speak call, passed on as they come
 		if round == 1 && way.first != nil {
-			rep, err = way.first.wait() // already asked, on these very messages
+			rep, err = way.first.wait(ctx) // already asked, on these very messages
 			tap = way.first.tap
 		} else {
 			q := engine.Request{Messages: msgs, Tools: c.tools,
@@ -288,6 +288,9 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			return sent.String(), err
 		}
 		ans := Read(rep, c.acts, c.Settings)
+		if ctx.Err() != nil {
+			ans.Stopped = true // stopped on the person's word, though the answer had come whole
+		}
 		if rep.Finish == "length" && capped < c.Settings.ReplyTokens {
 			// out of room, not out of budget (the old Hive's room and guard
 			// cuts): the window left it fewer tokens than a reply may have
