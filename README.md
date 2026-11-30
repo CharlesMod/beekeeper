@@ -272,6 +272,18 @@ The runner wires it: a body's `heard.partial` (beside her persona arc's `heard.w
 
 A replacement costs the runner 0.2 to 2.8 ms (cancel and the old call's return), and the next call reads only the new words (the slot's cache holds persona and history: the fresh turns read more because their band and the previous turn's stale stub are new; begun ahead, that read is done while the person talks). Her first word in a call comes 0.47 to 0.69 s after it is begun (the speak call's own opening tokens among them). No reasoning came back on any voice call.
 
+With dorsalLobe's own ears and mouth (bees b8c5119, ears and mouth on card 1, the room of files `roombody` with its echo canceller), the queen on Poe's `bees`, one recorded turn a flight (`~/.local/share/hive03-beekeeper/scripts/lobe-fly.sh <recording> [-ahead=false]`; logs `real/lobe-2-*.log`). Her answer's first sound is the mouth's `first_sound_at` (the speaker's clock), placed on the room's microphone by the heard reading's `sound_s`; the end of speech is the recording's own `end_s`:
+
+| recording | what happened ahead | her answer's first sound after the end of speech, ahead | fresh (`-ahead=false`) |
+|---|---|---|---|
+| her-q1 "What time does the pharmacy close today?" | guess held: begun at `heard.likely`, its first clause made into sound and held, released on the final words | 2.73 s | 3.97 s |
+| her-c1 "I went to the shop. / But they had no bread." | guess changed: begun and held at "I went to the shop.", dropped (hush held) as the person went on; begun again on the partials, confirmed on the final words | 3.47 s | 4.63 s |
+| her-c3 "The heating is on, / but it's still cold in here." | guess changed, then held: held at "The heating is on.", dropped; begun again, confirmed at the final words | 1.84 s | 3.65 s |
+
+Most of what is left is the mouth making sound (its first line's sound takes about a second to make on card 1) and the ears' end of the turn; the mind's part, begun ahead, is about 11 tokens read. In two of the six flights her own voice was heard as a person's (`heard.over`, "on a body with no echo of her"): it cut her off, or became a turn (dorsalLobe's canceller, reported).
+
+A cut ends her answer: once her mouth says a line was cut off (its receipt failed, "cut off" or `cut_by`), the rest of that answer is not said, a held line is dropped, her mind's answer is stopped (one begun ahead too), and the person's words are the next turn (`examples/ahead/cut.txt`, ears `-cut N`).
+
 ## Choices made in the writing
 
 Each is a choice the page did not make, and the owner's to overrule.
