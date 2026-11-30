@@ -374,6 +374,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			if words == "" {
 				continue
 			}
+			if r.Name != heard && !aheadOn {
+				continue // -ahead=false: her answer waits for the final words
+			}
 			if r.Name != heard {
 				// The person's words so far. Each partial begins her answer
 				// ahead, or begins it again when the words have grown (cheap:
@@ -459,6 +462,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	fmt.Printf("\n== RESTS (%d): the words have ended; her thread is never closed, and the next words rouse her\n", Rests)
 	return Rests, nil
 }
+
+// aheadOn is -ahead: her answer begun on the person's words so far.
+var aheadOn = true
 
 // hearing carries what her bodies hear to her conversation: each reading of
 // her persona arc's name a body says (pushed by its line's tap), and how many

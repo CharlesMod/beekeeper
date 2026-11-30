@@ -85,6 +85,7 @@ type conf struct {
 	WardenRow string              `json:"warden_row,omitempty"`
 	MemoryOff bool                `json:"memory_off,omitempty"`
 	Idle      int                 `json:"idle,omitempty"`
+	Ahead     bool                `json:"ahead,omitempty"`
 	LeashSock string              `json:"leash_sock,omitempty"`
 	LeashKey  string              `json:"leash_key,omitempty"`
 	Order     string              `json:"order,omitempty"` // a person's order, given at the start
@@ -140,6 +141,7 @@ func main() {
 	})
 	fs.StringVar(&c.LeashSock, "leash-sock", "", "the frame's secrets socket, handed to her bodies as $LEASH_SOCK (never a secret)")
 	fs.StringVar(&c.LeashKey, "leash-key", "", "her key (an Ed25519 seed file), handed to her bodies as $LEASH_KEY; her grant (-grant) as $LEASH_GRANT")
+	fs.BoolVar(&c.Ahead, "ahead", true, "her conversation: begin her answer on the person's words so far (heard.partial, heard.likely); false: only on the final words, for comparison")
 	fs.IntVar(&c.Idle, "idle", 12, "stop her (exit 1) after this many calls of her mind in a row with no act on the world; 0: never")
 	fs.StringVar(&c.Order, "order", "", "a person's order, given to the store at the start")
 	fs.IntVar(&c.Items, "items", 8, "items worked at most on one wake")
@@ -1180,6 +1182,7 @@ func run(c conf) (code int, err error) {
 			cv.Card = card
 			fmt.Println("== her card:", p)
 		}
+		aheadOn = c.Ahead
 		return converse(ctx, cv, sp, &card, c.State, mem, c.Order, in, hq, func() []string {
 			// Before each answer, what her bodies said so far goes to her
 			// store, and its picture is what she sees now.
