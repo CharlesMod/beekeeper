@@ -240,7 +240,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		// "confirmed"); what it releases from now on is "text".
 		rel = a.adopt(&sent, out)
 	} else {
-		rel = &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes,
+		rel = &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes, self: c.selfName(),
 			harness: c.w.Top + "\n" + c.w.Middle + "\n" + extra, clause: way.clause, own: c.examples()}
 		// Her mind is asked now: said once a turn, so a reflex can say a
 		// filler if she stays silent (the reflex keeps its own watchdog for the
@@ -248,6 +248,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		out("thinking", c.Name)
 	}
 	worked, tried := map[string]bool{}, map[string]string{}
+	retried := false // a claim no receipt backed: her mind is asked once more, once a turn
 	for round := 1; ; round++ {
 		if c.loop {
 			// Loop control's last step: the thread cannot start afresh, so
@@ -314,7 +315,16 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			out("fact", "[beeKeeper] the model's answer "+ans.CutWhy+"; none of its acts was done")
 		}
 		if len(ans.Proposals) == 0 || round >= c.Settings.MaxRounds {
-			rel.settle(worked, tried)
+			if bad := rel.settle(worked, tried); len(bad) > 0 && !retried && round < c.Settings.MaxRounds && !ans.Cut {
+				// Her words claim a thing done and no receipt in this turn
+				// says it ran: they were not released as hers (the honest
+				// line went in their place). Her mind is asked once more
+				// with that in view, to act, send a bee, or say she cannot.
+				retried = true
+				c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: replaceClaims(ans.Text, bad)})
+				c.add(Turn{Seq: c.th.Next(), Role: "user", Text: notDone(bad)})
+				continue
+			}
 			text := strings.TrimSpace(sent.String())
 			if ans.Cut {
 				out("fact", "[beeKeeper] the answer "+ans.CutWhy+"; what came is all there is")
@@ -381,11 +391,17 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 				}
 			}
 		}
+		if bad := rel.settle(worked, tried); len(bad) > 0 {
+			// Said before her acts ran, and none of them did it: her window
+			// shows the harness's line in its place, and her mind sees why.
+			c.add(Turn{Seq: c.th.Next(), Role: "user", Text: notDone(bad)})
+		}
 		if len(answered) > 0 || streamed {
 			// Her act answered the person (her mouth said her words): the
 			// turn is answered, and her mind is not asked to reply to its
 			// result, which no one would hear as an answer to them.
 			rel.flush()
+			rel.settle(worked, tried)
 			text := strings.TrimSpace(strings.TrimSpace(sent.String()) + " " + strings.Join(answered, " "))
 			if m, ok := c.Memory.(Sayer); ok && text != "" {
 				_ = m.Said(text)
@@ -767,6 +783,7 @@ type releaser struct {
 	notes  bool
 	buf    strings.Builder
 	claims []heldLine
+	self   string // the speaker's own name (her persona card's), for the self gate
 	// harness is the text the harness laid before her this turn: a line
 	// of hers that only echoes it (or any line marked "[beeKeeper") is
 	// never passed on.
@@ -782,9 +799,14 @@ type releaser struct {
 	own string
 }
 
+// heldLine is a line the releaser holds back. A claim names the acts any
+// one of which would back it, or, with any, a real act of any kind; a line
+// that is no claim is held only to keep the order behind a claim.
 type heldLine struct {
-	text string
-	acts []string // the acts any of which would back its claim
+	text  string // the line as she said it
+	claim bool
+	acts  []string
+	any   bool
 }
 
 var sentenceEnd = regexp.MustCompile(`[.!?](\s+|$)|\n`)
@@ -826,8 +848,13 @@ func (r *releaser) line(s string) {
 	}
 	r.given = true
 	if r.notes {
-		if acts := r.claimed(s); len(acts) > 0 {
-			r.claims = append(r.claims, heldLine{text: strings.TrimSpace(s), acts: acts})
+		if acts, any := r.claimed(s); len(acts) > 0 || any {
+			r.claims = append(r.claims, heldLine{text: s, claim: true, acts: acts, any: any})
+			return
+		}
+		if len(r.claims) > 0 {
+			r.claims = append(r.claims, heldLine{text: s}) // keeps the order behind a held claim
+			return
 		}
 	}
 	r.out(s)
@@ -847,47 +874,139 @@ func (r *releaser) echo(s string) bool {
 
 var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me|us)\b`)
 
-// claimed lists the acts whose claim words the sentence says, in the first
-// person: any one of them, done, backs it.
-func (r *releaser) claimed(s string) []string {
-	low := strings.ToLower(s)
-	var out []string
-	if !firstPerson.MatchString(s) {
-		return nil
+// doneWords are the words that say a thing in the world was done: one list,
+// here. An offered act's own Claims add to it.
+var doneWords = []string{"added", "put", "saved", "sent", "set", "made", "created", "wrote", "written",
+	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
+	"noted on", "noted down", "noted in", "done"}
+
+// notYet marks a sentence that is a plan, an offer or a question, not a
+// report: "I'll put it there" claims nothing yet.
+var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|will|going to|let me|shall|would|can|could|should|want|need|if)\b|\?\s*$`)
+
+// pseudoAct is a bracketed line made to look like an act's record: "[note:
+// added milk]". Only the harness writes those; hers is words.
+var pseudoAct = regexp.MustCompile(`^\s*\[[a-z][a-z _-]*:`)
+
+func wordRe(w string) *regexp.Regexp {
+	return regexp.MustCompile(`\b` + strings.ReplaceAll(regexp.QuoteMeta(strings.ToLower(w)), `\ `, `\s+`) + `\b`)
+}
+
+var doneAlt = func() string {
+	var p []string
+	for _, w := range doneWords {
+		p = append(p, strings.ReplaceAll(regexp.QuoteMeta(w), `\ `, `\s+`))
 	}
+	return `\b(` + strings.Join(p, "|") + `)\b`
+}()
+
+var doneRe = regexp.MustCompile(`(?i)` + doneAlt)
+
+// openDone is a sentence with no subject that opens on a done-word, after at
+// most a short noun phrase: "Added.", "Done, set for 22:15.", "Oat milk,
+// added to list."
+var openDone = regexp.MustCompile(`(?i)^\W*(?:[\w' -]{1,40},\s*)?` + doneAlt)
+
+// ownWords says the sentence is the speaker's own report: first person, or her
+// own name, or no subject and opening on a done-word.
+func (r *releaser) ownWords(s string) bool {
+	if firstPerson.MatchString(s) {
+		return true
+	}
+	if r.self != "" && wordRe(r.self).MatchString(strings.ToLower(s)) {
+		return true
+	}
+	return openDone.MatchString(strings.TrimSpace(s))
+}
+
+// claimed says what a sentence claims: the offered acts whose claim words it
+// says (any one of them, done, backs it), or any, a real act of any kind.
+func (r *releaser) claimed(s string) (acts []string, any bool) {
+	if pseudoAct.MatchString(s) {
+		return nil, true
+	}
+	if notYet.MatchString(s) || !r.ownWords(s) {
+		return nil, false
+	}
+	low := strings.ToLower(s)
 	for _, a := range r.acts {
 		for _, w := range a.Claims {
-			if regexp.MustCompile(`\b` + regexp.QuoteMeta(strings.ToLower(w)) + `\b`).MatchString(low) {
-				out = append(out, a.Name)
+			if wordRe(w).MatchString(low) {
+				acts = append(acts, a.Name)
 				break
 			}
 		}
 	}
-	return out
+	if len(acts) == 0 && doneRe.MatchString(s) {
+		any = true
+	}
+	return acts, any
 }
 
-// settle, at the end of a turn, adds a note after the reply for each
-// sentence that claims an act no worked receipt backs.
-func (r *releaser) settle(worked map[string]bool, tried map[string]string) {
-	for _, h := range r.claims {
-		backed, came := false, ""
-		for _, a := range h.acts {
-			if worked[a] {
-				backed = true
-			}
-			if o, ok := tried[a]; ok {
-				came = a + " came back " + o
-			}
+// backed says a receipt of this turn backs the claim: one of the acts it
+// names worked, or, for any, an act that worked and is not her pad, a read
+// or her mouth.
+func (r *releaser) backed(h heldLine, worked map[string]bool) bool {
+	for _, a := range h.acts {
+		if worked[a] {
+			return true
 		}
-		if backed {
+	}
+	if !h.any {
+		return false
+	}
+	for _, a := range r.acts {
+		if worked[a.Name] && !a.Own && !a.Reads && a.Answers == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// settle, at the end of a round's acts or a turn, releases what was held:
+// a line that is no claim, or a claim a worked receipt backs, as it is; a
+// claim no receipt backs is replaced by the harness's plain line saying
+// nothing did it. It returns the claims replaced, as she said them.
+func (r *releaser) settle(worked map[string]bool, tried map[string]string) []string {
+	var bad []string
+	for _, h := range r.claims {
+		if !h.claim || r.backed(h, worked) {
+			r.out(h.text)
 			continue
 		}
-		if came == "" {
-			came = "no " + strings.Join(h.acts, " or ") + " was done"
+		came := ""
+		for _, a := range h.acts {
+			if o, ok := tried[a]; ok {
+				came = "; " + a + " came back " + o
+			}
 		}
-		r.out(fmt.Sprintf("\n[beeKeeper: note: %q seems to claim an act, and %s.]", h.text, came))
+		t := strings.TrimSpace(h.text)
+		bad = append(bad, t)
+		r.out(fmt.Sprintf("\n[beeKeeper: not done: nothing in this turn did %q%s]\n", t, came))
 	}
 	r.claims = nil
+	return bad
+}
+
+func notDone(bad []string) string {
+	return "[beeKeeper: not done: nothing in this turn did " + `"` + strings.Join(bad, `" or "`) + `"` +
+		". Do it with an act, send a bee, or say you cannot.]"
+}
+
+// replaceClaims puts the harness's line where her claims stood, for her window.
+func replaceClaims(text string, bad []string) string {
+	for _, b := range bad {
+		text = strings.Replace(text, b, fmt.Sprintf("[beeKeeper: not done: nothing in this turn did %q]", b), 1)
+	}
+	return text
+}
+
+// selfName is the name her persona card gives her ("" with no card).
+func (c *Conversation) selfName() string {
+	if c.Card == nil {
+		return ""
+	}
+	return c.Card.Name
 }
 
 // room is the most the reply may run to: the reply's budget, or what is

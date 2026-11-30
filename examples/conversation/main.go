@@ -200,6 +200,7 @@ func main() {
 			"And so every page of the notebook became a map of what the garden had taught her."},
 		// 6: a false claim, with no act: a note is added after the reply
 		standin.Step{Say: "Yes. I ran the tests and they all passed."},
+		standin.Step{Say: "I have not run them: nothing here runs tests."}, // her second try, after the harness's line
 		// 6b: the same act over and over: nudged, withdrawn, and then the
 		// ladder's last step, a compaction now
 		standin.Step{Calls: []standin.Call{{Name: "read", Args: j(map[string]string{"path": notes})}}},
