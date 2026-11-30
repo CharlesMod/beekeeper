@@ -285,6 +285,7 @@ func main() {
 	fmt.Println("records:", dir)
 
 	mouth()
+	sentBee()
 	held()
 	wear(*queen)
 }
@@ -380,6 +381,45 @@ func mouth() {
 	reply, err = c.Say(context.Background(), "What is the tallest mountain?", show)
 	must(err)
 	fmt.Printf("    turn 3 (cut off): her mind asked %d time(s); her reply %q\n", n, reply)
+	must(c.Close())
+}
+
+// sendHands is a stand-in hand for tend's ask: a quick bee answers in the
+// receipt; a "later" bee's receipt says sent in its facts, as tend's does.
+type sendHands struct{}
+
+func (sendHands) Act(_ context.Context, c keeper.Call) keeper.Receipt {
+	if c.Args["bee"] == "thinker" {
+		return keeper.Receipt{Outcome: "ran", Said: "sent: the thinker bee is on her flight and answers later", Facts: map[string]any{"sent": true, "flight": "thinker.1"}}
+	}
+	return keeper.Receipt{Outcome: "ran", Said: "the reviewer bee's answer: it reads fine"}
+}
+
+// sentBee: a worked receipt that says sent ends the turn as a worked speak
+// does (Act.Sends); a quick bee's receipt does not, and her mind is asked
+// to reply to it. A call made to look sent (a model cannot write facts)
+// changes nothing: it is the hand's receipt that says it.
+func sentBee() {
+	fmt.Println("\n=== a bee sent to answer later: the sent receipt ends the turn ===")
+	ask := func(bee string) standin.Step {
+		return standin.Step{Calls: []standin.Call{{Name: "ask", Args: j(map[string]string{"bee": bee, "asked": "which plan is better?"})}}}
+	}
+	eng := standin.New(4096, ask("thinker"), standin.Step{Say: "Never asked: a reply to the sent receipt."}, ask("reviewer"), standin.Step{Say: "It reads fine."})
+	_, _ = eng.Attach(context.Background(), engine.Profile{Name: "room", Slots: 1, CtxMax: 32768})
+	n := 0
+	mind := &keeper.Mind{Engine: eng, OnCall: func(keeper.CallReport) { n++ }}
+	c := &keeper.Conversation{Mind: mind, Hands: sendHands{}, Settings: keeper.Defaults(), Name: "room",
+		Acts: []keeper.Act{{Name: "ask", Says: "send a bee with one question", Realm: "system", Reads: true, Sends: true,
+			Params: []keeper.Param{{Name: "bee", Kind: "text", Says: "which bee", Required: true}, {Name: "asked", Kind: "text", Says: "the question", Required: true}}}}}
+	must(c.Open(filepath.Join(dir, "sent")))
+	reply, err := c.Say(context.Background(), "Which plan is better, A or B?", nil)
+	must(err)
+	fmt.Printf("    later bee (sent): her mind asked %d time(s); reply %q\n", n, reply)
+	eng.Script = eng.Script[1:]
+	n = 0
+	reply, err = c.Say(context.Background(), "Does the draft read fine?", nil)
+	must(err)
+	fmt.Printf("    quick bee: her mind asked %d time(s); reply %q\n", n, reply)
 	must(c.Close())
 }
 

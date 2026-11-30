@@ -230,6 +230,9 @@ func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 	var out []keeper.Act
 	for _, d := range does {
 		a := keeper.Act{Name: d.Verb, Says: d.What, Realm: string(d.Realm), Reads: d.Reads}
+		for _, e := range d.Effects {
+			a.Sends = a.Sends || e == "sends" // tend's ask and wake: a bee sent on a flight of her own
+		}
 		takes := map[string]bool{}
 		for _, x := range d.Args {
 			takes[x.Name] = true

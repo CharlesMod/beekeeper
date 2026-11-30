@@ -381,6 +381,11 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			// over her): then that person's words are the next turn, and
 			// what she was saying is not said again. Held or refused, it
 			// was never said, and her mind is asked on.
+			if c.sends(p.Act) && r != nil && r.Worked() {
+				if sent, _ := r.Facts["sent"].(bool); sent {
+					answered = append(answered, "")
+				}
+			}
 			if a := c.answers(p.Act); a != "" && r != nil && (r.Worked() || r.Outcome == "failed") {
 				if w, ok := p.Args[a].(string); ok {
 					w = strings.TrimSpace(w)
@@ -429,6 +434,16 @@ func (c *Conversation) answers(act string) string {
 		}
 	}
 	return ""
+}
+
+// sends says whether act may send a bee on a flight of her own (Act.Sends).
+func (c *Conversation) sends(act string) bool {
+	for _, a := range c.acts {
+		if a.Name == act {
+			return a.Sends
+		}
+	}
+	return false
 }
 
 // Tell puts a line of the harness's own (such as the owner's answer to a

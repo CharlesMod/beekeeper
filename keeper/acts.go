@@ -53,6 +53,12 @@ type Act struct {
 	// worked in a turn, the turn is answered: her mind is not asked again
 	// to reply to its result, and those words are her reply.
 	Answers string
+	// Sends marks an act that may send a bee on a flight of her own (tend's
+	// ask, wake). A worked receipt of it whose facts say sent: true (the
+	// hand's own fact, which the model cannot write) ends the turn as a
+	// worked Answers act does: the bee's answer comes later as a reading,
+	// and her mind is not asked to reply to the receipt.
+	Sends bool
 }
 
 // Expect is a check on the world's list that fits an act, and its params.
