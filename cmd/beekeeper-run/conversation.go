@@ -171,7 +171,27 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	}
 	// speak says one line of her reply; last marks a turn's last line
 	// (args.last: true), so the room knows her answer is whole.
-	speakWith := func(id, reply, asked string, last bool, more map[string]any) contracts.Receipt {
+	// micAt and micPos tie the room's microphone to the clock: a heard
+	// reading's time and where the microphone stream stood (sound_s), so a
+	// speak receipt's first_sound_at (the speaker's own clock) is said as a
+	// place on the microphone, beside the person's speech.
+	var micMu sync.Mutex
+	var micAt time.Time
+	var micPos float64
+	speakWith := func(id, reply, asked string, last bool, more map[string]any) (rc contracts.Receipt) {
+		defer func() {
+			at, _ := rc.Facts["first_sound_at"].(string)
+			t, err := time.Parse(time.RFC3339Nano, at)
+			if err != nil {
+				return
+			}
+			micMu.Lock()
+			a, p := micAt, micPos
+			micMu.Unlock()
+			if !a.IsZero() {
+				fmt.Printf("      SOUND %q first played at %.3f s on the microphone (first_sound_at; words to played %v ms)\n", reply, p+t.Sub(a).Seconds(), rc.Facts["words_to_played_ms"])
+			}
+		}()
 		args := map[string]any{"words": reply}
 		if last {
 			args["last"] = true
@@ -184,7 +204,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		if id == "" {
 			id = fmt.Sprintf("say-%d", time.Now().UnixNano())
 		}
-		rc := sp.Act(ctx, contracts.Call{ID: id, Act: "speak", Realm: contracts.World,
+		rc = sp.Act(ctx, contracts.Call{ID: id, Act: "speak", Realm: contracts.World,
 			From: contracts.Mind, Asked: asked, Why: "her reply", Args: args, Sources: src})
 		if rc.Outcome != contracts.Ran {
 			fmt.Printf("      her reply did not pass her gate: %s %s\n", rc.Outcome, rc.Said)
@@ -452,6 +472,11 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	for ctx.Err() == nil {
 		got, open := hq.take()
 		for _, r := range got {
+			if p, ok := r.Says["sound_s"].(float64); ok {
+				micMu.Lock()
+				micAt, micPos = r.At, p
+				micMu.Unlock()
+			}
 			words := strings.TrimSpace(fmt.Sprint(r.Says[field]))
 			if words == "" {
 				continue
