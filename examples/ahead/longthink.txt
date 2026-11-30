@@ -1,0 +1,43 @@
+# The long-think experiment (DESIGN: knowing early that a turn needs a long think): twenty hard asks
+# (plans with constraints, puzzles, trade-offs: the thinker's wake card's own words) and twenty quick ones,
+# one a turn, in an order that mixes them. Labels are in examples/ahead/longthink.labels.
+Plan a three day trip to Chicago for two people on eight hundred dollars, no flying, with one day for museums.
+What time is it?
+I have chicken, rice, spinach and half a lemon. Plan dinner for four that is ready in forty minutes and has no dairy.
+Add eggs to my shopping list.
+Should I pay off my car loan early or put the money in savings, if the loan is at six percent and savings pay four?
+Good morning, Rocky.
+Three friends split a bill of ninety dollars, but one only had a salad for twelve. How should they split it fairly?
+Play something relaxing.
+Help me work out a weekly chore rota for three kids aged six, nine and twelve that feels fair to all of them.
+What's the weather like today?
+I need to be at the airport by seven, the drive is fifty minutes, and I want breakfast first. When should I get up?
+Remind me to call my mother at five.
+Compare renting and buying a house for us, staying five years, with a twenty percent down payment.
+Thank you.
+A farmer must take a wolf, a goat and a cabbage across a river in a boat that holds one at a time. How?
+What song is this?
+Plan my Saturday: groceries, a haircut at ten, my son's game at one, and I want two free hours in the afternoon.
+Turn off the kitchen lights.
+Which is better for a small backyard, a vegetable garden or a lawn, if I have two hours a week?
+How do you spell necessary?
+Work out how much paint I need for a room twelve by fourteen feet with nine foot ceilings, two coats.
+What's on my calendar tomorrow?
+I'm choosing between two job offers: one pays more but has a long commute, the other is remote. Help me think it through.
+Set a timer for ten minutes.
+Design a savings plan to reach five thousand dollars in a year when my income changes month to month.
+Is it going to rain this weekend?
+If I leave at four and drive sixty miles an hour with a half hour stop, when do I reach a city two hundred miles away?
+Who sang Yesterday?
+Plan a birthday party for twelve eight year olds on a budget of two hundred dollars, indoors, in March.
+Read me my newest email.
+What are the trade-offs of solar panels for a house in a cloudy northern town?
+Pause the music.
+Help me split a bag of six hundred grams of flour into three recipes that need two hundred, one fifty and three hundred.
+How old is the moon?
+Make a study schedule for a math exam in ten days when I can only study weekday evenings and Sunday.
+Say hello to my sister.
+Should we get a dog or a cat, with two small kids, a small flat and both of us working?
+What's two plus two?
+Plan meals for a week for a family of four, one vegetarian, under a hundred and twenty dollars.
+Goodnight, Rocky.
