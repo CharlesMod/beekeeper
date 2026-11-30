@@ -241,7 +241,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		rel = a.adopt(&sent, out)
 	} else {
 		rel = &releaser{out: func(s string) { sent.WriteString(s); out("text", s) }, acts: c.acts, notes: c.Settings.ClaimNotes,
-			harness: c.w.Top + "\n" + c.w.Middle + "\n" + extra, clause: way.clause}
+			harness: c.w.Top + "\n" + c.w.Middle + "\n" + extra, clause: way.clause, own: c.examples()}
 		// Her mind is asked now: said once a turn, so a reflex can say a
 		// filler if she stays silent (the reflex keeps its own watchdog for the
 		// silence; nothing here waits on a clock).
@@ -270,7 +270,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		var err error
 		tap := newSpoken(c.acts, feed) // her words in a speak call, passed on as they come
 		if round == 1 && way.first != nil {
-			rep, err = way.first.wait() // already asked, on these very messages
+			rep, err = way.first.wait(ctx) // already asked, on these very messages
 			tap = way.first.tap
 		} else {
 			q := engine.Request{Messages: msgs, Tools: c.tools,
@@ -288,6 +288,9 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			return sent.String(), err
 		}
 		ans := Read(rep, c.acts, c.Settings)
+		if ctx.Err() != nil {
+			ans.Stopped = true // stopped on the person's word, though the answer had come whole
+		}
 		if rep.Finish == "length" && capped < c.Settings.ReplyTokens {
 			// out of room, not out of budget (the old Hive's room and guard
 			// cuts): the window left it fewer tokens than a reply may have
@@ -391,6 +394,14 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			return text, nil
 		}
 	}
+}
+
+// examples is her card's examples of her manner, as written ("" with no card).
+func (c *Conversation) examples() string {
+	if c.Card == nil {
+		return ""
+	}
+	return c.Card.MesExample
 }
 
 // answers is the param that holds her words when act is one that answers
@@ -765,6 +776,10 @@ type releaser struct {
 	// sentence at a time.
 	clause bool
 	given  bool // a piece has been released
+	// own is her card's examples of her manner: a line of hers that
+	// says one of them again is hers (a web answer's "Sources: ..." line,
+	// as her card shows it), never the harness's echoed.
+	own string
 }
 
 type heldLine struct {
@@ -827,7 +842,7 @@ func (r *releaser) echo(s string) bool {
 	if strings.HasPrefix(t, "[beeKeeper") {
 		return true
 	}
-	return len(t) >= 30 && strings.Contains(r.harness, t)
+	return len(t) >= 30 && strings.Contains(r.harness, t) && !strings.Contains(r.own, t)
 }
 
 var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me|us)\b`)

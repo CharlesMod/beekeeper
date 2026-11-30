@@ -84,8 +84,15 @@ func (a *ahead) stop() {
 	<-a.done
 }
 
-func (a *ahead) wait() (engine.Reply, error) {
-	<-a.done
+// wait waits for the answer begun ahead to end; a turn stopped meanwhile
+// (the person cut in) stops it at once.
+func (a *ahead) wait(ctx context.Context) (engine.Reply, error) {
+	select {
+	case <-a.done:
+	case <-ctx.Done():
+		a.stop()
+		a.rep.Finish = "stopped"
+	}
 	return a.rep, a.err
 }
 
@@ -145,7 +152,7 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 	msgs := w.Messages()
 	a.sink = func(s string) { out("ahead", s) }
 	a.rel = &releaser{out: a.release, acts: c.acts, notes: c.Settings.ClaimNotes,
-		harness: c.w.Top + "\n" + c.w.Middle + "\n" + a.extra, clause: true}
+		harness: c.w.Top + "\n" + c.w.Middle + "\n" + a.extra, clause: true, own: c.examples()}
 	cctx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
 	c.ahead = a
@@ -233,6 +240,14 @@ func (c *Conversation) Drop() {
 	a.out("dropped", a.words)
 	c.pending = append(append([]string(nil), a.pending...), c.pending...)
 	c.standing = a.standing
+}
+
+// Within says whether the words so far, a, are b's words or the start of
+// them (case, punctuation and spacing aside): the person has not gone on
+// past b.
+func Within(a, b string) bool {
+	pa, pb := plain(a), plain(b)
+	return pa == pb || strings.HasPrefix(pb, pa+" ")
 }
 
 // SameWords says whether two hearings of a person's words are the same

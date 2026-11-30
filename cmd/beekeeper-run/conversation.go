@@ -40,6 +40,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		heard, field = a.On, a.Field
 	}
 	claimed, mouth, sayer := false, false, "keyboard"
+	holds := false // her mouth makes a line's sound and keeps it (speak args.hold, args.release; hush args.held)
 	for _, p := range sp.Plugged() {
 		for _, x := range p.Senses {
 			if x.Name == heard && !claimed {
@@ -48,6 +49,11 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		for _, d := range p.Does {
 			mouth = mouth || d.Verb == "speak"
+			if d.Verb == "speak" {
+				for _, a := range d.Args {
+					holds = holds || a.Name == "hold"
+				}
+			}
 		}
 	}
 	// The keyboard says the typed words when nothing else hears them, and
@@ -63,19 +69,64 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	if !mouth {
 		// No mouth plugged in: her speak is printed, and the run says so.
 		fmt.Println("== no mouth is plugged in: what she speaks is printed")
+		// It takes what dorsalLobe's mouth takes: a turn's last line
+		// (args.last), a line held and released (args.hold, args.release),
+		// and a held line dropped (hush args.held).
+		var pmu sync.Mutex
+		printedHeld := map[string]string{}
 		if err := sp.Plug(contracts.Plug{Name: "printed mouth", Kind: "body", Does: []contracts.ActDecl{{Verb: "speak", Realm: contracts.World,
 			What: "say words aloud (printed: no mouth plugged in)", Undo: "nothing to undo: words printed",
-			Args: []contracts.ArgDecl{{Name: "words", Need: true}}}}},
+			Args: []contracts.ArgDecl{{Name: "words", Need: true},
+				{Name: "last", Means: "true: the turn's last line"},
+				{Name: "hold", Means: "true: make the line and keep it, saying nothing, until a speak names this call in args.release"},
+				{Name: "release", Means: "a held call's id: say the line it made"}}},
+			{Verb: "hush", Realm: contracts.World, What: "stop speaking (printed: nothing to stop), or drop a held line", Undo: "nothing to undo",
+				Args: []contracts.ArgDecl{{Name: "held", Means: "a held call's id: drop its line, never said"}}}}},
 			spine.HandFunc(func(_ context.Context, c contracts.Call) contracts.Receipt {
+				if c.Act == "hush" {
+					id, _ := c.Args["held"].(string)
+					pmu.Lock()
+					w, ok := printedHeld[id]
+					delete(printedHeld, id)
+					pmu.Unlock()
+					if !ok {
+						return contracts.Receipt{Outcome: contracts.AlreadySo, Said: "nothing was being said"}
+					}
+					fmt.Printf("DROPPED %q, held as %s, never said (printed)\n", w, id)
+					return contracts.Receipt{Said: "dropped " + id}
+				}
 				by := "her mind"
 				if c.From == contracts.Spine {
 					by = "the reflex " + c.Reflex + ", with no mind"
 				}
-				fmt.Printf("SPOKE %q, by %s (printed: no mouth plugged in)\n", c.Args["words"], by)
+				w := fmt.Sprint(c.Args["words"])
+				if c.Args["hold"] == true {
+					pmu.Lock()
+					printedHeld[c.ID] = w
+					pmu.Unlock()
+					fmt.Printf("HELD %q as %s, said when released (printed)\n", w, c.ID)
+					return contracts.Receipt{Said: fmt.Sprintf("held: a speak with args.release %q says it", c.ID)}
+				}
+				if rel, _ := c.Args["release"].(string); rel != "" {
+					pmu.Lock()
+					hw, ok := printedHeld[rel]
+					delete(printedHeld, rel)
+					pmu.Unlock()
+					if !ok {
+						return contracts.Receipt{Outcome: contracts.Refused, Refusal: &contracts.Refusal{Rule: "not-held", Why: rel + " is not held"}}
+					}
+					w = hw
+				}
+				last := ""
+				if c.Args["last"] == true {
+					last = " (her last line)"
+				}
+				fmt.Printf("SPOKE %q, by %s%s (printed: no mouth plugged in)\n", w, by, last)
 				return contracts.Receipt{Said: "printed"}
 			})); err != nil {
 			return Fell, err
 		}
+		holds = true
 	}
 	answeredByArc := func(words string) bool {
 		sp.Told() // what the spine did before this turn is not this turn's
@@ -120,25 +171,79 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	}
 	// speak says one line of her reply; last marks a turn's last line
 	// (args.last: true), so the room knows her answer is whole.
-	speak := func(reply, asked string, last bool) {
+	// micAt and micPos tie the room's microphone to the clock: a heard
+	// reading's time and where the microphone stream stood (sound_s), so a
+	// speak receipt's first_sound_at (the speaker's own clock) is said as a
+	// place on the microphone, beside the person's speech.
+	var micMu sync.Mutex
+	var micAt time.Time
+	var micPos float64
+	speakWith := func(id, reply, asked string, last bool, more map[string]any) (rc contracts.Receipt) {
+		defer func() {
+			at, _ := rc.Facts["first_sound_at"].(string)
+			t, err := time.Parse(time.RFC3339Nano, at)
+			if err != nil {
+				return
+			}
+			micMu.Lock()
+			a, p := micAt, micPos
+			micMu.Unlock()
+			if !a.IsZero() {
+				fmt.Printf("      SOUND %q first played at %.3f s on the microphone (first_sound_at; words to played %v ms)\n", reply, p+t.Sub(a).Seconds(), rc.Facts["words_to_played_ms"])
+			}
+		}()
 		args := map[string]any{"words": reply}
 		if last {
 			args["last"] = true
 		}
-		rc := sp.Act(ctx, contracts.Call{ID: fmt.Sprintf("say-%d", time.Now().UnixNano()), Act: "speak", Realm: contracts.World,
-			From: contracts.Mind, Asked: asked, Why: "her reply", Args: args,
-			Sources: map[string]string{"words": "model"}})
+		src := map[string]string{"words": "model"}
+		for k, v := range more {
+			args[k] = v
+			src[k] = "code" // a held line's id, a hold: the runner's own
+		}
+		if id == "" {
+			id = fmt.Sprintf("say-%d", time.Now().UnixNano())
+		}
+		rc = sp.Act(ctx, contracts.Call{ID: id, Act: "speak", Realm: contracts.World,
+			From: contracts.Mind, Asked: asked, Why: "her reply", Args: args, Sources: src})
 		if rc.Outcome != contracts.Ran {
 			fmt.Printf("      her reply did not pass her gate: %s %s\n", rc.Outcome, rc.Said)
 		}
+		return rc
 	}
 	// Her answer begun ahead, on the person's words so far (a body's
 	// heard.partial): what it has made ready, said once her answer stands.
 	// Her mouth today takes only whole lines to say at once, so what is
 	// ready is the words, not yet their sound (dorsalLobe's to make ready).
+	//
+	// Where her mouth holds (dorsalLobe's speak args.hold), her first clause
+	// is made into sound at once and kept unplayed: on "confirmed" it is
+	// played by a speak with args.release (its hold's call id), and on
+	// "replaced", "changed" or "dropped" it is dropped by a hush with
+	// args.held. The hold is asked off the stream (its sound takes a while
+	// to make), and the release or hush waits for its receipt.
 	var rmu sync.Mutex
 	var ready []string
+	var hold *heldLine  // the first clause's sound, held by her mouth
+	var whole bool      // the answer begun ahead has ended
 	var begun time.Time // when the answer now ahead was begun
+	sounded := true     // its first clause is to be made into sound and held
+	nholds := 0
+	// startHold makes her first clause into sound, held (rmu held).
+	startHold := func(t string) {
+		if !holds || hold != nil {
+			return
+		}
+		nholds++
+		h := &heldLine{id: fmt.Sprintf("ahead-%d-%d", time.Now().UnixNano(), nholds), words: t, done: make(chan struct{})}
+		hold = h
+		go func() {
+			defer close(h.done)
+			rc := speakWith(h.id, t, "", false, map[string]any{"hold": true})
+			h.ok = rc.Outcome == contracts.Ran
+			fmt.Printf("      HELD by her mouth (%s): %s\n", h.id, rc.Said)
+		}()
+	}
 	aheadOut := func(kind, text string) {
 		rmu.Lock()
 		defer rmu.Unlock()
@@ -148,16 +253,32 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			if t := strings.TrimSpace(text); t != "" {
 				if len(ready) == 0 {
 					fmt.Printf("      AHEAD her first clause is ready, %s after it was begun: %q\n", since, t)
+					if sounded {
+						startHold(t)
+					}
 				} else {
 					fmt.Printf("      AHEAD and next, at %s: %q\n", since, t)
 				}
 				ready = append(ready, t)
 			}
 		case "ahead-end":
+			whole = true
 			fmt.Printf("      AHEAD whole at %s: %s\n", since, text)
 		case "replaced", "changed", "dropped":
 			fmt.Printf("      %s: the answer begun on %q (%d ready pieces void)\n", strings.ToUpper(kind), text, len(ready))
-			ready = nil
+			ready, whole = nil, false
+			if h := hold; h != nil {
+				hold = nil
+				go func() {
+					<-h.done
+					if h.ok {
+						rc := sp.Act(ctx, contracts.Call{ID: fmt.Sprintf("hush-%s", h.id), Act: "hush", Realm: contracts.World,
+							From: contracts.Mind, Why: "the words her held line answered have changed", Args: map[string]any{"held": h.id},
+							Sources: map[string]string{"held": "code"}})
+						fmt.Printf("      HUSHED her held line %s: %s %s\n", h.id, rc.Outcome, rc.Said)
+					}
+				}()
+			}
 		}
 	}
 	m := &talkMemory{mem: mem, speaker: cv.Speaker}
@@ -200,6 +321,43 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		windowOnce = true // -window: the window of each turn's first call
 		held := ""        // her newest sentence, spoken when the next comes or the turn ends
+		// A person who cuts in ends her answer: once her mouth says a line
+		// was cut off, the rest of it is not said (nor any line held for
+		// it), her mind's answer is stopped, and the person's words are
+		// the next turn.
+		tctx, tcancel := context.WithCancel(ctx)
+		defer tcancel()
+		cutOff := false
+		var cutMu sync.Mutex
+		cutBy := func(rc contracts.Receipt) {
+			if rc.Outcome != contracts.Failed || !(strings.Contains(rc.Said, "cut off") || rc.Facts["cut_by"] != nil) {
+				return
+			}
+			cutMu.Lock()
+			cutOff = true
+			cutMu.Unlock()
+			fmt.Printf("      CUT OFF: %s; the rest of her answer is dropped, and the person's words come next\n", rc.Said)
+			tcancel()
+			rmu.Lock()
+			h := hold
+			hold, ready = nil, nil
+			rmu.Unlock()
+			if h != nil {
+				<-h.done
+				if h.ok {
+					sp.Act(ctx, contracts.Call{ID: "hush-" + h.id, Act: "hush", Realm: contracts.World, From: contracts.Mind,
+						Why: "she was cut off", Args: map[string]any{"held": h.id}, Sources: map[string]string{"held": "code"}})
+				}
+			}
+		}
+		isCut := func() bool { cutMu.Lock(); defer cutMu.Unlock(); return cutOff }
+		line := func(t string, last bool) {
+			if isCut() {
+				fmt.Printf("      NOT SAID (she was cut off): %q\n", t)
+				return
+			}
+			cutBy(speakWith("", t, asked, last, nil))
+		}
 		ended, first := time.Now(), true
 		said := func(how string) {
 			if first {
@@ -213,10 +371,27 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				// Her answer begun ahead stands: what it made ready is said
 				// now, as her first lines, and the rest follows as it comes.
 				rmu.Lock()
-				r := ready
-				ready = nil
+				r, h, w := ready, hold, whole
+				ready, hold, whole = nil, nil, false
 				rmu.Unlock()
 				fmt.Printf("      CONFIRMED: the answer begun ahead stands (%d pieces ready)\n", len(r))
+				if h != nil && len(r) > 0 {
+					<-h.done // its sound is made (most often long since)
+					if h.ok {
+						// Played at once: her first line, its sound made while
+						// the person talked. Her last line when it is all her
+						// answer and the answer has ended.
+						said("its sound made ahead, released")
+						rc := speakWith("", h.words, asked, w && len(r) == 1, map[string]any{"release": h.id})
+						cutBy(rc)
+						fmt.Printf("      RELEASED her held line %s: %s %s\n", h.id, rc.Outcome, strings.SplitN(rc.Said, "\n", 2)[0])
+						if rc.Outcome != contracts.Ran && !isCut() {
+							r[0] = h.words // not played: her words are said as any line
+						} else {
+							r = r[1:]
+						}
+					}
+				}
 				for _, t := range r {
 					said("made ready ahead")
 					out("text", t)
@@ -252,7 +427,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				// turn's last line is known when it is spoken.
 				if t := strings.TrimSpace(text); t != "" {
 					if held != "" {
-						speak(held, asked, false)
+						line(held, false)
 					}
 					held = t
 				}
@@ -263,14 +438,14 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		var reply string
 		var err error
 		if voice {
-			reply, _, err = cv.Final(ctx, words, out)
+			reply, _, err = cv.Final(tctx, words, out)
 		} else {
-			reply, err = cv.Say(ctx, words, out)
+			reply, err = cv.Say(tctx, words, out)
 		}
 		if held != "" {
 			// The turn's last line, unless her own speak call answered the
 			// turn after it (then that call was her last line).
-			speak(held, asked, strings.HasSuffix(strings.TrimSpace(reply), held))
+			line(held, strings.HasSuffix(strings.TrimSpace(reply), held))
 		}
 		return err
 	}
@@ -293,23 +468,65 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		}
 		close(lines)
 	}()
+	sawLikely := false // her ears say when a turn is likely over (heard.likely)
 	for ctx.Err() == nil {
 		got, open := hq.take()
 		for _, r := range got {
+			if p, ok := r.Says["sound_s"].(float64); ok {
+				micMu.Lock()
+				micAt, micPos = r.At, p
+				micMu.Unlock()
+			}
 			words := strings.TrimSpace(fmt.Sprint(r.Says[field]))
 			if words == "" {
 				continue
 			}
+			if r.Name != heard && !aheadOn {
+				continue // -ahead=false: her answer waits for the final words
+			}
 			if r.Name != heard {
-				// The person's words so far: her answer is begun ahead on
-				// them, or begun again when they have grown.
+				// The person's words so far. Each partial begins her answer
+				// ahead, or begins it again when the words have grown (cheap:
+				// the old call cancelled, the slot's cache kept). Where the
+				// ears say a turn is likely over (heard.likely: a pause where
+				// the words close a thought), that begins it too, and only an
+				// answer begun there has its first clause made into sound;
+				// with no such word from the ears, every one does.
+				likely := strings.HasSuffix(r.Name, ".likely")
+				if likely && !sawLikely {
+					sawLikely = true
+					fmt.Println("      (her ears say when a turn is likely over: only an answer begun there has its first clause made into sound)")
+				}
+				if likely {
+					fmt.Printf("\nLIKELY the turn ends (in %v ms, the ears say): %s\n", r.Says["end_in_ms"], words)
+				}
 				if prev, on := cv.Aheading(); on && keeper.SameWords(prev, words) || answeredOnSpine(r) {
+					if likely && on {
+						// begun already on these very words: its first clause
+						// is made into sound now, if it has come
+						rmu.Lock()
+						sounded = true
+						if len(ready) > 0 {
+							startHold(ready[0])
+						}
+						rmu.Unlock()
+					}
 					continue
+				}
+				if !likely && sawLikely {
+					// A partial still begins her answer (or begins it again
+					// once the person has gone on past its words), which keeps
+					// her slot's cache on the words so far, so the likely end
+					// reads only what is new; but no sound is made for it.
+					if prev, on := cv.Aheading(); on && keeper.Within(words, prev) {
+						continue // a partial behind the words her answer was begun on
+					}
 				}
 				_, again := cv.Aheading()
 				t := time.Now()
 				rmu.Lock()
 				begun = t
+				sounded = likely || !sawLikely // its first clause made into sound: begun where the turn is likely over
 				rmu.Unlock()
 				cv.Ahead(ctx, words, aheadOut)
 				how := "begun"
@@ -352,6 +569,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	fmt.Printf("\n== RESTS (%d): the words have ended; her thread is never closed, and the next words rouse her\n", Rests)
 	return Rests, nil
 }
+
+// aheadOn is -ahead: her answer begun on the person's words so far.
+var aheadOn = true
 
 // hearing carries what her bodies hear to her conversation: each reading of
 // her persona arc's name a body says (pushed by its line's tap), and how many
@@ -462,4 +682,12 @@ func nonEmptyLine(s, none string) string {
 		return none
 	}
 	return s
+}
+
+// heldLine is her first clause's sound, held by her mouth until her answer
+// stands: its hold's call id, its words, and the hold's receipt.
+type heldLine struct {
+	id, words string
+	done      chan struct{}
+	ok        bool
 }
