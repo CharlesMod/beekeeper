@@ -131,15 +131,16 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		if last {
 			args["last"] = true
 		}
+		src := map[string]string{"words": "model"}
 		for k, v := range more {
 			args[k] = v
+			src[k] = "code" // a held line's id, a hold: the runner's own
 		}
 		if id == "" {
 			id = fmt.Sprintf("say-%d", time.Now().UnixNano())
 		}
 		rc := sp.Act(ctx, contracts.Call{ID: id, Act: "speak", Realm: contracts.World,
-			From: contracts.Mind, Asked: asked, Why: "her reply", Args: args,
-			Sources: map[string]string{"words": "model"}})
+			From: contracts.Mind, Asked: asked, Why: "her reply", Args: args, Sources: src})
 		if rc.Outcome != contracts.Ran {
 			fmt.Printf("      her reply did not pass her gate: %s %s\n", rc.Outcome, rc.Said)
 		}
@@ -162,7 +163,23 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	var hold *heldLine  // the first clause's sound, held by her mouth
 	var whole bool      // the answer begun ahead has ended
 	var begun time.Time // when the answer now ahead was begun
+	sounded := true     // its first clause is to be made into sound and held
 	nholds := 0
+	// startHold makes her first clause into sound, held (rmu held).
+	startHold := func(t string) {
+		if !holds || hold != nil {
+			return
+		}
+		nholds++
+		h := &heldLine{id: fmt.Sprintf("ahead-%d-%d", time.Now().UnixNano(), nholds), words: t, done: make(chan struct{})}
+		hold = h
+		go func() {
+			defer close(h.done)
+			rc := speakWith(h.id, t, "", false, map[string]any{"hold": true})
+			h.ok = rc.Outcome == contracts.Ran
+			fmt.Printf("      HELD by her mouth (%s): %s\n", h.id, rc.Said)
+		}()
+	}
 	aheadOut := func(kind, text string) {
 		rmu.Lock()
 		defer rmu.Unlock()
@@ -172,16 +189,8 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			if t := strings.TrimSpace(text); t != "" {
 				if len(ready) == 0 {
 					fmt.Printf("      AHEAD her first clause is ready, %s after it was begun: %q\n", since, t)
-					if holds {
-						nholds++
-						h := &heldLine{id: fmt.Sprintf("ahead-%d-%d", time.Now().UnixNano(), nholds), words: t, done: make(chan struct{})}
-						hold = h
-						go func() {
-							defer close(h.done)
-							rc := speakWith(h.id, t, "", false, map[string]any{"hold": true})
-							h.ok = rc.Outcome == contracts.Ran
-							fmt.Printf("      HELD by her mouth (%s): %s\n", h.id, rc.Said)
-						}()
+					if sounded {
+						startHold(t)
 					}
 				} else {
 					fmt.Printf("      AHEAD and next, at %s: %q\n", since, t)
@@ -200,7 +209,8 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 					<-h.done
 					if h.ok {
 						rc := sp.Act(ctx, contracts.Call{ID: fmt.Sprintf("hush-%s", h.id), Act: "hush", Realm: contracts.World,
-							From: contracts.Mind, Why: "the words her held line answered have changed", Args: map[string]any{"held": h.id}})
+							From: contracts.Mind, Why: "the words her held line answered have changed", Args: map[string]any{"held": h.id},
+							Sources: map[string]string{"held": "code"}})
 						fmt.Printf("      HUSHED her held line %s: %s %s\n", h.id, rc.Outcome, rc.Said)
 					}
 				}()
@@ -272,8 +282,12 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 						// answer and the answer has ended.
 						said("its sound made ahead, released")
 						rc := speakWith("", h.words, asked, w && len(r) == 1, map[string]any{"release": h.id})
-						fmt.Printf("      RELEASED her held line %s: %s\n", h.id, strings.SplitN(rc.Said, "\n", 2)[0])
-						r = r[1:]
+						fmt.Printf("      RELEASED her held line %s: %s %s\n", h.id, rc.Outcome, strings.SplitN(rc.Said, "\n", 2)[0])
+						if rc.Outcome != contracts.Ran {
+							r[0] = h.words // not played: her words are said as any line
+						} else {
+							r = r[1:]
+						}
 					}
 				}
 				for _, t := range r {
@@ -361,34 +375,48 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				continue
 			}
 			if r.Name != heard {
-				// The person's words so far. Where the ears say a turn is
-				// likely over (heard.likely: a pause where the words close a
-				// thought), that begins her answer ahead, and a partial only
-				// voids it once the person has gone on past its words. With
-				// no such word from the ears, each partial begins it, or
-				// begins it again when the words have grown.
+				// The person's words so far. Each partial begins her answer
+				// ahead, or begins it again when the words have grown (cheap:
+				// the old call cancelled, the slot's cache kept). Where the
+				// ears say a turn is likely over (heard.likely: a pause where
+				// the words close a thought), that begins it too, and only an
+				// answer begun there has its first clause made into sound;
+				// with no such word from the ears, every one does.
 				likely := strings.HasSuffix(r.Name, ".likely")
 				if likely && !sawLikely {
 					sawLikely = true
-					fmt.Println("      (her ears say when a turn is likely over: that begins her answer ahead, not each partial)")
-				}
-				if prev, on := cv.Aheading(); on && keeper.SameWords(prev, words) || answeredOnSpine(r) {
-					continue
-				}
-				if !likely && sawLikely {
-					if prev, on := cv.Aheading(); on && !keeper.Within(words, prev) {
-						fmt.Printf("\nHEARING %s so far: %s (%s): the person has gone on past %q\n", m.speaker, words, r.Name, prev)
-						cv.Drop()
-					}
-					continue
+					fmt.Println("      (her ears say when a turn is likely over: only an answer begun there has its first clause made into sound)")
 				}
 				if likely {
 					fmt.Printf("\nLIKELY the turn ends (in %v ms, the ears say): %s\n", r.Says["end_in_ms"], words)
+				}
+				if prev, on := cv.Aheading(); on && keeper.SameWords(prev, words) || answeredOnSpine(r) {
+					if likely && on {
+						// begun already on these very words: its first clause
+						// is made into sound now, if it has come
+						rmu.Lock()
+						sounded = true
+						if len(ready) > 0 {
+							startHold(ready[0])
+						}
+						rmu.Unlock()
+					}
+					continue
+				}
+				if !likely && sawLikely {
+					// A partial still begins her answer (or begins it again
+					// once the person has gone on past its words), which keeps
+					// her slot's cache on the words so far, so the likely end
+					// reads only what is new; but no sound is made for it.
+					if prev, on := cv.Aheading(); on && keeper.Within(words, prev) {
+						continue // a partial behind the words her answer was begun on
+					}
 				}
 				_, again := cv.Aheading()
 				t := time.Now()
 				rmu.Lock()
 				begun = t
+				sounded = likely || !sawLikely // its first clause made into sound: begun where the turn is likely over
 				rmu.Unlock()
 				cv.Ahead(ctx, words, aheadOut)
 				how := "begun"
