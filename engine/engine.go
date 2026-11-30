@@ -93,6 +93,11 @@ type Request struct {
 	// enable_thinking, which the engine passes through to the model server);
 	// "on"; "" leaves the mind's own setting.
 	Think string
+	// OnTool, when set, is told each piece of a call the model makes as it
+	// streams: the call's index in the answer, a piece of its name, a piece
+	// of its arguments' JSON. (So an act that carries her words, such as
+	// speak, can be passed on as it comes.)
+	OnTool func(index int, name, args string)
 	// again is the client's own: asked once more after attaching again.
 	again bool
 }

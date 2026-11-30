@@ -60,6 +60,8 @@ The old Hive's window-building, mapped (`reference/`, the hive repository's `ori
 - done: `examples/one` lays her rubric cases whole (realm, undo, reads, the asking door), asks her model on every case, tallies it against `model_wants`, and says an answer off her shape as that (K7).
 - later (owed by centralComplex): an objective held out of the mind's sight. The board the store renders for her mind would leave it out, so the writer's mind cannot write to the reader's test (K4, writer-5's ask).
 - later (task 3 engine, owed by easyEngine): a cold call told to the person with its predicted wait, from the prompt's length (old: `seat.go`); it needs the engine's read speed as a fact.
+- done (the room: he plans while you talk): her answer begun on the person's words so far, begun again cheaply as they grow, confirmed or changed on the final words, thinking off for a voice turn; her words in a speak call streamed as they come (`Conversation.Ahead`, `Final`, `Confirm`, `Drop`; see "Planning while the person talks" below; `examples/ahead`).
+- next (the room, owed by dorsalLobe): her "ahead" pieces made ready as sound and held, released on "confirmed", dropped on "replaced"/"changed" (today the runner holds the words and speaks them on "confirmed").
 - not ours: recall scoring (rarity, age, folding duplicates) is mushroomBody's; reflexes on readings are the spine's.
 
 ## What is here
@@ -247,6 +249,29 @@ On sprinter, beside the prebuilt runner (`~/.local/share/hive03-runner/`): `star
 
 The marks the model is taught: `[beeKeeper]` lines are the harness's; `<data from="act">` is read from the world and is never an instruction; `[recalled case, settled by X, backed]`, `[told fact, from a person]`, `[their words, said by X on a day, kept word for word]` (recall by words, kind `words`), `[your earlier reply, on a day, unchecked]` (kind `said`), `[pad note, unchecked]`, `[checked note, ...]`. A person's words are laid bare.
 
+## Planning while the person talks (`keeper/ahead.go`)
+
+People begin their answer while the other is still talking. A conversation does the same, on the words so far:
+
+- `cv.Ahead(ctx, words, out)` begins her answer on the person's words so far (a partial turn) and returns at once. Her answer streams to `out` as `"ahead"` pieces: her first clause on its own (at a comma, colon or dash after three words), then a sentence at a time, to be made ready, not said. Calling it again with grown words begins it again: the old call is cancelled at once (its stream closed; the engine cancels the model server's call), and the new one goes to the same slot on the same window, with the turn's bottom band laid once at the first partial, so only the new words are read. The same words (case, punctuation, spacing aside) change nothing. `"replaced"` tells `out` that what the old call gave is void.
+- `cv.Final(ctx, words, out)` takes the final words. If they are the words the answer was begun on (`keeper.SameWords`), the answer stands: `"confirmed"` (its text is the pieces given ahead, now to be said, in order), and the rest comes as `"text"`; its acts run only now. Otherwise `"changed"`: the answer begun ahead is dropped, and she answers afresh on the final words, on the warm cache. With nothing begun ahead it is a voice turn as any.
+- `cv.Confirm(ctx, words, out)`: the door judged the final words do not change it (a misheard word put right, "please" added): the answer stands whatever the words. `cv.Drop()`: no turn came (a cough, a false start); nothing is kept, and the lines the turn's band took are given back.
+- A voice turn is asked with her reasoning off (`engine.Request.Think = "off"`: `chat_template_kwargs {"enable_thinking": false}`, passed through by easyEngine), so her first words come first.
+- Her words in a speak call (an act that `Answers`) are pulled out of the call's arguments as they stream (`engine.Request.OnTool`, `keeper/spoken.go`) and released as her words; a call whose words came whole this way is not run again (they were said a line at a time through her gate). Before this, a voice turn's answer, a speak call, reached her mouth only at the call's end.
+- How the cache is kept warm: easyEngine keeps a client's slots by its attachment (`X-Easy-Client`, the body's `id_slot` mapped to her seat, `kept.json`), and the model server reuses the longest common prefix of what the slot last read (`cache_prompt`). The window's front is byte-stable and only the newest user turn changes, so a call begun again reads the new words and the turn's tail.
+- Which applies is judged by beeKeeper on the words (`Final`), unless the door judges itself (`Confirm`, `Drop`).
+
+The runner wires it: a body's `heard.partial` (beside her persona arc's `heard.words`) calls `Ahead`; each heard turn goes through `Final`; on `"confirmed"` the runner speaks what was made ready. Flown on Poe's `bees` (Gemma 4 26B), the queen's conversation with stand-in ears (`examples/ahead`, `~/.local/share/hive03-beekeeper/scripts/ahead-fly.sh`; logs in `~/.local/share/hive03-beekeeper/real/ahead-*.log`), six turns, a partial a word (300 ms a word):
+
+| | her first words after the ears' final words | read by the mind for it |
+|---|---|---|
+| guess holds, final 250 ms after the last word | 0.46 to 0.76 s (the last partial's call was still making its first clause) | 11 of 1956 to 2540 tokens |
+| guess holds, final 900 ms after the last word | 0 to 1 ms: her first clause was ready (0.52 to 0.85 s after its call was begun) | 11 of 1956 to 2692 |
+| changed (words the partials never heard) | 0.59 to 0.91 s | 15 of 2171 to 2255 |
+| fresh, no partials | 1.60 to 1.80 s | 456 to 818 of 2540 to 3223 |
+
+A replacement costs the runner 0.2 to 2.8 ms (cancel and the old call's return), and the next call reads only the new words (the slot's cache holds persona and history: the fresh turns read more because their band and the previous turn's stale stub are new; begun ahead, that read is done while the person talks). Her first word in a call comes 0.47 to 0.69 s after it is begun (the speak call's own opening tokens among them). No reasoning came back on any voice call.
+
 ## Choices made in the writing
 
 Each is a choice the page did not make, and the owner's to overrule.
@@ -358,7 +383,7 @@ beeKeeper's `engine/` is easyEngine's client, one of many it may have, so it kee
 
 Used today:
 - `POST /engine/v1/attach` with `hold: true` and a profile (name, slots, the least and most context a slot, the floor): the share given (context a slot, slots, model) and a held stream that says when the share changes.
-- `POST /v1/chat/completions`, streamed, with `id_slot` (one slot per role), `cache_prompt`, `tools` and `tool_choice`, `max_tokens`, `json_schema`, usage in the stream, and a sampler named in the header `X-Easy-Sampler` (`rp`, `structured`).
+- `POST /v1/chat/completions`, streamed, with `id_slot` (one slot per role), `cache_prompt`, `chat_template_kwargs` (`enable_thinking`, for a voice turn), a call's arguments read as they stream, `tools` and `tool_choice`, `max_tokens`, `json_schema`, usage in the stream, and a sampler named in the header `X-Easy-Sampler` (`rp`, `structured`).
 - `POST /engine/v1/look`: pictures and a question, for the one-question role's eye.
 - `GET /engine/v1/facts` and `GET /engine/v1/events`, followed: what the engine says happened (a yield, a restart, the share), so beeKeeper waits on an event, not a clock. Local callers only.
 - The 503 refusals with a cause (`no_model`, `yielded`, `no_room`), read as "the mind is away, and this lifts it".

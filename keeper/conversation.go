@@ -268,11 +268,17 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		}
 		var rep engine.Reply
 		var err error
+		tap := newSpoken(c.acts, feed) // her words in a speak call, passed on as they come
 		if round == 1 && way.first != nil {
 			rep, err = way.first.wait() // already asked, on these very messages
+			tap = way.first.tap
 		} else {
-			rep, err = c.Mind.ask(ctx, "conversation", c.Name, round, engine.Request{Messages: msgs, Tools: c.tools,
-				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: way.think}, feed)
+			q := engine.Request{Messages: msgs, Tools: c.tools,
+				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: way.think}
+			if !tap.none() {
+				q.OnTool = tap.piece
+			}
+			rep, err = c.Mind.ask(ctx, "conversation", c.Name, round, q, feed)
 		}
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
@@ -327,7 +333,19 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		}
 		c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: ans.Text, Calls: callsOf(ans)})
 		var answered []string // her words, said by an act that answers
+		streamed := false     // her words in an answering act were said as they came
 		for _, p := range ans.Proposals {
+			if tap.said(p) {
+				// Her words in this call came whole as the call streamed and
+				// were released as her words (said a line at a time, each
+				// through her gate and her mouth): the act is not run again.
+				t := Turn{Seq: c.th.Next(), Role: "tool", CallID: p.CallID, Act: p.Act, Text: "[beeKeeper] said aloud, a line at a time as it came."}
+				t.Stub = t.Text
+				out("act", "[beeKeeper] "+p.Act+" -> said a line at a time as it came")
+				c.add(t)
+				streamed = true
+				continue
+			}
 			t, r := c.one(ctx, p)
 			if r != nil {
 				tried[p.Act] = r.Outcome
@@ -360,7 +378,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 				}
 			}
 		}
-		if len(answered) > 0 {
+		if len(answered) > 0 || streamed {
 			// Her act answered the person (her mouth said her words): the
 			// turn is answered, and her mind is not asked to reply to its
 			// result, which no one would hear as an answer to them.

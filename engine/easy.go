@@ -323,7 +323,7 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if resp.StatusCode != http.StatusOK {
 		return Reply{}, refusal(resp)
 	}
-	return e.read(ctx, resp, start, onDelta)
+	return e.read(ctx, resp, start, onDelta, q.OnTool)
 }
 
 // read reads a streamed answer. A stream that ends before its end (no
@@ -332,7 +332,7 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 // cut off: Finish "cut", with what was received and how it was cut, and no
 // error, so a caller (or the fabric's door, carrying it to another machine)
 // has the value and the words received, and decides.
-func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string)) (Reply, error) {
+func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onTool func(int, string, string)) (Reply, error) {
 	rep := Reply{Numbers: Numbers{Cached: -1}}
 	done := false
 	calls := map[int]*ToolCall{}
@@ -362,7 +362,7 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 		}
 		for _, c := range ch.Choices {
 			if c.Delta.Content != "" {
-				if content.Len() == 0 {
+				if rep.Numbers.First == 0 {
 					rep.Numbers.First = time.Since(start)
 				}
 				content.WriteString(c.Delta.Content)
@@ -382,6 +382,12 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 				}
 				t.Function.Name += tc.Function.Name
 				t.Function.Arguments += tc.Function.Arguments
+				if rep.Numbers.First == 0 {
+					rep.Numbers.First = time.Since(start) // her first move is a call: its first piece
+				}
+				if onTool != nil && (tc.Function.Name != "" || tc.Function.Arguments != "") {
+					onTool(tc.Index, tc.Function.Name, tc.Function.Arguments)
+				}
 			}
 			if c.Finish != "" {
 				rep.Finish = c.Finish
@@ -499,7 +505,7 @@ func (e *Easy) Look(ctx context.Context, q Look) (Reply, error) {
 		}
 		return Reply{}, err
 	}
-	return e.read(ctx, resp, start, nil)
+	return e.read(ctx, resp, start, nil, nil)
 }
 
 // lookAbsent says whether a refusal means the engine has no look route (a

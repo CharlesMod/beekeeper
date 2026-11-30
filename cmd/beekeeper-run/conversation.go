@@ -204,7 +204,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		said := func(how string) {
 			if first {
 				first = false
-				fmt.Printf("      FIRST WORDS %s after the person's last word (%s)\n", time.Since(ended).Round(time.Millisecond), how)
+				fmt.Printf("      FIRST WORDS %s after the ears' final words (%s)\n", time.Since(ended).Round(time.Millisecond), how)
 			}
 		}
 		var out keeper.Out
@@ -228,7 +228,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				return
 			}
 			if kind == "text" && strings.TrimSpace(text) != "" {
-				said("made after the last word")
+				said("came after the last word")
 			}
 			if kind == "thinking" {
 				// her mind is first asked this turn: a filler reflex may answer it
@@ -316,7 +316,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				if again {
 					how = "begun again (the old call cancelled, its slot's cache kept)"
 				}
-				fmt.Printf("\nHEARING %s so far: %s (%s, by %s): her answer %s in %s\n", m.speaker, words, r.Name, r.Known.By, how, time.Since(t).Round(time.Millisecond))
+				fmt.Printf("\nHEARING %s so far: %s (%s, by %s): her answer %s in %s\n", m.speaker, words, r.Name, r.Known.By, how, time.Since(t).Round(time.Microsecond))
 				continue
 			}
 			fmt.Printf("\nHEARD %s: %s (%s, by %s)\n", m.speaker, words, r.Name, r.Known.By)

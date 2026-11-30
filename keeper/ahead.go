@@ -2,8 +2,10 @@ package keeper
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/CharlesMod/beekeeper/engine"
@@ -56,6 +58,7 @@ type ahead struct {
 	rep          engine.Reply
 	err          error
 	rel          *releaser
+	tap          *spoken
 
 	mu    sync.Mutex
 	given []string         // released before it stood
@@ -151,12 +154,20 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 	if tok := c.OnToken; tok != nil {
 		feed = func(s string) { tok(s); a.rel.feed(s) }
 	}
+	a.tap = newSpoken(c.acts, feed) // her words in a speak call, made ready as they come
+	if !a.tap.none() {
+		q.OnTool = a.tap.piece
+	}
 	go func() {
 		defer close(a.done)
 		a.rep, a.err = c.Mind.ask(cctx, "conversation", c.Name, 1, q, feed)
 		if cctx.Err() == nil && a.err == nil {
 			a.mu.Lock()
-			a.out("ahead-end", a.rep.Numbers.String()+", first word after "+a.rep.Numbers.First.Round(1e6).String())
+			think := "no reasoning"
+			if n := len(a.rep.Reasoning); n > 0 {
+				think = fmt.Sprintf("reasoning %d chars", n)
+			}
+			a.out("ahead-end", a.rep.Numbers.String()+", first word after "+a.rep.Numbers.First.Round(time.Millisecond).String()+", "+think)
 			a.mu.Unlock()
 		}
 	}()
