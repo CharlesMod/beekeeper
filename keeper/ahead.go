@@ -41,7 +41,11 @@ import (
 // What the Out is told, beyond a turn's usual kinds:
 //   - "ahead": a piece of the answer begun ahead (its first clause, then a
 //     sentence at a time), to be made ready, not said;
-//   - "ahead-end": the answer begun ahead is whole; its numbers;
+//   - "ahead-act": the answer's first act, as soon as the stream has made it
+//     whole: "act" or "act bee=NAME" for an act that sends a bee. Nothing
+//     runs on it (acts wait for "confirmed"): it is the early word of which
+//     hand her mind reaches for, made binding by "confirmed";
+//   - "ahead-end": the answer begun ahead is whole; its numbers and its first act;
 //   - "replaced": the answer begun ahead on these words is superseded by one
 //     on longer words: what it gave as "ahead" is void;
 //   - "confirmed": the answer stands; every "ahead" piece given so far is to
@@ -61,6 +65,7 @@ type ahead struct {
 	tap          *spoken
 
 	mu    sync.Mutex
+	act   string           // the first act, once the stream made it whole ("" before)
 	given []string         // released before it stood
 	sent  *strings.Builder // the turn's words once it stands
 	sink  func(string)
@@ -162,9 +167,16 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 		feed = func(s string) { tok(s); a.rel.feed(s) }
 	}
 	a.tap = newSpoken(c.acts, feed) // her words in a speak call, made ready as they come
-	if !a.tap.none() {
-		q.OnTool = a.tap.piece
+	a.tap.onAct = func(act, bee string) {
+		if bee != "" {
+			act += " bee=" + bee
+		}
+		a.mu.Lock()
+		a.act = act
+		a.mu.Unlock()
+		out("ahead-act", act)
 	}
+	q.OnTool = a.tap.piece // on every draft: its first act is said as soon as it is whole
 	go func() {
 		defer close(a.done)
 		a.rep, a.err = c.Mind.ask(cctx, "conversation", c.Name, 1, q, feed)
@@ -174,7 +186,11 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 			if n := len(a.rep.Reasoning); n > 0 {
 				think = fmt.Sprintf("reasoning %d chars", n)
 			}
-			a.out("ahead-end", a.rep.Numbers.String()+", first word after "+a.rep.Numbers.First.Round(time.Millisecond).String()+", "+think)
+			act := a.act
+			if act == "" {
+				act = "none"
+			}
+			a.out("ahead-end", a.rep.Numbers.String()+", first word after "+a.rep.Numbers.First.Round(time.Millisecond).String()+", "+think+", first act "+act)
 			a.mu.Unlock()
 		}
 	}()

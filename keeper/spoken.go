@@ -17,7 +17,16 @@ type spoken struct {
 	answers map[string]string // act -> the param that holds her words
 	feed    func(string)
 	calls   map[int]*spokenCall
+	// onAct hears the draft's first act as soon as the stream has made it
+	// whole: its name (whole once its arguments begin) and, for an act that
+	// sends a bee, the bee (whole once its string closes). Once per stream.
+	onAct  func(act, bee string)
+	first  int // the first call's index (-1 before any)
+	actSet bool
 }
+
+// beeValue is a bee's name, whole (its closing quote has streamed).
+var beeValue = regexp.MustCompile(`"bee"\s*:\s*"([^"\\]*)"`)
 
 type spokenCall struct {
 	name, args strings.Builder
@@ -27,7 +36,7 @@ type spokenCall struct {
 }
 
 func newSpoken(acts []Act, feed func(string)) *spoken {
-	s := &spoken{answers: map[string]string{}, feed: feed, calls: map[int]*spokenCall{}}
+	s := &spoken{answers: map[string]string{}, feed: feed, calls: map[int]*spokenCall{}, first: -1}
 	for _, a := range acts {
 		if a.Answers != "" {
 			s.answers[a.Name] = a.Answers
@@ -47,6 +56,7 @@ func (s *spoken) piece(i int, name, args string) {
 	}
 	k.name.WriteString(name)
 	k.args.WriteString(args)
+	s.firstAct(i, k)
 	param, ok := s.answers[k.name.String()]
 	if !ok || k.done {
 		return
@@ -109,6 +119,29 @@ func (s *spoken) piece(i int, name, args string) {
 		s.feed(t)
 	}
 }
+
+// firstAct says the stream's first act once its name is whole (its
+// arguments have begun) and, when it has a bee argument, once that is whole.
+func (s *spoken) firstAct(i int, k *spokenCall) {
+	if s.first < 0 {
+		s.first = i
+	}
+	if s.actSet || s.onAct == nil || i != s.first || k.args.Len() == 0 {
+		return
+	}
+	a := k.args.String()
+	bee := ""
+	if m := beeValue.FindStringSubmatch(a); m != nil {
+		bee = m[1]
+	} else if strings.Contains(a, `"bee"`) || !closed(a) {
+		return // a bee may still be named: wait for the stream to say it, or close the call
+	}
+	s.actSet = true
+	s.onAct(k.name.String(), bee)
+}
+
+// closed says the arguments' object has ended (its last brace has streamed).
+func closed(a string) bool { return strings.HasSuffix(strings.TrimSpace(a), "}") }
 
 // said says whether a proposal's words came whole through the stream (so
 // they have been released as her words already).

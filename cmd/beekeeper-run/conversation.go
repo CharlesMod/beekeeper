@@ -261,6 +261,8 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				}
 				ready = append(ready, t)
 			}
+		case "ahead-act":
+			fmt.Printf("      AHEAD-ACT %s at %s (on the words so far; binding once confirmed)\n", text, since)
 		case "ahead-end":
 			whole = true
 			fmt.Printf("      AHEAD whole at %s: %s\n", since, text)
