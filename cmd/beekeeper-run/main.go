@@ -493,6 +493,7 @@ func run(c conf) (code int, err error) {
 	// Her words so far, as the ears hear them while the person still talks
 	// (heard.partial beside heard.words): her answer is begun ahead on them.
 	partialName := strings.TrimSuffix(heardName, ".words") + ".partial"
+	likelyName := strings.TrimSuffix(heardName, ".words") + ".likely" // the ears: the turn is likely over here
 	hq := newHearing()
 	talking := role.Name == "conversation"
 	var procs []*proc
@@ -546,7 +547,7 @@ func run(c conf) (code int, err error) {
 				qmu.Lock()
 				tapped = append(tapped, *m.Reading)
 				qmu.Unlock()
-				if talking && (m.Reading.Name == heardName || m.Reading.Name == partialName && partialName != heardName) {
+				if talking && (m.Reading.Name == heardName || (m.Reading.Name == partialName || m.Reading.Name == likelyName) && partialName != heardName) {
 					hq.push(*m.Reading)
 				}
 				nudge()

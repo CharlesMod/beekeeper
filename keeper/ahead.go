@@ -235,6 +235,14 @@ func (c *Conversation) Drop() {
 	c.standing = a.standing
 }
 
+// Within says whether the words so far, a, are b's words or the start of
+// them (case, punctuation and spacing aside): the person has not gone on
+// past b.
+func Within(a, b string) bool {
+	pa, pb := plain(a), plain(b)
+	return pa == pb || strings.HasPrefix(pb, pa+" ")
+}
+
 // SameWords says whether two hearings of a person's words are the same
 // words: case, punctuation and spacing aside.
 func SameWords(a, b string) bool { return plain(a) == plain(b) }
