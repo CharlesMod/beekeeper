@@ -51,7 +51,7 @@ func wardenRow(ctx context.Context, c conf, name, bees string) (int, error) {
 	set := keeper.Defaults()
 	mind := &keeper.Mind{Engine: traced{eng, c.Window},
 		OnCall: func(r keeper.CallReport) {
-			fmt.Printf("      tokens: cache_n %d, prompt_n %d (of %d read), %d made, %s\n", r.Numbers.Cached, r.Numbers.Prompt-r.Numbers.Cached, r.Numbers.Prompt, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond))
+			fmt.Printf("      tokens: cache_n %d, prompt_n %d (of %d read), %d made, %s%s\n", r.Numbers.Cached, r.Numbers.Prompt-r.Numbers.Cached, r.Numbers.Prompt, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond), firstWord(r.Numbers))
 		}}
 	one := &keeper.One{Mind: mind, Slot: 0, Settings: set}
 

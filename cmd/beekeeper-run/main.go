@@ -1074,7 +1074,7 @@ func run(c conf) (code int, err error) {
 			t.cached += r.Numbers.Cached
 			t.made += r.Numbers.Completion
 			t.took += r.Numbers.Took
-			fmt.Printf("      tokens: cache_n %d, prompt_n %d (of %d read), %d made, %s\n", r.Numbers.Cached, r.Numbers.Prompt-r.Numbers.Cached, r.Numbers.Prompt, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond))
+			fmt.Printf("      tokens: cache_n %d, prompt_n %d (of %d read), %d made, %s%s\n", r.Numbers.Cached, r.Numbers.Prompt-r.Numbers.Cached, r.Numbers.Prompt, r.Numbers.Completion, r.Numbers.Took.Round(time.Millisecond), firstWord(r.Numbers))
 		},
 		OnAway: func(a *engine.Away) { fmt.Println("      [fact] the mind is away:", a.Error()) }}
 	if warden != nil && card.WardenModel {
@@ -1769,4 +1769,18 @@ func kitPaths(role caste.Role) []string {
 // store has no subject yet and then makes the order as it always did.
 func wokenFor(store *cc.Store, ev contracts.Event, words string) (string, error) {
 	return store.WokenForSubject(ev.Rule, ev.Reading.Name, ev.Subject, words, ev.Leans...)
+}
+
+// firstWord is the call's first streamed word and the engine's reading of the
+// prompt (its prompt_ms), as the trace's tokens line ends: what a person
+// waits before the reply starts. Empty when the engine said neither.
+func firstWord(n engine.Numbers) string {
+	out := ""
+	if n.First > 0 {
+		out += ", first word " + n.First.Round(time.Millisecond).String()
+	}
+	if n.Reading > 0 {
+		out += ", prompt read " + n.Reading.Round(time.Millisecond).String()
+	}
+	return out
 }
