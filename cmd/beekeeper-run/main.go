@@ -37,6 +37,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -96,6 +97,10 @@ type conf struct {
 	// Start names which of her bodies' starts to use (body.json "starts",
 	// such as "replay"); "" is the live one.
 	Start string `json:"start,omitempty"`
+	// Cast is a folder of character cards a body writes, <safe name>.json
+	// each: an item about one of them has that card's voice laid after the
+	// kit. Default <state>/cast, when that folder exists.
+	Cast string `json:"cast,omitempty"`
 	// Serve keeps her up for as long as her bodies are (a game's session):
 	// nothing owed that can move is no end, only a wait for the next event.
 	Serve bool `json:"serve,omitempty"`
@@ -126,6 +131,7 @@ func main() {
 	fs.StringVar(&c.Adapter, "adapter", "", "which adapter's world to give centralComplex; default the first with one")
 	fs.StringVar(&c.State, "state", "", "the flight's folder: all she keeps is under it (default ~/.local/share/beekeeper/bees/<bee>)")
 	fs.StringVar(&c.State, "dir", "", "the same as -state")
+	fs.StringVar(&c.Cast, "cast", "", "a folder of character cards (<name>.json) laid after the kit for an item about that character; default <state>/cast when it exists")
 	fs.StringVar(&c.Grant, "grant", "", "the grant's file (leash's grant, or {acts, reach}): what she may do, kept to as well as her card")
 	fs.StringVar(&c.Way, "way", "", "tend's socket: dialled, tend is plugged in on it, and a call it sends goes through her gate")
 	fs.Var(&bodies, "body", "a body to start, as a command line speaking the spine's wire (may be given again)")
@@ -376,6 +382,11 @@ func run(c conf) (code int, err error) {
 	if c.State == "" {
 		home, _ := os.UserHomeDir()
 		c.State = filepath.Join(home, ".local/share/beekeeper/bees", bee.Name)
+	}
+	if c.Cast == "" {
+		if fi, err := os.Stat(filepath.Join(c.State, "cast")); err == nil && fi.IsDir() {
+			c.Cast = filepath.Join(c.State, "cast")
+		}
 	}
 	if err := os.MkdirAll(c.State, 0o700); err != nil {
 		return Fell, err
@@ -875,7 +886,8 @@ func run(c conf) (code int, err error) {
 		// A wake no goal covers is an ask: the world's own order when her
 		// world's orders or asks name the reading (the wake only wakes), or
 		// one raised by the rule, with no person behind it (WokenFor).
-		id, err := store.WokenFor(ev.Rule, ev.Reading.Name, fmt.Sprintf("%s: %s %s", ev.Rule, thing, clip(string(says), 200)), ev.Leans...)
+		words := fmt.Sprintf("%s: %s %s", ev.Rule, thing, clip(string(says), 200))
+		id, err := wokenFor(store, ev, words)
 		if err != nil {
 			fmt.Println("      the store did not take it:", err)
 			return
@@ -1120,7 +1132,7 @@ func run(c conf) (code int, err error) {
 	if kitText != "" {
 		fmt.Printf("== her kit: %d bytes laid first in her window\n", len(kitText))
 	}
-	st := &keeper.Steward{Mind: mind, Judges: judgeNames, Kit: kitText,
+	st := &keeper.Steward{Mind: mind, Judges: judgeNames, Kit: kitText, Cards: c.Cast,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
 		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
@@ -1750,4 +1762,21 @@ func kitPaths(role caste.Role) []string {
 		out = append(out, k.Path)
 	}
 	return out
+}
+
+// wokenFor raises the order a wake no goal covers, carrying the event's
+// subject (who it is about) when the event has one and the store takes one.
+// It reads the field by name, so it builds against a bees whose event or
+// store has no subject yet and then makes the order as it always did.
+func wokenFor(store *cc.Store, ev contracts.Event, words string) (string, error) {
+	subject := ""
+	if f := reflect.ValueOf(ev).FieldByName("Subject"); f.IsValid() && f.Kind() == reflect.String {
+		subject = f.String()
+	}
+	if w, ok := any(store).(interface {
+		WokenForSubject(rule, reading, subject, words string, leans ...string) (string, error)
+	}); ok && subject != "" {
+		return w.WokenForSubject(ev.Rule, ev.Reading.Name, subject, words, ev.Leans...)
+	}
+	return store.WokenFor(ev.Rule, ev.Reading.Name, words, ev.Leans...)
 }

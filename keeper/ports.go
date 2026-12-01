@@ -96,6 +96,9 @@ type Item struct {
 	Goal  string // the goal it is for, if any
 	Order string // the person's order it answers, if any
 	Says  string // what it is, in words
+	// Subject is who or what the item is about, from its wake rule's subject
+	// field: a character in a cast. Empty: about no one.
+	Subject string
 	// From is where the item's words came from, as the store carries it:
 	// "keeper" for an order of her typed words, an outside source for one
 	// made from a game's letter or a page, "model" for an objective the

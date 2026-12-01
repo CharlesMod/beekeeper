@@ -116,7 +116,7 @@ type Agenda struct {
 
 func (a Agenda) Next() (keeper.Item, error) {
 	it, err := a.Store.Next()
-	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says, From: GateSource(it.Source)}, err
+	return keeper.Item{ID: it.ID, Tier: it.Tier, Kind: it.Kind, Goal: it.Goal, Order: it.Order, Says: it.Says, Subject: it.Subject, From: GateSource(it.Source)}, err
 }
 
 func (a Agenda) Wake() (keeper.Board, error) {

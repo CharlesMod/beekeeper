@@ -30,7 +30,12 @@ type Steward struct {
 	// Kit is the role's kit text, read once at start (LoadKit). When set it is
 	// laid as the first of the system block, the same bytes every call, so the
 	// engine's cache keeps it. Empty: the window is what it always was.
-	Kit    string
+	Kit string
+	// Cards is a folder of character cards, <safe name>.json each. An item
+	// whose Subject names one has that card's voice laid right after the
+	// kit, so a change of character changes only what follows the kit.
+	Cards  string
+	cards  cardCache
 	Mind   *Mind
 	Agenda Agenda
 	Hands  Hands
@@ -488,8 +493,11 @@ func (s *Steward) cleanWindow(it Item) *Window {
 		}
 	}
 	top := stewardKit
+	if v := s.voiceOf(it); v != "" {
+		top = v + "\n\n" + top
+	}
 	if s.Kit != "" {
-		top = s.Kit + "\n\n" + stewardKit
+		top = s.Kit + "\n\n" + top
 	}
 	return &Window{Top: top, Middle: mid}
 }
