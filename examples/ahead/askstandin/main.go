@@ -28,16 +28,23 @@ func main() {
 	wakes := flag.String("wakes", "", "the queen's wakes folder (each bee's wake card says what she does)")
 	flag.Parse()
 	var names, says []string
+	later := map[string]bool{}
 	for _, b := range strings.Split(*bees, ",") {
 		var card struct {
-			Says string `json:"says"`
+			Says    string `json:"says"`
+			Answers string `json:"answers"`
 		}
 		raw, err := os.ReadFile(filepath.Join(*wakes, b+".json"))
 		if err == nil {
 			json.Unmarshal(raw, &card)
 		}
 		names = append(names, b)
-		says = append(says, b+": "+card.Says)
+		line := b + ": " + card.Says
+		if card.Answers == "later" { // tend's own words for a bee that answers later (hive tend/ask.go)
+			line += " (she answers later: her flight is sent at once and you are told when she is done)"
+			later[b] = true
+		}
+		says = append(says, line)
 	}
 	decl := contracts.ActDecl{Verb: "ask", Realm: contracts.System, Reads: true, Effects: []string{"sends"},
 		What: "send a bee that only reads on a short flight with one question, and hear her answer back now. The bees: " + strings.Join(says, "; "),
@@ -50,6 +57,11 @@ func main() {
 		bee, _ := c.Args["bee"].(string)
 		id := fmt.Sprintf("standin-%d", n.Add(1))
 		fmt.Fprintf(os.Stderr, "ASKSTANDIN ask bee=%s asked=%q\n", bee, c.Args["asked"])
+		if later[bee] { // as tend: the receipt "sent" the moment her flight is made, which ends his turn
+			return contracts.Receipt{Outcome: contracts.Ran, Settled: contracts.ByReceipt,
+				Said:  bee + " is sent (a stand-in: no flight was made)",
+				Facts: map[string]any{"sent": true, "flight": id, "bee": bee, "room": "", "standin": true}}
+		}
 		return contracts.Receipt{Outcome: contracts.Ran, Settled: contracts.ByReceipt,
 			Said:  bee + " answered (a stand-in: no flight was made, and her answer is not part of this test)",
 			Facts: map[string]any{"flight": id, "bee": bee, "standin": true}}
