@@ -1743,19 +1743,10 @@ func (p priority) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // kitPaths is the files a role's card names as its kit, relative to the bee's
-// folder (the caste loader has checked them). It reads the role as data, so
-// this builds against a bees without the field and then names none.
-func kitPaths(role any) []string {
-	b, err := json.Marshal(role)
-	if err != nil {
-		return nil
-	}
-	var r struct{ Kit []struct{ Path string } }
-	if json.Unmarshal(b, &r) != nil {
-		return nil
-	}
+// folder (the caste loader has checked them).
+func kitPaths(role caste.Role) []string {
 	var out []string
-	for _, k := range r.Kit {
+	for _, k := range role.Kit {
 		out = append(out, k.Path)
 	}
 	return out
