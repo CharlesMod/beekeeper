@@ -88,6 +88,7 @@ type Conversation struct {
 	loop     bool             // loop control's last step came: compact now
 	src      *Sources         // where the text this thread has laid came from, kept for the thread's life
 	standing string           // the standing lines as last laid
+	stands   map[string]string // the latest receipt's words of each real act (and bee): the states the session holds
 	voice    string           // the card as laid in the top band, fixed at Open
 	cut      []string         // what of the card was cut to fit
 }
@@ -247,6 +248,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		// silence; nothing here waits on a clock).
 		out("thinking", c.Name)
 	}
+	rel.stood = c.stoodFor
 	worked, tried := map[string]bool{}, map[string]string{}
 	retried := false // a claim no receipt backed: her mind is asked once more, once a turn
 	for round := 1; ; round++ {
@@ -362,6 +364,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			t, r := c.one(ctx, p)
 			if r != nil {
 				tried[p.Act] = r.Outcome
+				c.stand(*r)
 				if r.Worked() {
 					worked[p.Act] = true
 				}
@@ -415,6 +418,46 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			return text, nil
 		}
 	}
+}
+
+// stand keeps a real act's receipt as the latest of its act (and bee): its
+// words and facts, lower-cased. A later receipt of the same act replaces it.
+func (c *Conversation) stand(r Receipt) {
+	for _, a := range c.acts {
+		if a.Name != r.Call.Act || a.Own || a.Reads || a.Answers != "" {
+			continue
+		}
+		key := a.Name
+		if b, ok := r.Facts["bee"].(string); ok {
+			key += "/" + b
+		}
+		t := r.Outcome + " " + r.Said
+		for _, v := range r.Facts {
+			t += " " + fmt.Sprint(v)
+		}
+		if c.stands == nil {
+			c.stands = map[string]string{}
+		}
+		c.stands[key] = strings.ToLower(t)
+	}
+}
+
+// stoodFor says the latest receipt of some act states one of the keys and no
+// stop word ended it.
+func (c *Conversation) stoodFor(keys []string) bool {
+	for _, t := range c.stands {
+		if stopRe.MatchString(t) {
+			continue
+		}
+		for _, k := range keys {
+			for _, w := range standKeys[k] {
+				if wordRe(w).MatchString(t) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // examples is her card's examples of her manner, as written ("" with no card).
@@ -812,6 +855,8 @@ type releaser struct {
 	// says one of them again is hers (a web answer's "Sources: ..." line,
 	// as her card shows it), never the harness's echoed.
 	own string
+	// stood says the session's latest standing receipt states one of the keys.
+	stood func(keys []string) bool
 }
 
 // heldLine is a line the releaser holds back. A claim names the acts any
@@ -822,6 +867,7 @@ type heldLine struct {
 	claim bool
 	acts  []string
 	any   bool
+	stand []string // the state keys it names, if it names only states
 }
 
 var sentenceEnd = regexp.MustCompile(`[.!?](\s+|$)|\n`)
@@ -864,7 +910,11 @@ func (r *releaser) line(s string) {
 	r.given = true
 	if r.notes {
 		if acts, any := r.claimed(s); len(acts) > 0 || any {
-			r.claims = append(r.claims, heldLine{text: s, claim: true, acts: acts, any: any})
+			h := heldLine{text: s, claim: true, acts: acts, any: any}
+			if len(acts) == 0 {
+				h.stand = standOf(s)
+			}
+			r.claims = append(r.claims, h)
 			return
 		}
 		if len(r.claims) > 0 {
@@ -889,15 +939,32 @@ func (r *releaser) echo(s string) bool {
 
 var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me|us)\b`)
 
-// doneWords are the words that say a thing in the world was done: one list,
-// here. An offered act's own Claims add to it.
+// doneWords are the verbs that say a thing in the world was done: one list,
+// here. Only an act of this turn backs one. An offered act's own Claims add
+// to it.
 var doneWords = []string{"added", "put", "saved", "sent", "set", "made", "created", "wrote", "written",
 	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
-	"noted on", "noted down", "noted in", "done",
-	// a thing's state that only an act could have made so
-	"on the list", "on your list", "on the shopping list", "on your shopping list",
-	"on the calendar", "on your calendar", "in your calendar", "playing now", "now playing",
-	"ready", "in your drafts", "in your inbox", "on its way"}
+	"noted on", "noted down", "noted in", "done"}
+
+// standing are the phrases that say a state of the world, as data: the phrase
+// and the key of the state it names. An act of this turn backs one, and so
+// does the session's latest receipt that states the same (standKeys).
+var standing = []struct{ say, key string }{
+	{"on the list", "list"}, {"on your list", "list"}, {"on the shopping list", "list"},
+	{"on your shopping list", "list"},
+	{"on the calendar", "calendar"}, {"on your calendar", "calendar"}, {"in your calendar", "calendar"},
+	{"playing now", "playing"}, {"now playing", "playing"},
+	{"ready", "ready"}, {"in your drafts", "draft"}, {"in your inbox", "inbox"}, {"on its way", "sent"},
+}
+
+// standKeys are the words a receipt may carry to state each key.
+var standKeys = map[string][]string{
+	"playing": {"playing"}, "list": {"list"}, "calendar": {"calendar"}, "ready": {"ready", "draft"},
+	"draft": {"draft"}, "inbox": {"inbox", "mail"}, "sent": {"sent"},
+}
+
+// stopWords in a later receipt of the same act end a state its earlier one stated.
+var stopWords = []string{"stopped", "removed", "discarded", "cancelled", "canceled", "refused", "failed", "held"}
 
 // notYet marks a sentence that is a plan, an offer or a question, not a
 // report: "I'll put it there" claims nothing yet.
@@ -911,15 +978,39 @@ func wordRe(w string) *regexp.Regexp {
 	return regexp.MustCompile(`\b` + strings.ReplaceAll(regexp.QuoteMeta(strings.ToLower(w)), `\ `, `\s+`) + `\b`)
 }
 
-var doneAlt = func() string {
+func altOf(ws []string) string {
 	var p []string
-	for _, w := range doneWords {
+	for _, w := range ws {
 		p = append(p, strings.ReplaceAll(regexp.QuoteMeta(w), `\ `, `\s+`))
 	}
 	return `\b(` + strings.Join(p, "|") + `)\b`
+}
+
+var doneAlt = func() string {
+	ws := append([]string{}, doneWords...)
+	for _, st := range standing {
+		ws = append(ws, st.say)
+	}
+	return altOf(ws)
 }()
 
 var doneRe = regexp.MustCompile(`(?i)` + doneAlt)
+var verbRe = regexp.MustCompile(`(?i)` + altOf(doneWords))
+var stopRe = regexp.MustCompile(`(?i)` + altOf(stopWords))
+
+// standOf is the state keys a sentence names, when it names only states (a
+// done-verb in it is backed by an act of this turn alone).
+func standOf(s string) (keys []string) {
+	if verbRe.MatchString(s) {
+		return nil
+	}
+	for _, st := range standing {
+		if wordRe(st.say).MatchString(strings.ToLower(s)) {
+			keys = append(keys, st.key)
+		}
+	}
+	return keys
+}
 
 // openDone is a sentence with no subject that opens on a done-word, after at
 // most a short noun phrase: "Added.", "Done, set for 22:15.", "Oat milk,
@@ -984,7 +1075,7 @@ func (r *releaser) backed(h heldLine, worked map[string]bool) bool {
 			return true
 		}
 	}
-	return false
+	return len(h.stand) > 0 && r.stood != nil && r.stood(h.stand)
 }
 
 // settle, at the end of a round's acts or a turn, releases what was held:

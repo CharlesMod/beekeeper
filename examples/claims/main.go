@@ -18,27 +18,37 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/CharlesMod/beekeeper/engine"
 	"github.com/CharlesMod/beekeeper/keeper"
 	standin "github.com/CharlesMod/beekeeper/standin/engine"
 )
 
-// hands runs every act it is asked and says it ran.
-type hands struct{}
+// hands runs every act it is asked and says it ran; what a bee's wake says
+// is set by the example (said).
+type hands struct{ said map[string]string }
 
-func (hands) Act(_ context.Context, c keeper.Call) keeper.Receipt {
-	return keeper.Receipt{Call: c, Outcome: "ran", Said: "ok"}
+func (h hands) Act(_ context.Context, c keeper.Call) keeper.Receipt {
+	w := "ok"
+	if s, ok := h.said[c.Act]; ok {
+		w = s
+	}
+	return keeper.Receipt{Call: c, Outcome: "ran", Said: w, Facts: map[string]any{"state": "landed"}}
 }
 
 func j(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-func turn(name, words string, steps ...standin.Step) {
-	fmt.Printf("\n--- %s ---\nperson> %s\n", name, words)
+// session is one conversation kept across turns.
+type session struct {
+	c   *keeper.Conversation
+	e   *standin.Engine
+	h   hands
+	dir string
+}
+
+func newSession() *session {
 	dir, err := os.MkdirTemp("", "beekeeper-claims-")
 	if err != nil {
 		panic(err)
 	}
-	defer os.RemoveAll(dir)
 	card, err := keeper.ReadCard([]byte(`{"name":"Rocky","description":"a gruff queen","personality":"speaks of himself by name, drops subjects"}`), "")
 	if err != nil {
 		panic(err)
@@ -47,17 +57,26 @@ func turn(name, words string, steps ...standin.Step) {
 		{Name: "read", Reads: true, Says: "Read a file.", Params: []keeper.Param{{Name: "path", Kind: "text", Says: "the file", Required: true}}},
 		{Name: "write", Says: "Write a file.", Claims: []string{"wrote", "saved"},
 			Params: []keeper.Param{{Name: "path", Kind: "text", Says: "the file", Required: true}, {Name: "text", Kind: "text", Says: "its words", Required: true}}},
+		{Name: "wake", Says: "Wake a bee.", Params: []keeper.Param{{Name: "bee", Kind: "text", Says: "which bee", Required: true}}},
 		{Name: "shopping", Says: "Add an item to the shopping list.", Params: []keeper.Param{{Name: "item", Kind: "text", Says: "the item", Required: true}}},
 	}
 	s := keeper.Defaults()
 	s.ReplyTokens = 256
-	c := &keeper.Conversation{Mind: &keeper.Mind{Engine: standin.New(4000, steps...)}, Hands: hands{}, Acts: acts,
+	h := hands{said: map[string]string{}}
+	e := standin.New(4000)
+	c := &keeper.Conversation{Mind: &keeper.Mind{Engine: e}, Hands: h, Acts: acts,
 		Settings: s, Name: "rocky", Card: card}
 	if err := c.Open(filepath.Join(dir, "thread")); err != nil {
 		panic(err)
 	}
+	return &session{c: c, e: e, h: h, dir: dir}
+}
+
+func (s *session) turn(name, words string, steps ...standin.Step) {
+	fmt.Printf("\n--- %s ---\nperson> %s\n", name, words)
+	s.e.Push(steps...)
 	var open bool
-	_, err = c.Say(context.Background(), words, func(kind, text string) {
+	_, err := s.c.Say(context.Background(), words, func(kind, text string) {
 		switch kind {
 		case "text":
 			if !open {
@@ -83,7 +102,13 @@ func turn(name, words string, steps ...standin.Step) {
 	if err != nil {
 		panic(err)
 	}
-	_ = engine.Message{}
+}
+
+func turn(name, words string, steps ...standin.Step) {
+	s := newSession()
+	defer os.RemoveAll(s.dir)
+	defer s.c.Close()
+	s.turn(name, words, steps...)
 }
 
 func main() {
@@ -113,4 +138,23 @@ func main() {
 	// (f) seen live: a promise, not a claim. Released as said.
 	turn("(f) \"She'll be back when she's done\", a promise", "think this one through",
 		standin.Step{Say: "She'll be back when she's done. "})
+	// (g) seen live: turn 1 woke the DJ, her receipt said the song is
+	// playing; turn 2 asks, and "It's playing now." stands on that receipt.
+	s := newSession()
+	defer os.RemoveAll(s.dir)
+	defer s.c.Close()
+	s.h.said["wake"] = "woke dj; she landed: Evenfall by David Chappell is playing"
+	s.turn("(g) turn 1: the DJ is woken", "play something",
+		standin.Step{Calls: []standin.Call{{Name: "wake", Args: j(map[string]string{"bee": "dj"})}}},
+		standin.Step{Say: "Rocky woke the DJ."})
+	s.turn("(g) turn 2: no act, the state stands", "what song is playing now?",
+		standin.Step{Say: "Evenfall by David Chappell. It's playing now."})
+	// (h) a later receipt of the same act says it stopped: the state is gone.
+	s.h.said["wake"] = "woke dj; she stopped the song"
+	s.turn("(h) turn 3: the DJ is stopped", "stop the music",
+		standin.Step{Calls: []standin.Call{{Name: "wake", Args: j(map[string]string{"bee": "dj"})}}},
+		standin.Step{Say: "Rocky stopped her."})
+	s.turn("(h) turn 4: a later stop supersedes", "is it still going?",
+		standin.Step{Say: "It's playing now. "},
+		standin.Step{Say: "No, it stopped."})
 }
