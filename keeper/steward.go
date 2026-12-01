@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -106,7 +107,7 @@ func (s *Steward) setup() {
 			Params: []Param{{Name: "text", Kind: "text", Says: "the note", Required: true, MaxLen: 600}}},
 		Act{Name: "propose", Own: true, Says: "Propose a goal for an item that asks for one. Pick its check from the world's list by name; code refuses a check not on it and lists what is. A goal only a judge can settle names the judge instead.",
 			Params: []Param{{Name: "says", Kind: "text", Says: "what the goal is, in words", Required: true, MaxLen: 200},
-				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list")},
+				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list"), Valid: s.checkNames},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
 				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"},
@@ -116,7 +117,7 @@ func (s *Steward) setup() {
 				{Name: "drop", Kind: "text", Says: "ids to drop, comma separated"},
 				{Name: "add", Kind: "objects", Says: "new objectives to add, each judged by the store as a proposal, in order",
 					Items: []Param{{Name: "says", Kind: "text", Says: "the objective, in words", Required: true, MaxLen: 200},
-						{Name: "check", Kind: "text", Says: s.checkSays("its check: the name of a check on the world's list")},
+						{Name: "check", Kind: "text", Says: s.checkSays("its check: the name of a check on the world's list"), Valid: s.checkNames},
 						{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated"},
 						{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated"}}},
 				{Name: "no_change", Kind: "bool", Says: "true: the board stands as it is"}}},
@@ -384,7 +385,7 @@ func (s *Steward) checkName(c string) string {
 }
 
 // checkLines puts each valid check's params and words in a check refusal.
-func (s *Steward) checkLines(r *Refusal) *Refusal {
+func (s *Steward) checkLines(r *Refusal, props ...Proposal) *Refusal {
 	if r == nil || r.Rule != "check" || len(s.Checks) == 0 {
 		return r
 	}
@@ -393,6 +394,30 @@ func (s *Steward) checkLines(r *Refusal) *Refusal {
 		by[c.Name] = c
 	}
 	x := *r
+	// say which params the named check wants and the proposal left out, in
+	// the words the mind reads next step (and the log shows)
+	for _, p := range props {
+		c, ok := by[p.Check]
+		if !ok {
+			continue
+		}
+		var missing []string
+		for _, n := range c.Params {
+			if _, has := p.Args[n]; !has && n != "act" {
+				missing = append(missing, n)
+			}
+		}
+		if len(missing) > 0 {
+			var got []string
+			for k := range p.Args {
+				got = append(got, k)
+			}
+			sort.Strings(got)
+			x.Why += fmt.Sprintf("; check %s wants params %s, and params gave %s: missing %s", c.Name, strings.Join(c.Params, ", "), strings.Join(got, ", "), strings.Join(missing, ", "))
+			x.Lifts = "give params as name=value for each of: " + strings.Join(c.Params, ", ")
+			break
+		}
+	}
 	if strings.Contains(r.Why, "is not on this world's list") {
 		x.Lifts += " (name only, e.g. " + s.Checks[0].Name + "; params separately)"
 	}
@@ -571,7 +596,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		t.Text = RefusalText(what, r)
 		t.Stub = fmt.Sprintf("[beeKeeper] earlier: %s -> refused (%s)", p.Signature(), r.Rule)
 		s.record = append(s.record, fmt.Sprintf("%s -> refused by rule %s", p.Signature(), r.Rule))
-		s.say("proposed %s: refused (%s), count %d", p.Signature(), r.Rule, r.Count)
+		s.say("proposed %s: refused (%s: %s), count %d", p.Signature(), r.Rule, r.Why, r.Count)
 		return t, false, false
 	}
 	if p.Refused != nil {
@@ -642,7 +667,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			return refuse("propose", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
 		}
 		if ref != nil {
-			return refuse("propose", s.checkLines(ref))
+			return refuse("propose", s.checkLines(ref, pr))
 		}
 		t.Text = "[beeKeeper] the store accepted the proposal as goal " + g + "." + ignored
 		t.Stub = t.Text
@@ -665,7 +690,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 			return refuse("review", &Refusal{Rule: "store", Why: err.Error(), Lifts: "try again", Count: 1})
 		}
 		if ref != nil {
-			return refuse("review", s.checkLines(ref))
+			return refuse("review", s.checkLines(ref, rv.Add...))
 		}
 		t.Text = "[beeKeeper] the store took the review."
 		for _, a := range added {

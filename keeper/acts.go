@@ -375,6 +375,12 @@ func objectSchema(params []Param) map[string]any {
 			if p.MaxLen > 0 {
 				s["maxLength"] = p.MaxLen
 			}
+			// a choice is offered as one: the sampler can pick only a valid value
+			if p.Valid != nil {
+				if v := p.Valid(); len(v) > 0 {
+					s["enum"] = v
+				}
+			}
 		}
 		props[p.Name] = s
 		if p.Required {
@@ -498,7 +504,7 @@ func fit(a Act, args map[string]any) (map[string]any, *Refusal) {
 					Lifts: "say it shorter", Count: 1}
 			}
 		}
-		if p.Valid != nil {
+		if p.Valid != nil && len(p.Valid()) > 0 {
 			valid := p.Valid()
 			s := fmt.Sprint(v)
 			match := ""
