@@ -124,9 +124,11 @@ func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 func main() {
 	var c conf
 	var bodies list
+	var roles string
 	fs := flag.CommandLine
 	fs.StringVar(&c.Bee, "bee", "", "the bee's folder")
 	fs.StringVar(&c.Role, "role", "", "which card (role) to run; default her first")
+	fs.StringVar(&roles, "roles", "", "fly each of these roles (a,b,c, or all) as its own flight at once, state <state>/<role>, ending with the worst exit")
 	fs.StringVar(&c.Adapter, "adapter", "", "which adapter's world to give centralComplex; default the first with one")
 	fs.StringVar(&c.State, "state", "", "the flight's folder: all she keeps is under it (default ~/.local/share/beekeeper/bees/<bee>)")
 	fs.StringVar(&c.State, "dir", "", "the same as -state")
@@ -135,7 +137,7 @@ func main() {
 	fs.StringVar(&c.Way, "way", "", "tend's socket: dialled, tend is plugged in on it, and a call it sends goes through her gate")
 	fs.Var(&bodies, "body", "a body to start, as a command line speaking the spine's wire (may be given again)")
 	fs.StringVar(&c.Bridge, "bridge", "", "passed to every body as RIMWORLD_BRIDGE_JSON, or as it is when NAME=VALUE")
-	fs.StringVar(&c.Standin, "standin", "", "a stand-in engine answering from this script (no model)")
+	fs.StringVar(&c.Standin, "standin", "", "a stand-in engine answering from this script (no model); with -roles, a role takes X.<role>.json beside X.json when there is one")
 	fs.StringVar(&c.Engine, "engine", "http://127.0.0.1:47480", "easyEngine base URL (when not -standin)")
 	fs.StringVar(&c.Token, "token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
 	fs.StringVar(&c.Model, "model", "", "the one model she may use on the engine (asked as prefer and can_use); default whatever it gives")
@@ -209,6 +211,9 @@ func main() {
 	if c.Bee == "" {
 		fmt.Fprintln(os.Stderr, "usage: beekeeper-run -bee DIR [-role R] [-state DIR] [-grant FILE] [-standin SCRIPT | -engine URL -token T]")
 		os.Exit(2)
+	}
+	if roles != "" {
+		os.Exit(flyRoles(c, roles, fs))
 	}
 	code, err := run(c)
 	if err != nil {
@@ -340,7 +345,7 @@ func run(c conf) (code int, err error) {
 			}
 		}
 	}()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -515,6 +520,7 @@ func run(c conf) (code int, err error) {
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir, cmd.Stderr = dir, os.Stderr
 		cmd.Env = append(bodyEnv(), env...)
+		cmd.Env = append(cmd.Env, "BEE_ROLE="+role.Name, "BEE_STATE="+c.State)
 		if c.Bridge != "" {
 			kv := c.Bridge
 			if !strings.Contains(kv, "=") {
