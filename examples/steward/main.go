@@ -113,7 +113,9 @@ func main() {
 	eng := standin.New(4096,
 		standin.Step{Away: &engine.Away{Code: "yielded", Why: "the card was handed to a game",
 			Lifts: "the game lets the card go", RetryAfter: 300 * time.Millisecond}},
-		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "roses"}`}}},
+		// An act with expect and no expect_params: the act's own argument
+		// "bed" fills the check's param "bed", and the step is accepted.
+		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "roses", "expect": "bed_wet"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "done", Args: `{"why": "I watered a bed"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "roses"}`}}},
 		standin.Step{Calls: []standin.Call{{Name: "water", Args: `{"bed": "tomatos"}`}}},
@@ -161,7 +163,8 @@ func main() {
 		OnCall: func(r keeper.CallReport) { calls = append(calls, r); fmt.Println("   ", r) },
 		OnAway: func(a *engine.Away) { fmt.Println("    [fact]", a.Error()) }}
 	acts := []keeper.Act{{Name: "water", Realm: "world", Says: "Water one bed of the garden.",
-		Params: []keeper.Param{{Name: "bed", Kind: "text", Says: "which bed", Required: true}}}}
+		Expects: []keeper.Expect{{Check: "bed_wet", Params: []string{"bed"}, Says: "the {bed} bed is wet"}},
+		Params:  []keeper.Param{{Name: "bed", Kind: "text", Says: "which bed", Required: true}}}}
 	st := &keeper.Steward{Mind: mind, Agenda: wire.Agenda{Store: store, Bee: "gardener"}, Hands: wire.Gate{Spine: sp},
 		Memory: wire.Memory{Mem: mem}, Acts: acts, Settings: keeper.Defaults(), Shelf: &keeper.Shelf{Dir: filepath.Join(dir, "kept")},
 		Situation: []keeper.Field{{Name: "world", Value: "garden"}},

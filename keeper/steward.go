@@ -705,6 +705,21 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	var expect *Check
 	if e := str(args["expect"], ""); e != "" {
 		expect = &Check{Kind: e, Args: kv(str(args["expect_params"], ""))}
+		// A param the check wants and expect_params left out is the act's own
+		// argument of that name, when it has one.
+		for _, x := range act.Expects {
+			if x.Check != e {
+				continue
+			}
+			for _, n := range x.Params {
+				if v, ok := args[n]; ok && expect.Args[n] == "" {
+					if expect.Args == nil {
+						expect.Args = map[string]string{}
+					}
+					expect.Args[n] = fmt.Sprint(v)
+				}
+			}
+		}
 	}
 	if _, ok := args["expect"]; ok || args["expect_params"] != nil {
 		args = map[string]any{}
