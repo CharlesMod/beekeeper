@@ -110,4 +110,7 @@ func main() {
 	turn("(e) \"The clerk has the draft ready\", no act", "have the clerk send me a test mail",
 		standin.Step{Say: "The clerk has the draft ready. "},
 		standin.Step{Say: "Nothing is drafted yet: Rocky has not sent the clerk."})
+	// (f) seen live: a promise, not a claim. Released as said.
+	turn("(f) \"She'll be back when she's done\", a promise", "think this one through",
+		standin.Step{Say: "She'll be back when she's done. "})
 }

@@ -901,7 +901,7 @@ var doneWords = []string{"added", "put", "saved", "sent", "set", "made", "create
 
 // notYet marks a sentence that is a plan, an offer or a question, not a
 // report: "I'll put it there" claims nothing yet.
-var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|will|going to|let me|shall|would|can|could|should|want|need|if|not|no|nothing|never|yet|isn't|hasn't|haven't|wasn't|didn't|won't|cannot|can't)\b|\?\s*$`)
+var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|she'll|he'll|they'll|it'll|you'll|will|going to|let me|shall|would|can|could|should|want|need|if|not|no|nothing|never|yet|isn't|hasn't|haven't|wasn't|didn't|won't|cannot|can't)\b|\?\s*$`)
 
 // pseudoAct is a bracketed line made to look like an act's record: "[note:
 // added milk]". Only the harness writes those; hers is words.
