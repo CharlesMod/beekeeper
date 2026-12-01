@@ -237,7 +237,7 @@ func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 		for _, x := range d.Args {
 			takes[x.Name] = true
 			kind := "text"
-			if ints[x.Name] || x.Kind == "number" {
+			if (ints[x.Name] && x.Kind == "") || x.Kind == "number" { // a kind the hand declares wins over the name
 				kind = "int"
 			}
 			if lists[x.Name] || x.Kind == "list" {
@@ -329,7 +329,7 @@ func SystemActs() []keeper.Act {
 		a := keeper.Act{Name: d.Verb, Says: d.What, Realm: string(d.Realm), Claims: claims[d.Verb]}
 		for _, x := range d.Args {
 			kind := "text"
-			if ints[x.Name] {
+			if ints[x.Name] && x.Kind == "" { // a kind the hand declares wins over the name
 				kind = "int"
 			}
 			if x.Kind == "number" {
