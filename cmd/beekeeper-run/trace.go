@@ -23,21 +23,22 @@ import (
 )
 
 // work takes items, at a step boundary each, and works each until code ends
-// it, until the agenda has nothing to do, the mind is away, or the bound.
+// it, until the agenda has nothing to do, the mind is away, or the bound
+// (bounded says an item is still ready when the bound ended the pass).
 // mended counts, for each goal, the mend items she has taken: her judge is
 // asked once for each, the store giving the same goal to be judged again.
 var mended = map[string]int{}
 
-func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, hold func(context.CancelFunc), judged func(keeper.Item) bool) (still bool) {
+func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, hold func(context.CancelFunc), judged func(keeper.Item) bool) (still, bounded bool) {
 	for n := 0; n < most && ctx.Err() == nil && !over(); n++ {
 		it, err := st.Agenda.Next()
 		if err != nil {
 			fmt.Println("      the store:", err)
-			return false
+			return false, false
 		}
 		if it.Kind == "rest" {
 			fmt.Printf("\nREST  %s: the mind is not asked\n", it.Says)
-			return true
+			return true, false
 		}
 		if it.Kind == "judge" {
 			// An objective to be judged goes to her judge, not to the mind
@@ -45,7 +46,7 @@ func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, h
 			// mend: unchecked after it waits for an event.
 			fmt.Printf("\nITEM  %s: %s, to be judged\n", it.ID, it.Says)
 			if !judged(it) {
-				return true
+				return true, false
 			}
 			continue
 		}
@@ -59,11 +60,11 @@ func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, h
 		cancel()
 		if setDown {
 			fmt.Printf("ENDED %s after %d step(s): set down, an act of it is held for the owner's word\n", it.ID, end.Steps)
-			return false
+			return false, false
 		}
 		if err != nil {
 			fmt.Println("      the steward:", err)
-			return false
+			return false, false
 		}
 		why := end.Status
 		if why == "" && end.Away != nil {
@@ -72,10 +73,18 @@ func work(ctx context.Context, st *keeper.Steward, most int, over func() bool, h
 		fmt.Printf("ENDED %s after %d step(s): %s\n", it.ID, end.Steps, why)
 		if end.Away != nil {
 			fmt.Println("      the mind is away; the next wake asks again")
-			return true
+			return true, false
 		}
 	}
-	return false
+	// The bound is a fairness bound for one pass, not a stop: an item still
+	// ready after it is itself an event (nothing else wakes her for it), so
+	// the caller goes round again at once.
+	if ctx.Err() == nil && !over() {
+		if n := st.Agenda.Peek(); n.ID != "" && n.Kind != "rest" {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 // agenda is the store, saying what the world said before every step: a

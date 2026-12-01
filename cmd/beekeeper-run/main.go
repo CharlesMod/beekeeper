@@ -1437,7 +1437,7 @@ func run(c conf) (code int, err error) {
 			// same engine can tell she is in a turn (fly-real.sh refuses then).
 			turn := filepath.Join(c.State, "turn")
 			_ = os.WriteFile(turn, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644)
-			work(ctx, st, c.Items, func() bool { return !c.Serve && mine != "" && orderOver(store, mine) },
+			_, bounded := work(ctx, st, c.Items, func() bool { return !c.Serve && mine != "" && orderOver(store, mine) },
 				func(cancel context.CancelFunc) { cancelItem = cancel },
 				func(it keeper.Item) bool {
 					// once for each no: after a no and a mend, the store gives
@@ -1452,6 +1452,11 @@ func run(c conf) (code int, err error) {
 					return true
 				})
 			_ = os.Remove(turn)
+			if bounded {
+				// the pass's item bound ended it with an item still ready: that
+				// is the event, so she goes round again at once
+				wakes++
+			}
 			if heldNow != "" && !c.Serve && tend != nil {
 				// Under tend the keeper's answer comes up her line: she waits
 				// for it (the event), takes its receipt, and works on.
