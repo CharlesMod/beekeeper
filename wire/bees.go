@@ -248,7 +248,12 @@ func WorldActs(does []contracts.ActDecl, w *cc.World) []keeper.Act {
 			}
 			// A map is offered as text, "name=value, ...": keeper has no
 			// map kind; the runner makes it the map the hand takes.
-			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
+			prm := keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases}
+			if kind == "text" && len(x.Valid) > 0 { // a closed set the body declares: offered as an enum, checked on the call
+				valid := append([]string(nil), x.Valid...)
+				prm.Valid = func() []string { return valid }
+			}
+			a.Params = append(a.Params, prm)
 		}
 		if w != nil && !d.Reads {
 			for _, k := range w.Checks {
@@ -343,7 +348,12 @@ func SystemActs() []keeper.Act {
 			}
 			// A map is offered as text, "name=value, ...": keeper has no
 			// map kind; the runner makes it the map the hand takes.
-			a.Params = append(a.Params, keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases})
+			prm := keeper.Param{Name: x.Name, Kind: kind, Says: x.Means, Required: x.Need, Aliases: x.Aliases}
+			if kind == "text" && len(x.Valid) > 0 { // a closed set the body declares: offered as an enum, checked on the call
+				valid := append([]string(nil), x.Valid...)
+				prm.Valid = func() []string { return valid }
+			}
+			a.Params = append(a.Params, prm)
 		}
 		out = append(out, a)
 	}

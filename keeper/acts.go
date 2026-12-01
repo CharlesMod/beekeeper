@@ -21,9 +21,8 @@ type Param struct {
 	MaxLen   int      // for text; 0 is no bound
 	Aliases  []string // other names taken for it, where there is one clear meaning
 	// Valid lists the values accepted, where the argument is a choice. It is
-	// asked in code when a call is read and never laid in the tool's
-	// definition, so a world's names never sit in a definition and a
-	// changed name never moves the cached prefix.
+	// laid in the tool's definition as an enum (so the sampler can choose
+	// only a valid value) and asked again when a call is read.
 	Valid func() []string
 	// Items are the fields of each object, for Kind "objects".
 	Items []Param
