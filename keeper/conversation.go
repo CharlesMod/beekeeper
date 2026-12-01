@@ -896,7 +896,8 @@ var doneWords = []string{"added", "put", "saved", "sent", "set", "made", "create
 	"noted on", "noted down", "noted in", "done",
 	// a thing's state that only an act could have made so
 	"on the list", "on your list", "on the shopping list", "on your shopping list",
-	"on the calendar", "on your calendar", "in your calendar", "playing now", "now playing"}
+	"on the calendar", "on your calendar", "in your calendar", "playing now", "now playing",
+	"ready", "in your drafts", "in your inbox", "on its way"}
 
 // notYet marks a sentence that is a plan, an offer or a question, not a
 // report: "I'll put it there" claims nothing yet.

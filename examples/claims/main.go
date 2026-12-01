@@ -106,4 +106,8 @@ func main() {
 	turn("(d) \"Oat milk is on the list\", only a note ran", "put oat milk on my shopping list",
 		standin.Step{Say: "Clerk is on it. Oat milk is on the list. ", Calls: []standin.Call{{Name: "note", Args: j(map[string]string{"text": "oat milk"})}}},
 		standin.Step{Say: "Not on the list yet: Rocky has not sent the clerk."})
+	// (e) seen live: "The clerk has the draft ready." with no act at all. Held.
+	turn("(e) \"The clerk has the draft ready\", no act", "have the clerk send me a test mail",
+		standin.Step{Say: "The clerk has the draft ready. "},
+		standin.Step{Say: "Nothing is drafted yet: Rocky has not sent the clerk."})
 }
