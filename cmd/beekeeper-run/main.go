@@ -1112,7 +1112,15 @@ func run(c conf) (code int, err error) {
 	}
 	judgeOne := &keeper.One{Mind: mind, Slot: oneSlot, Settings: set}
 	judgedOnce := map[string]bool{}
-	st := &keeper.Steward{Mind: mind, Judges: judgeNames,
+	// Her role's kit, read once: the files her card names, laid first in her window.
+	kitText, err := keeper.LoadKit(bee.Dir, kitPaths(role))
+	if err != nil {
+		return Fell, fmt.Errorf("her kit: %w", err)
+	}
+	if kitText != "" {
+		fmt.Printf("== her kit: %d bytes laid first in her window\n", len(kitText))
+	}
+	st := &keeper.Steward{Mind: mind, Judges: judgeNames, Kit: kitText,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
 		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
@@ -1732,4 +1740,23 @@ func (p priority) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("X-Easy-Priority", p.task)
 	return p.next.RoundTrip(r)
+}
+
+// kitPaths is the files a role's card names as its kit, relative to the bee's
+// folder (the caste loader has checked them). It reads the role as data, so
+// this builds against a bees without the field and then names none.
+func kitPaths(role any) []string {
+	b, err := json.Marshal(role)
+	if err != nil {
+		return nil
+	}
+	var r struct{ Kit []struct{ Path string } }
+	if json.Unmarshal(b, &r) != nil {
+		return nil
+	}
+	var out []string
+	for _, k := range r.Kit {
+		out = append(out, k.Path)
+	}
+	return out
 }

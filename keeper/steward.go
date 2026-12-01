@@ -27,6 +27,10 @@ How the work goes:
 // item, never asks the model whether to wake, and gives each item a clean
 // window.
 type Steward struct {
+	// Kit is the role's kit text, read once at start (LoadKit). When set it is
+	// laid as the first of the system block, the same bytes every call, so the
+	// engine's cache keeps it. Empty: the window is what it always was.
+	Kit    string
 	Mind   *Mind
 	Agenda Agenda
 	Hands  Hands
@@ -483,8 +487,16 @@ func (s *Steward) cleanWindow(it Item) *Window {
 			mid += "\n" + r
 		}
 	}
-	return &Window{Top: stewardKit, Middle: mid}
+	top := stewardKit
+	if s.Kit != "" {
+		top = s.Kit + "\n\n" + stewardKit
+	}
+	return &Window{Top: top, Middle: mid}
 }
+
+// Window is the messages the model is shown for an item: the system block,
+// then the item's opening message.
+func (s *Steward) Window(it Item) []engine.Message { return s.cleanWindow(it).Messages() }
 
 // lay builds the one last message: the board, the record of what was done
 // on this item, what the last acts returned, what is owed, what loop
