@@ -37,7 +37,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -1769,14 +1768,5 @@ func kitPaths(role caste.Role) []string {
 // It reads the field by name, so it builds against a bees whose event or
 // store has no subject yet and then makes the order as it always did.
 func wokenFor(store *cc.Store, ev contracts.Event, words string) (string, error) {
-	subject := ""
-	if f := reflect.ValueOf(ev).FieldByName("Subject"); f.IsValid() && f.Kind() == reflect.String {
-		subject = f.String()
-	}
-	if w, ok := any(store).(interface {
-		WokenForSubject(rule, reading, subject, words string, leans ...string) (string, error)
-	}); ok && subject != "" {
-		return w.WokenForSubject(ev.Rule, ev.Reading.Name, subject, words, ev.Leans...)
-	}
-	return store.WokenFor(ev.Rule, ev.Reading.Name, words, ev.Leans...)
+	return store.WokenForSubject(ev.Rule, ev.Reading.Name, ev.Subject, words, ev.Leans...)
 }
