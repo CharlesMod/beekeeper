@@ -248,6 +248,11 @@ func textOf(v any) string {
 
 // of finds the newest piece that holds t, or a run of it. Read text wins
 // over a person's words: a page that quotes the keeper is still the page.
+// OwnerWords is the name the keeper's own words are said under (Said):
+// among the people a text is found with, theirs wins, so a woken bee's
+// argument the keeper said is the keeper's, though the waker repeated it.
+const OwnerWords = "keeper"
+
 func (s *Sources) of(t string) string {
 	run := s.Run
 	if run <= 0 {
@@ -276,6 +281,9 @@ func (s *Sources) of(t string) string {
 			continue
 		}
 		if !p.person { // what a hand read, the board, a summary
+			return p.from
+		}
+		if p.from == OwnerWords { // what the keeper said is theirs, whoever repeated it after
 			return p.from
 		}
 		if person == "" {
