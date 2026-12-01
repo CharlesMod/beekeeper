@@ -82,15 +82,15 @@ type Conversation struct {
 	tools    []engine.Tool
 	guard    *Guard
 	shelf    *Shelf
-	last     []engine.Message // the messages last sent, and the answer: the cached prefix
-	misses   int              // compactions in a row that did not get under the low mark
-	pending  []string         // what the next bottom band must say
-	loop     bool             // loop control's last step came: compact now
-	src      *Sources         // where the text this thread has laid came from, kept for the thread's life
-	standing string           // the standing lines as last laid
+	last     []engine.Message  // the messages last sent, and the answer: the cached prefix
+	misses   int               // compactions in a row that did not get under the low mark
+	pending  []string          // what the next bottom band must say
+	loop     bool              // loop control's last step came: compact now
+	src      *Sources          // where the text this thread has laid came from, kept for the thread's life
+	standing string            // the standing lines as last laid
 	stands   map[string]string // the latest receipt's words of each real act (and bee): the states the session holds
-	voice    string           // the card as laid in the top band, fixed at Open
-	cut      []string         // what of the card was cut to fit
+	voice    string            // the card as laid in the top band, fixed at Open
+	cut      []string          // what of the card was cut to fit
 }
 
 // Open opens the conversation's thread in dir, starting it or carrying it
