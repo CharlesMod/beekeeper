@@ -198,9 +198,20 @@ func flyRoles(c conf, spec string, fs *flag.FlagSet) int {
 			}
 			mu.Unlock()
 		case <-done:
+			// the worst: a role that fell (or failed otherwise) over one that
+			// rests (75, owed), over one that is done (0)
+			rank := func(c int) int {
+				switch c {
+				case 0:
+					return 0
+				case 75:
+					return 1
+				}
+				return 2
+			}
 			worst := 0
 			for _, k := range codes {
-				if k > worst {
+				if rank(k) > rank(worst) {
 					worst = k
 				}
 			}
