@@ -26,6 +26,7 @@ import (
 func main() {
 	bees := flag.String("bees", "thinker,websearch,reviewer,clerk,music,undertaker", "the bees she may send")
 	wakes := flag.String("wakes", "", "the queen's wakes folder (each bee's wake card says what she does)")
+	think := flag.Bool("think", false, "also declare think, a hand of his own that hands one hard question to the thinker (the long-think design's third arm)")
 	flag.Parse()
 	var names, says []string
 	later := map[string]bool{}
@@ -55,8 +56,12 @@ func main() {
 	var n atomic.Int64
 	hand := spine.HandFunc(func(ctx context.Context, c contracts.Call) contracts.Receipt {
 		bee, _ := c.Args["bee"].(string)
+		if c.Act == "think" {
+			bee = "thinker"
+			later[bee] = true
+		}
 		id := fmt.Sprintf("standin-%d", n.Add(1))
-		fmt.Fprintf(os.Stderr, "ASKSTANDIN ask bee=%s asked=%q\n", bee, c.Args["asked"])
+		fmt.Fprintf(os.Stderr, "ASKSTANDIN %s bee=%s asked=%q\n", c.Act, bee, c.Args["asked"])
 		if later[bee] { // as tend: the receipt "sent" the moment her flight is made, which ends his turn
 			return contracts.Receipt{Outcome: contracts.Ran, Settled: contracts.ByReceipt,
 				Said:  bee + " is sent (a stand-in: no flight was made)",
@@ -66,7 +71,13 @@ func main() {
 			Said:  bee + " answered (a stand-in: no flight was made, and her answer is not part of this test)",
 			Facts: map[string]any{"flight": id, "bee": bee, "standin": true}}
 	})
-	p := contracts.Plug{Name: "tend-standin", Kind: "body", Does: []contracts.ActDecl{decl}}
+	does := []contracts.ActDecl{decl}
+	if *think {
+		does = append(does, contracts.ActDecl{Verb: "think", Realm: contracts.System, Reads: true, Effects: []string{"sends"},
+			What: "think a hard question through: a plan with several constraints, a puzzle, a trade-off. The thinker works it in careful steps and you are told her answer when she is done; use it instead of answering such a thing yourself",
+			Args: []contracts.ArgDecl{{Name: "asked", Means: "the hard question, whole, in plain words", Need: true}}})
+	}
+	p := contracts.Plug{Name: "tend-standin", Kind: "body", Does: does}
 	lb := spine.ServeLines(context.Background(), p, hand, os.Stdin, os.Stdout, os.Stderr)
 	<-lb.Done
 }
