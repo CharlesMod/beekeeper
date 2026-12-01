@@ -826,7 +826,7 @@ func run(c conf) (code int, err error) {
 			return Fell, fmt.Errorf("attach: %w", err)
 		}
 	} else {
-		fmt.Printf("== the engine gave a share: %d slot(s), context %d, model %s\n", share.Slots, share.Context, share.Model)
+		fmt.Printf("== the engine gave a share: %d slot(s), context %d, model %s, pending %v, why: %q\n", share.Slots, share.Context, share.Model, share.Pending, share.Why)
 	}
 	oneSlot := 0 // her reader's and her warden's slot
 	if share.Slots >= 2 {
