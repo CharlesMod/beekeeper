@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 	"github.com/CharlesMod/bees/anatomy/presence"
@@ -33,19 +34,28 @@ type TurnGateConfig struct {
 	FollowUpExec  FollowUpExecFn
 }
 
+const maxCachedEntityPortraits = 128
+
 // TurnGate executes the strict AIcore turn order before any language model is asked.
 type TurnGate struct {
-	mu            sync.Mutex
-	assistantName string
-	wake          []string
-	gate          *presence.AddressGate
-	scene         *presence.Scene
-	instant       *presence.InstantTable
-	house         presence.HouseControl
-	volume        presence.VolumeControl
-	mem           *mb.Memory
-	followExec    FollowUpExecFn
-	lastTurnAt    time.Time
+	mu                   sync.Mutex
+	assistantName        string
+	nameLower            string
+	wake                 []string
+	wakePhrases          []string
+	trailingSeps         []string
+	gate                 *presence.AddressGate
+	scene                *presence.Scene
+	instant              *presence.InstantTable
+	house                presence.HouseControl
+	volume               presence.VolumeControl
+	mem                  *mb.Memory
+	followExec           FollowUpExecFn
+	lastTurnAt           time.Time
+	portraitGen          uint64
+	keeperPortraitCached bool
+	keeperPortrait       string
+	entityPortraits      map[string]string
 }
 
 // NewTurnGate constructs a TurnGate from cfg.
@@ -58,9 +68,28 @@ func NewTurnGate(cfg TurnGateConfig) *TurnGate {
 	if scene == nil {
 		scene = presence.NewMemoryScene()
 	}
+	assistantName := strings.TrimSpace(cfg.AssistantName)
+	wake := append([]string(nil), cfg.Wake...)
+	wakePhrases := append([]string(nil), wake...)
+	var nameLower string
+	var trailingSeps []string
+	if assistantName != "" {
+		wakePhrases = append(wakePhrases,
+			"hey "+assistantName,
+			"hi "+assistantName,
+			"ok "+assistantName,
+			"okay "+assistantName,
+			assistantName,
+		)
+		nameLower = strings.ToLower(assistantName)
+		trailingSeps = []string{", " + nameLower, " " + nameLower}
+	}
 	return &TurnGate{
-		assistantName: strings.TrimSpace(cfg.AssistantName),
-		wake:          append([]string(nil), cfg.Wake...),
+		assistantName: assistantName,
+		nameLower:     nameLower,
+		wake:          wake,
+		wakePhrases:   wakePhrases,
+		trailingSeps:  trailingSeps,
 		gate:          gate,
 		scene:         scene,
 		instant:       cfg.Instant,
@@ -69,6 +98,71 @@ func NewTurnGate(cfg TurnGateConfig) *TurnGate {
 		mem:           cfg.Mem,
 		followExec:    cfg.FollowUpExec,
 	}
+}
+
+// InvalidatePortraits clears cached keeper and entity portraits so subsequent
+// turns rebuild them from memory.
+func (g *TurnGate) InvalidatePortraits() {
+	g.mu.Lock()
+	g.portraitGen++
+	g.keeperPortraitCached = false
+	g.keeperPortrait = ""
+	g.entityPortraits = nil
+	g.mu.Unlock()
+}
+
+func (g *TurnGate) cachedKeeperPortrait() string {
+	g.mu.Lock()
+	if g.keeperPortraitCached {
+		p := g.keeperPortrait
+		g.mu.Unlock()
+		return p
+	}
+	gen := g.portraitGen
+	g.mu.Unlock()
+
+	kp := g.mem.BuildPortrait(mb.SourceKeeper)
+	var formatted string
+	if len(kp.Lines) > 0 {
+		formatted = mb.FormatPortrait(kp)
+	}
+
+	g.mu.Lock()
+	if g.portraitGen == gen {
+		g.keeperPortrait = formatted
+		g.keeperPortraitCached = true
+	}
+	g.mu.Unlock()
+	return formatted
+}
+
+func (g *TurnGate) cachedEntityPortrait(ent string) string {
+	key := strings.ToLower(strings.TrimSpace(ent))
+	g.mu.Lock()
+	if g.entityPortraits != nil {
+		if p, ok := g.entityPortraits[key]; ok {
+			g.mu.Unlock()
+			return p
+		}
+	}
+	gen := g.portraitGen
+	g.mu.Unlock()
+
+	ep := g.mem.BuildPortrait(ent)
+	var formatted string
+	if len(ep.Lines) > 0 {
+		formatted = mb.FormatPortrait(ep)
+	}
+
+	g.mu.Lock()
+	if g.portraitGen == gen {
+		if g.entityPortraits == nil || len(g.entityPortraits) >= maxCachedEntityPortraits {
+			g.entityPortraits = map[string]string{}
+		}
+		g.entityPortraits[key] = formatted
+	}
+	g.mu.Unlock()
+	return formatted
 }
 
 // Gate returns the underlying AddressGate.
@@ -265,28 +359,26 @@ func (g *TurnGate) HandleTurn(ctx context.Context, in TurnInput) PresenceTurn {
 			out.Err = err
 		}
 		out.SelfFacts = captured
+		if len(captured) > 0 {
+			g.InvalidatePortraits()
+		}
 	}
 
 	// 5. Portrait line (keeper + named entity mini-portraits) + HybridRecall
 	if g.mem != nil {
 		if dec.AllowedScope == presence.ScopeOwner {
-			kp := g.mem.BuildPortrait(mb.SourceKeeper)
-			if len(kp.Lines) > 0 {
-				out.KeeperPortrait = mb.FormatPortrait(kp)
-			}
+			out.KeeperPortrait = g.cachedKeeperPortrait()
 		}
 
 		entities := collectEntities(in.NamedEntities, speaker)
 		if len(entities) > 0 {
-			out.EntityPortraits = map[string]string{}
 			for _, ent := range entities {
-				ep := g.mem.BuildPortrait(ent)
-				if len(ep.Lines) > 0 {
-					out.EntityPortraits[ent] = mb.FormatPortrait(ep)
+				if formatted := g.cachedEntityPortrait(ent); formatted != "" {
+					if out.EntityPortraits == nil {
+						out.EntityPortraits = map[string]string{}
+					}
+					out.EntityPortraits[ent] = formatted
 				}
-			}
-			if len(out.EntityPortraits) == 0 {
-				out.EntityPortraits = nil
 			}
 		}
 
@@ -299,18 +391,20 @@ func (g *TurnGate) HandleTurn(ctx context.Context, in TurnInput) PresenceTurn {
 
 	// 6. Event-triggered intentions
 	if g.mem != nil {
-		ev := mb.IntentionEvent{
-			Name:    "heard.turn",
-			At:      at,
-			Summary: cleanWords,
-			Fields: map[string]string{
-				"speaker": speaker,
-				"room":    in.Room,
-				"words":   cleanWords,
-			},
-		}
+		var ev mb.IntentionEvent
 		if in.Event != nil {
 			ev = *in.Event
+		} else {
+			ev = mb.IntentionEvent{
+				Name:    "heard.turn",
+				At:      at,
+				Summary: cleanWords,
+				Fields: map[string]string{
+					"speaker": speaker,
+					"room":    in.Room,
+					"words":   cleanWords,
+				},
+			}
 		}
 		out.FiredIntentions = g.fireIntentions(ev)
 	}
@@ -337,29 +431,38 @@ func (g *TurnGate) fireIntentions(ev mb.IntentionEvent) []mb.FiredIntention {
 }
 
 func (g *TurnGate) stripAddress(raw string) string {
-	phrases := append([]string(nil), g.wake...)
-	if g.assistantName != "" {
-		phrases = append(phrases,
-			"hey "+g.assistantName,
-			"hi "+g.assistantName,
-			"ok "+g.assistantName,
-			"okay "+g.assistantName,
-			g.assistantName,
-		)
-	}
-	s := StripWake(strings.TrimSpace(raw), phrases)
-	if g.assistantName != "" {
-		lo := strings.ToLower(s)
-		nameLo := strings.ToLower(g.assistantName)
-		for _, sep := range []string{", " + nameLo, " " + nameLo} {
-			trimEnd := strings.TrimRight(lo, ".!?")
-			if strings.HasSuffix(trimEnd, sep) && len(trimEnd) > len(sep) {
-				s = strings.TrimSpace(s[:len(trimEnd)-len(sep)])
-				break
-			}
-		}
+	s := StripWake(strings.TrimSpace(raw), g.wakePhrases)
+	if len(g.trailingSeps) > 0 {
+		s = trimTrailingRuneSuffixFold(s, g.trailingSeps)
 	}
 	return strings.TrimSpace(s)
+}
+
+// trimTrailingRuneSuffixFold removes a trailing case-insensitive suffix after
+// trimming trailing punctuation, slicing strictly on UTF-8 rune boundaries of s
+// so characters whose lowercase form changes byte length cannot slice mid-rune.
+func trimTrailingRuneSuffixFold(s string, suffixes []string) string {
+	base := strings.TrimRight(s, ".!?")
+	if base == "" {
+		return s
+	}
+	for _, sep := range suffixes {
+		need := utf8.RuneCountInString(sep)
+		if need == 0 {
+			continue
+		}
+		idx := len(base)
+		count := 0
+		for idx > 0 && count < need {
+			_, size := utf8.DecodeLastRuneInString(base[:idx])
+			idx -= size
+			count++
+		}
+		if count == need && idx > 0 && strings.EqualFold(base[idx:], sep) {
+			return strings.TrimSpace(base[:idx])
+		}
+	}
+	return s
 }
 
 func (g *TurnGate) executeFollowUp(ctx context.Context, fu presence.FollowResolution, speaker string, at time.Time) (string, *presence.Act, error) {
@@ -505,20 +608,32 @@ func (g *TurnGate) executeFollowUp(ctx context.Context, fu presence.FollowResolu
 	return fu.Description, nil, nil
 }
 
+var ignoredEntities = map[string]bool{
+	"":              true,
+	mb.SourceKeeper: true,
+	"owner":         true,
+	"unknown":       true,
+	"known":         true,
+	"household":     true,
+}
+
 func collectEntities(named []string, speaker string) []string {
-	seen := map[string]bool{
-		"":              true,
-		mb.SourceKeeper: true,
-		"owner":         true,
-		"unknown":       true,
-		"known":         true,
-		"household":     true,
+	sp := strings.TrimSpace(speaker)
+	spIgnored := ignoredEntities[strings.ToLower(sp)]
+	if len(named) == 0 && spIgnored {
+		return nil
 	}
+	var seen map[string]bool
 	var out []string
 	add := func(s string) {
 		s = strings.TrimSpace(s)
 		k := strings.ToLower(s)
-		if seen[k] {
+		if ignoredEntities[k] {
+			return
+		}
+		if seen == nil {
+			seen = map[string]bool{}
+		} else if seen[k] {
 			return
 		}
 		seen[k] = true
@@ -527,8 +642,12 @@ func collectEntities(named []string, speaker string) []string {
 	for _, n := range named {
 		add(n)
 	}
-	add(speaker)
-	sort.Strings(out)
+	if !spIgnored {
+		add(sp)
+	}
+	if len(out) > 1 {
+		sort.Strings(out)
+	}
 	return out
 }
 

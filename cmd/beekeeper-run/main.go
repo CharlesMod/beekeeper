@@ -487,10 +487,53 @@ func run(c conf) (code int, err error) {
 	}
 
 	// --- what the world says, queued for the store at a step boundary ---
+	const maxTappedReadings = 2048
+	boundaryNames := map[string]bool{"event.new_day": true}
+	for _, b := range world.Boundaries {
+		if b.Reading != "" {
+			boundaryNames[b.Reading] = true
+		}
+	}
 	var qmu sync.Mutex
 	var tapped []contracts.Reading  // said by the spine already (line plugs): for the store
 	var own []contracts.Reading     // the runner's own readings and its senses': for the spine and the store
 	var outside []contracts.Receipt // receipts of acts that came from outside
+	pushTapped := func(r contracts.Reading) {
+		qmu.Lock()
+		if len(tapped) >= maxTappedReadings {
+			// Compact while preserving chronological order and all boundary events.
+			nonBoundary := 0
+			for _, item := range tapped {
+				if !boundaryNames[item.Name] {
+					nonBoundary++
+				}
+			}
+			targetDrop := len(tapped) - (maxTappedReadings*3/4 - 1)
+			if nonBoundary == 0 {
+				tapped = append([]contracts.Reading(nil), tapped[targetDrop:]...)
+			} else {
+				dropNon := targetDrop
+				if dropNon > nonBoundary {
+					dropNon = nonBoundary
+				}
+				kept := make([]contracts.Reading, 0, len(tapped)-dropNon+1)
+				dropped := 0
+				for _, item := range tapped {
+					if !boundaryNames[item.Name] && dropped < dropNon {
+						dropped++
+						continue
+					}
+					kept = append(kept, item)
+				}
+				if len(kept) >= maxTappedReadings {
+					kept = kept[len(kept)-(maxTappedReadings-1):]
+				}
+				tapped = kept
+			}
+		}
+		tapped = append(tapped, r)
+		qmu.Unlock()
+	}
 	poke := make(chan struct{}, 1)
 	nudge := func() {
 		select {
@@ -512,6 +555,31 @@ func run(c conf) (code int, err error) {
 	likelyName := strings.TrimSuffix(heardName, ".words") + ".likely" // the ears: the turn is likely over here
 	hq := newHearing()
 	talking := role.Name == "conversation"
+	var dreamMu sync.Mutex
+	var dreamCancel context.CancelFunc
+	var dreamPending bool
+	var dreamRunning bool
+	var dreamWg sync.WaitGroup
+	var onDreamed func()
+	cancelDream := func() {
+		dreamMu.Lock()
+		c := dreamCancel
+		dreamMu.Unlock()
+		if c != nil {
+			c()
+		}
+	}
+	markDreamPending := func() {
+		dreamMu.Lock()
+		dreamPending = true
+		dreamMu.Unlock()
+	}
+	setOnDreamed := func(fn func()) {
+		dreamMu.Lock()
+		onDreamed = fn
+		dreamMu.Unlock()
+	}
+	hq.setOnPush(cancelDream)
 	var procs []*proc
 	movers := 0 // bodies whose stream is open: the world can still move
 	var moversMu sync.Mutex
@@ -561,13 +629,20 @@ func run(c conf) (code int, err error) {
 		rest := io.MultiReader(bytes.NewReader(first), br)
 		lp, err := sp.PlugLinesWith(ctx, rest, in, spine.LineOptions{Tap: func(m contracts.Message) {
 			if m.Reading != nil {
-				qmu.Lock()
-				tapped = append(tapped, *m.Reading)
-				qmu.Unlock()
-				if talking && (m.Reading.Name == heardName ||
-					(m.Reading.Name == partialName || m.Reading.Name == likelyName) && partialName != heardName ||
-					m.Reading.Name == "seen.who" || m.Reading.Name == "heard.who" || m.Reading.Name == "heard.voice") {
-					hq.push(*m.Reading)
+				pushTapped(*m.Reading)
+				if m.Reading.Name == "event.new_day" {
+					markDreamPending()
+					if talking {
+						hq.poke()
+					}
+				}
+				if talking {
+					isSpeech := m.Reading.Name == heardName ||
+						((m.Reading.Name == partialName || m.Reading.Name == likelyName) && partialName != heardName)
+					isWho := m.Reading.Name == "seen.who" || m.Reading.Name == "heard.who" || m.Reading.Name == "heard.voice"
+					if isSpeech || isWho {
+						hq.push(*m.Reading, isSpeech)
+					}
 				}
 				nudge()
 			}
@@ -685,9 +760,13 @@ func run(c conf) (code int, err error) {
 		lp, err := sp.PlugLinesWith(ctx, line.up(ctx, sp), line, spine.LineOptions{Calls: true, Tap: func(m contracts.Message) {
 			switch {
 			case m.Reading != nil:
-				qmu.Lock()
-				tapped = append(tapped, *m.Reading)
-				qmu.Unlock()
+				pushTapped(*m.Reading)
+				if m.Reading.Name == "event.new_day" {
+					markDreamPending()
+					if talking {
+						hq.poke()
+					}
+				}
 				nudge()
 			case m.Call != nil:
 				line.asked(m.Call.ID)
@@ -855,21 +934,84 @@ func run(c conf) (code int, err error) {
 	}
 
 	// --- what happens when the world speaks ---
+	defer func() {
+		cancelDream()
+		dreamWg.Wait()
+	}()
 	seenMoved := map[string]bool{}
 	verdictSeq := 0
 	stallSeq := 0
 	var dreamOne *keeper.One
-	var dreamMu sync.Mutex
-	var dreamCancel context.CancelFunc
-	cancelDream := func() {
-		dreamMu.Lock()
-		c := dreamCancel
-		dreamMu.Unlock()
-		if c != nil {
-			c()
+	maybeDream := func() {
+		if mem == nil || dreamOne == nil || ctx.Err() != nil {
+			return
 		}
+		dreamMu.Lock()
+		if !dreamPending || dreamRunning {
+			dreamMu.Unlock()
+			return
+		}
+		if !mem.DreamOwed() {
+			dreamPending = false
+			dreamMu.Unlock()
+			return
+		}
+		dctx, dcancel := context.WithCancel(ctx)
+		dreamCancel = dcancel
+		dreamRunning = true
+		dreamWg.Add(1)
+		one := dreamOne
+		dreamMu.Unlock()
+
+		go func() {
+			defer dreamWg.Done()
+			defer dcancel()
+			askFn := keeper.DreamOneAsk(one)
+			prevTo := 0
+		dreamLoop:
+			for dctx.Err() == nil && mem.DreamOwed() {
+				res, err := keeper.RunDreamPass(dctx, mem, askFn)
+				switch {
+				case err != nil:
+					fmt.Printf("MEMORY dreamer pass failed: %v\n", err)
+					dreamMu.Lock()
+					dreamCancel = nil
+					dreamRunning = false
+					dreamMu.Unlock()
+					return
+				case res.Yielded:
+					fmt.Println("MEMORY dreamer pass yielded on keeper interruption; nothing half-written")
+					dreamMu.Lock()
+					dreamCancel = nil
+					dreamRunning = false
+					dreamMu.Unlock()
+					return
+				case res.Ran:
+					fmt.Printf("MEMORY dreamer pass folded %d events: %d admitted, %d let go, day line #%d\n",
+						res.Report.Read, len(res.Report.Admitted), len(res.Report.LetGo), res.Report.Day)
+					dreamMu.Lock()
+					cb := onDreamed
+					dreamMu.Unlock()
+					if cb != nil {
+						cb()
+					}
+					if res.Report.To <= prevTo {
+						break dreamLoop
+					}
+					prevTo = res.Report.To
+				default:
+					break dreamLoop
+				}
+			}
+			dreamMu.Lock()
+			dreamCancel = nil
+			dreamRunning = false
+			if dctx.Err() == nil && !mem.DreamOwed() {
+				dreamPending = false
+			}
+			dreamMu.Unlock()
+		}()
 	}
-	hq.onPush = cancelDream
 	status := statuses(store)
 	wakes := 0
 	mine := "" // her one task, the order her flight ends with
@@ -945,8 +1087,11 @@ func run(c conf) (code int, err error) {
 			// A person's words a body heard are an event of memory's, about
 			// who said them (the id her ears give as "who"). The runner's own
 			// door has recorded the keeper's already.
-			// In her conversation the turn keeps them (talkMemory.Heard).
-			if w, ok := r.Says["words"].(string); ok && w != "" && r.Known.By != "door" && !(talking && r.Name == heardName) {
+			// In her conversation the turn keeps them (talkMemory.Heard) and
+			// partial/who frames must not pollute memory.
+			skipTalkRecord := talking && (r.Name == heardName || r.Name == partialName || r.Name == likelyName ||
+				r.Name == "heard.who" || r.Name == "heard.voice" || r.Name == "seen.who")
+			if w, ok := r.Says["words"].(string); ok && w != "" && r.Known.By != "door" && !skipTalkRecord {
 				var about []string
 				for _, f := range []string{"who", "by"} {
 					if who, ok := r.Says[f].(string); ok && who != "" && about == nil {
@@ -1006,14 +1151,15 @@ func run(c conf) (code int, err error) {
 				fmt.Printf("MEMORY case %s kept: on %s, did %s: %s by %s\n", id, v.Objective, clip(v.Did, 80), v.Result, v.Check)
 			}
 		}
-		// A stall goes to memory as a lesson; hidden checks are refused by LearnStall.
+		// A stall goes to memory as a lesson; hidden checks are skipped.
 		for _, s := range store.Stalls(stallSeq) {
 			stallSeq = s.Seq
+			if s.Hidden {
+				continue
+			}
 			id, err := mem.LearnStall(s, "")
 			if err != nil {
-				if !s.Hidden {
-					fmt.Printf("MEMORY stall lesson not kept (%s): %v\n", s.Objective, err)
-				}
+				fmt.Printf("MEMORY stall lesson not kept (%s): %v\n", s.Objective, err)
 			} else {
 				fmt.Printf("MEMORY lesson %s kept from stall on %s: %s\n", id, s.Objective, clip(s.Why, 100))
 			}
@@ -1021,27 +1167,10 @@ func run(c conf) (code int, err error) {
 		for _, ev := range sp.Events() {
 			route(ev)
 		}
-		// On a new-day boundary, run the Dreamer pass if memory has unread events,
-		// yielding cleanly if the keeper starts speaking.
-		if sawNewDay && mem != nil && mem.DreamOwed() && dreamOne != nil {
-			dctx, dcancel := context.WithCancel(ctx)
-			dreamMu.Lock()
-			dreamCancel = dcancel
-			dreamMu.Unlock()
-			res, err := keeper.RunDreamPass(dctx, mem, keeper.DreamOneAsk(dreamOne))
-			dreamMu.Lock()
-			dreamCancel = nil
-			dreamMu.Unlock()
-			dcancel()
-			switch {
-			case err != nil:
-				fmt.Printf("MEMORY dreamer pass failed: %v\n", err)
-			case res.Yielded:
-				fmt.Println("MEMORY dreamer pass yielded on keeper interruption; nothing half-written")
-			case res.Ran:
-				fmt.Printf("MEMORY dreamer pass folded %d events: %d admitted, %d let go, day line #%d\n",
-					res.Report.Read, len(res.Report.Admitted), len(res.Report.LetGo), res.Report.Day)
-			}
+		// On a new-day boundary, mark Dreamer pending so it launches
+		// asynchronously when idle without blocking any live turn.
+		if sawNewDay {
+			markDreamPending()
 		}
 	}
 
@@ -1276,7 +1405,7 @@ func run(c conf) (code int, err error) {
 				}
 			}
 			return pic
-		})
+		}, maybeDream, setOnDreamed)
 	}
 	if c.Window {
 		windowOnce = true
@@ -1587,6 +1716,7 @@ func run(c conf) (code int, err error) {
 		if m == 0 {
 			break // no body can move the world: what is owed waits for an event
 		}
+		maybeDream()
 		select {
 		case <-poke:
 		case <-sp.Woken(): // an event is waiting

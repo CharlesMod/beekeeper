@@ -5,9 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"unicode"
 )
+
+const maxConveneConcurrency = 16
 
 // Participant is one mind on any frame invited into a multi-mind Convene.
 type Participant struct {
@@ -59,16 +60,39 @@ func Convene(ctx context.Context, question string, participants []Participant, s
 		return res, nil
 	}
 
-	var wg sync.WaitGroup
+	type conveneItem struct {
+		idx int
+		ans ConveneAnswer
+	}
+	sem := make(chan struct{}, min(len(participants), maxConveneConcurrency))
+	ch := make(chan conveneItem, len(participants))
+
 	for i, p := range participants {
-		wg.Add(1)
 		go func(idx int, part Participant) {
-			defer wg.Done()
 			ans := ConveneAnswer{Name: part.Name, Frame: part.Frame}
+			defer func() {
+				if r := recover(); r != nil {
+					ans.Err = fmt.Errorf("participant panicked: %v", r)
+					ans.ErrMsg = ans.Err.Error()
+				}
+				ch <- conveneItem{idx: idx, ans: ans}
+			}()
 			if part.Ask == nil {
 				ans.Err = errors.New("participant has no Ask function")
 				ans.ErrMsg = ans.Err.Error()
-				res.Answers[idx] = ans
+				return
+			}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				ans.Err = ctx.Err()
+				ans.ErrMsg = ans.Err.Error()
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				ans.Err = err
+				ans.ErrMsg = err.Error()
 				return
 			}
 			reply, err := part.Ask(ctx, question)
@@ -77,23 +101,55 @@ func Convene(ctx context.Context, question string, participants []Participant, s
 				ans.Err = err
 				ans.ErrMsg = err.Error()
 			}
-			res.Answers[idx] = ans
 		}(i, p)
 	}
-	wg.Wait()
+
+	received := make([]bool, len(participants))
+collect:
+	for collected := 0; collected < len(participants); collected++ {
+		select {
+		case item := <-ch:
+			res.Answers[item.idx] = item.ans
+			received[item.idx] = true
+		case <-ctx.Done():
+		drain:
+			for {
+				select {
+				case item := <-ch:
+					res.Answers[item.idx] = item.ans
+					received[item.idx] = true
+				default:
+					break drain
+				}
+			}
+			err := ctx.Err()
+			for i, p := range participants {
+				if !received[i] {
+					res.Answers[i] = ConveneAnswer{
+						Name:   p.Name,
+						Frame:  p.Frame,
+						Err:    err,
+						ErrMsg: err.Error(),
+					}
+				}
+			}
+			break collect
+		}
+	}
 
 	var valid []ConveneAnswer
 	var failed []ConveneAnswer
-	for _, a := range res.Answers {
+	for i := range res.Answers {
+		a := &res.Answers[i]
 		if a.Err != nil || a.Answer == "" {
 			if a.Err == nil && a.Answer == "" {
 				a.Err = errors.New("empty answer")
 				a.ErrMsg = a.Err.Error()
 			}
-			failed = append(failed, a)
+			failed = append(failed, *a)
 			continue
 		}
-		valid = append(valid, a)
+		valid = append(valid, *a)
 	}
 
 	if len(valid) == 0 {
@@ -108,6 +164,11 @@ func Convene(ctx context.Context, question string, participants []Participant, s
 	consensus, detected := analyzeConvene(valid)
 	res.Consensus = consensus
 	res.Dissents = detected
+
+	if err := ctx.Err(); err != nil {
+		res.Summary = formatConveneSummary(res.Consensus, res.Dissents, failed)
+		return res, err
+	}
 
 	if synthesize != nil {
 		synConsensus, synDissents, synSummary, err := synthesize(ctx, question, append([]ConveneAnswer(nil), res.Answers...), append([]Dissent(nil), detected...))
@@ -137,19 +198,13 @@ func analyzeConvene(valid []ConveneAnswer) (consensus string, dissents []Dissent
 		return fmt.Sprintf("%s: %s", a.Name, a.Answer), nil
 	}
 
-	stances := make([]int, len(valid))
-	wordSets := make([]map[string]bool, len(valid))
-	posIdx, negIdx, neuIdx := []int{}, []int{}, []int{}
+	var posIdx, negIdx []int
 	for i, a := range valid {
-		stances[i] = classifyStance(a.Answer)
-		wordSets[i] = conveneContentWords(a.Answer)
-		switch stances[i] {
+		switch classifyStance(a.Answer) {
 		case 1:
 			posIdx = append(posIdx, i)
 		case -1:
 			negIdx = append(negIdx, i)
-		default:
-			neuIdx = append(neuIdx, i)
 		}
 	}
 
@@ -185,20 +240,27 @@ func analyzeConvene(valid []ConveneAnswer) (consensus string, dissents []Dissent
 
 	// 2. Lexical outlier check when stances are all neutral or same sign.
 	if len(valid) >= 3 {
-		avgSim := make([]float64, len(valid))
-		var total float64
-		for i := range valid {
-			var sum float64
-			for j := range valid {
-				if i == j {
-					continue
-				}
-				sum += jaccardSet(wordSets[i], wordSets[j])
+		n := len(valid)
+		wordSets := make([]map[string]bool, n)
+		for i, a := range valid {
+			wordSets[i] = conveneContentWords(a.Answer)
+		}
+		sumSim := make([]float64, n)
+		for i := 0; i < n; i++ {
+			for j := i + 1; j < n; j++ {
+				sim := jaccardSet(wordSets[i], wordSets[j])
+				sumSim[i] += sim
+				sumSim[j] += sim
 			}
-			avgSim[i] = sum / float64(len(valid)-1)
+		}
+		avgSim := make([]float64, n)
+		denom := float64(n - 1)
+		var total float64
+		for i := 0; i < n; i++ {
+			avgSim[i] = sumSim[i] / denom
 			total += avgSim[i]
 		}
-		mean := total / float64(len(valid))
+		mean := total / float64(n)
 		minIdx := 0
 		for i := 1; i < len(avgSim); i++ {
 			if avgSim[i] < avgSim[minIdx] {
@@ -300,10 +362,11 @@ var (
 )
 
 func classifyStance(text string) int {
-	lo := " " + strings.ToLower(strings.TrimSpace(text)) + " "
-	if strings.HasPrefix(strings.TrimSpace(lo), "no ") || strings.TrimSpace(lo) == "no" {
+	trimmed := strings.ToLower(strings.TrimSpace(text))
+	if trimmed == "no" || strings.HasPrefix(trimmed, "no ") {
 		return -1
 	}
+	lo := " " + trimmed + " "
 	pro, con := 0, 0
 	for _, c := range proCues {
 		if strings.Contains(lo, c) {
@@ -346,6 +409,9 @@ func conveneContentWords(s string) map[string]bool {
 func jaccardSet(a, b map[string]bool) float64 {
 	if len(a) == 0 && len(b) == 0 {
 		return 1
+	}
+	if len(a) > len(b) {
+		a, b = b, a
 	}
 	inter := 0
 	for k := range a {

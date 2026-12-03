@@ -12,20 +12,55 @@ import (
 	"github.com/CharlesMod/bees/caste"
 )
 
+const (
+	pendingDraftTTL  = 30 * time.Minute
+	maxPendingDrafts = 32
+)
+
+type pendingEntry struct {
+	draft caste.BeeDraft
+	at    time.Time
+}
+
 // BeeMaker wraps caste.DraftFromSentence and caste.CommitDraft as a live
 // keeper.Hands implementation ("bee_make"). Nothing is written to disk until
 // called with approve: true.
 type BeeMaker struct {
 	baseDir string
 	mu      sync.Mutex
-	pending map[string]caste.BeeDraft
+	pending map[string]pendingEntry
 }
 
 // BeeMakeHand creates a conversational bee maker hand rooted at baseDir.
 func BeeMakeHand(baseDir string) *BeeMaker {
 	return &BeeMaker{
 		baseDir: baseDir,
-		pending: map[string]caste.BeeDraft{},
+		pending: map[string]pendingEntry{},
+	}
+}
+
+func (b *BeeMaker) prunePendingLocked(now time.Time) {
+	cutoff := now.Add(-pendingDraftTTL)
+	for k, e := range b.pending {
+		if e.at.Before(cutoff) {
+			delete(b.pending, k)
+		}
+	}
+	for len(b.pending) > maxPendingDrafts {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, e := range b.pending {
+			if first || e.at.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = e.at
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(b.pending, oldestKey)
 	}
 }
 
@@ -82,7 +117,8 @@ func (b *BeeMaker) Act(ctx context.Context, c Call) Receipt {
 			}
 		}
 		b.mu.Lock()
-		b.pending[key] = draft
+		b.pending[key] = pendingEntry{draft: draft, at: now}
+		b.prunePendingLocked(now)
 		b.mu.Unlock()
 		return Receipt{
 			Call:    c,
@@ -105,9 +141,17 @@ func (b *BeeMaker) Act(ctx context.Context, c Call) Receipt {
 	}
 
 	b.mu.Lock()
-	draft, ok := b.pending[key]
+	b.prunePendingLocked(now)
+	entry, ok := b.pending[key]
+	if ok {
+		delete(b.pending, key)
+	}
 	b.mu.Unlock()
-	if !ok {
+
+	var draft caste.BeeDraft
+	if ok {
+		draft = entry.draft
+	} else {
 		var err error
 		draft, err = caste.DraftFromSentence(sentence, b.baseDir)
 		if err != nil {
@@ -119,27 +163,18 @@ func (b *BeeMaker) Act(ctx context.Context, c Call) Receipt {
 	if err != nil {
 		return Receipt{Call: c, Outcome: "failed", Said: err.Error(), At: now}
 	}
-	// Explicitly verify the committed folder loads cleanly via caste.Load.
-	verified, err := caste.Load(loaded.Dir)
-	if err != nil {
-		return Receipt{Call: c, Outcome: "failed", Said: fmt.Sprintf("caste.Load verification failed: %v", err), At: now}
-	}
-
-	b.mu.Lock()
-	delete(b.pending, key)
-	b.mu.Unlock()
 
 	return Receipt{
 		Call:    c,
 		Outcome: "ran",
-		Said:    fmt.Sprintf("Created and validated bee caste %q at %s (strictness: %s, acts: %s).", verified.Name, verified.Dir, draft.Strictness, strings.Join(draft.Acts, ", ")),
+		Said:    fmt.Sprintf("Created and validated bee caste %q at %s (strictness: %s, acts: %s).", loaded.Name, loaded.Dir, draft.Strictness, strings.Join(draft.Acts, ", ")),
 		Facts: map[string]any{
-			"name":       verified.Name,
-			"dir":        verified.Dir,
+			"name":       loaded.Name,
+			"dir":        loaded.Dir,
 			"strictness": draft.Strictness,
 			"acts":       append([]string(nil), draft.Acts...),
 			"withheld":   append([]string(nil), draft.Withheld...),
-			"roles":      len(verified.Roles),
+			"roles":      len(loaded.Roles),
 			"approved":   true,
 		},
 		Settled: "receipt",

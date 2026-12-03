@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strings"
@@ -15,6 +16,18 @@ import (
 	"github.com/CharlesMod/bees/anatomy/spine"
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 )
+
+const (
+	defaultBeesSockTimeout     = 5 * time.Second
+	defaultBeesSockMaxReply    = 2 << 20
+	maxRetainedTerminalFlights = 256
+	maxFlightInstructions      = 64
+	maxListedTerminalFlights   = 20
+)
+
+func isTerminalFlightState(state string) bool {
+	return state == "over" || state == "stopped"
+}
 
 // FlightStatus is the truthful ledger status of one bee flight.
 type FlightStatus struct {
@@ -38,7 +51,7 @@ type FlightController interface {
 // MemoryFlightController is a thread-safe in-memory FlightController for
 // offline, embedded, and verification runs.
 type MemoryFlightController struct {
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	flights      map[string]*FlightStatus
 	instructions map[string][]string
 }
@@ -69,12 +82,38 @@ func (c *MemoryFlightController) Upsert(f FlightStatus) {
 	}
 	cp := f
 	c.flights[f.ID] = &cp
+	if isTerminalFlightState(cp.State) {
+		c.pruneTerminalLocked()
+	}
+}
+
+func (c *MemoryFlightController) pruneTerminalLocked() {
+	var term []*FlightStatus
+	for _, f := range c.flights {
+		if isTerminalFlightState(f.State) {
+			term = append(term, f)
+		}
+	}
+	if len(term) <= maxRetainedTerminalFlights {
+		return
+	}
+	sort.Slice(term, func(i, j int) bool {
+		if term[i].LastUpdate.Equal(term[j].LastUpdate) {
+			return term[i].ID < term[j].ID
+		}
+		return term[i].LastUpdate.Before(term[j].LastUpdate)
+	})
+	drop := len(term) - maxRetainedTerminalFlights
+	for i := 0; i < drop; i++ {
+		delete(c.flights, term[i].ID)
+		delete(c.instructions, term[i].ID)
+	}
 }
 
 // Instructions returns the steering instructions recorded for flight id.
 func (c *MemoryFlightController) Instructions(id string) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return append([]string(nil), c.instructions[id]...)
 }
 
@@ -83,8 +122,8 @@ func (c *MemoryFlightController) List(ctx context.Context) ([]FlightStatus, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	out := make([]FlightStatus, 0, len(c.flights))
 	for _, f := range c.flights {
 		out = append(out, *f)
@@ -109,12 +148,18 @@ func (c *MemoryFlightController) Steer(ctx context.Context, id, instruction stri
 	if !ok {
 		return FlightStatus{}, fmt.Errorf("no flight %q", id)
 	}
-	if f.State == "over" || f.State == "stopped" {
+	if isTerminalFlightState(f.State) {
 		return FlightStatus{}, fmt.Errorf("flight %s is already %s and cannot be steered", id, f.State)
 	}
 	f.Summary = instruction
 	f.LastUpdate = time.Now().UTC()
-	c.instructions[id] = append(c.instructions[id], instruction)
+	hist := append(c.instructions[id], instruction)
+	if len(hist) > maxFlightInstructions {
+		trimmed := make([]string, maxFlightInstructions)
+		copy(trimmed, hist[len(hist)-maxFlightInstructions:])
+		hist = trimmed
+	}
+	c.instructions[id] = hist
 	return *f, nil
 }
 
@@ -136,13 +181,17 @@ func (c *MemoryFlightController) Stop(ctx context.Context, id string) (FlightSta
 	f.State = "stopped"
 	f.Summary = "stopped by keeper"
 	f.LastUpdate = time.Now().UTC()
-	return *f, nil
+	res := *f
+	c.pruneTerminalLocked()
+	return res, nil
 }
 
 // BeesSockController talks Hive's JSON-lines protocol over <home>/bees.sock
 // (matching hive/cmd/hive/bee.go: ls, order, land).
 type BeesSockController struct {
-	SocketPath string
+	SocketPath    string
+	Timeout       time.Duration
+	MaxReplyBytes int
 }
 
 // NewBeesSockController returns a FlightController speaking to socketPath.
@@ -176,24 +225,60 @@ func (c *BeesSockController) call(ctx context.Context, req beesSockAsk) (beesSoc
 	if strings.TrimSpace(c.SocketPath) == "" {
 		return beesSockSaid{}, errors.New("bees.sock path is empty")
 	}
+	if err := ctx.Err(); err != nil {
+		return beesSockSaid{}, err
+	}
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = defaultBeesSockTimeout
+	}
+	maxBytes := c.MaxReplyBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultBeesSockMaxReply
+	}
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > timeout {
+		callCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", c.SocketPath)
+	conn, err := d.DialContext(callCtx, "unix", c.SocketPath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return beesSockSaid{}, ctx.Err()
+		}
+		if callCtx.Err() != nil {
+			return beesSockSaid{}, callCtx.Err()
+		}
 		return beesSockSaid{}, fmt.Errorf("dial %s: %w", c.SocketPath, err)
 	}
 	defer conn.Close()
-	if dl, ok := ctx.Deadline(); ok {
+	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
-	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopClose := context.AfterFunc(callCtx, func() { _ = conn.Close() })
 	defer stopClose()
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		if ctx.Err() != nil {
+			return beesSockSaid{}, ctx.Err()
+		}
+		if callCtx.Err() != nil {
+			return beesSockSaid{}, callCtx.Err()
+		}
 		return beesSockSaid{}, err
 	}
-	sc := bufio.NewScanner(conn)
-	sc.Buffer(nil, 16<<20)
+	initBuf := min(4096, maxBytes)
+	sc := bufio.NewScanner(io.LimitReader(conn, int64(maxBytes)+1))
+	sc.Buffer(make([]byte, initBuf), maxBytes)
 	if !sc.Scan() {
+		if ctx.Err() != nil {
+			return beesSockSaid{}, ctx.Err()
+		}
+		if callCtx.Err() != nil {
+			return beesSockSaid{}, callCtx.Err()
+		}
 		if err := sc.Err(); err != nil {
 			return beesSockSaid{}, err
 		}
@@ -207,6 +292,19 @@ func (c *BeesSockController) call(ctx context.Context, req beesSockAsk) (beesSoc
 		return said, errors.New(said.Refused)
 	}
 	return said, nil
+}
+
+func (c *BeesSockController) lookup(ctx context.Context, id string) (FlightStatus, bool) {
+	said, err := c.call(ctx, beesSockAsk{Do: "ls"})
+	if err != nil {
+		return FlightStatus{}, false
+	}
+	for _, r := range said.Flights {
+		if r.ID == id {
+			return recordToFlightStatus(r), true
+		}
+	}
+	return FlightStatus{}, false
 }
 
 func recordToFlightStatus(r beesSockRecord) FlightStatus {
@@ -253,12 +351,8 @@ func (c *BeesSockController) Steer(ctx context.Context, id, instruction string) 
 		return FlightStatus{}, err
 	}
 	// Read back truthful ledger status if available.
-	if list, err := c.List(ctx); err == nil {
-		for _, f := range list {
-			if f.ID == id {
-				return f, nil
-			}
-		}
+	if f, ok := c.lookup(ctx, id); ok {
+		return f, nil
 	}
 	return FlightStatus{ID: id, State: "aloft", Summary: instruction, LastUpdate: time.Now().UTC()}, nil
 }
@@ -272,12 +366,8 @@ func (c *BeesSockController) Stop(ctx context.Context, id string) (FlightStatus,
 	if _, err := c.call(ctx, beesSockAsk{Do: "land", Flight: id}); err != nil {
 		return FlightStatus{}, err
 	}
-	if list, err := c.List(ctx); err == nil {
-		for _, f := range list {
-			if f.ID == id {
-				return f, nil
-			}
-		}
+	if f, ok := c.lookup(ctx, id); ok {
+		return f, nil
 	}
 	return FlightStatus{ID: id, State: "stopped", Summary: "landed", LastUpdate: time.Now().UTC()}, nil
 }
@@ -348,8 +438,30 @@ func (h *FlightHandler) Act(ctx context.Context, c Call) Receipt {
 				At:      now,
 			}
 		}
-		var lines []string
+		var active, terminal []FlightStatus
 		for _, f := range list {
+			if isTerminalFlightState(f.State) {
+				terminal = append(terminal, f)
+			} else {
+				active = append(active, f)
+			}
+		}
+		if len(terminal) > maxListedTerminalFlights {
+			sort.Slice(terminal, func(i, j int) bool {
+				if terminal[i].LastUpdate.Equal(terminal[j].LastUpdate) {
+					return terminal[i].ID > terminal[j].ID
+				}
+				return terminal[i].LastUpdate.After(terminal[j].LastUpdate)
+			})
+			terminal = terminal[:maxListedTerminalFlights]
+		}
+		shown := make([]FlightStatus, 0, len(active)+len(terminal))
+		shown = append(shown, active...)
+		shown = append(shown, terminal...)
+		sort.Slice(shown, func(i, j int) bool { return shown[i].ID < shown[j].ID })
+
+		lines := make([]string, 0, len(shown))
+		for _, f := range shown {
 			line := fmt.Sprintf("%s (%s", f.ID, f.Bee)
 			if f.Role != "" {
 				line += "/" + f.Role
@@ -367,7 +479,7 @@ func (h *FlightHandler) Act(ctx context.Context, c Call) Receipt {
 			Call:    c,
 			Outcome: "ran",
 			Said:    strings.Join(lines, "\n"),
-			Facts:   map[string]any{"count": len(list), "flights": list},
+			Facts:   map[string]any{"count": len(shown), "total": len(list), "flights": shown},
 			Settled: "receipt",
 			At:      now,
 		}
@@ -453,7 +565,16 @@ func (h *FlightHandler) Plug(sp *spine.Spine) error {
 
 func stringArg(args map[string]any, keys ...string) string {
 	for _, k := range keys {
-		if v, ok := args[k]; ok && v != nil {
+		v, ok := args[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				return s
+			}
+		default:
 			if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" {
 				return s
 			}

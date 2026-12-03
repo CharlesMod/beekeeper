@@ -11,6 +11,7 @@ import (
 	"github.com/CharlesMod/bees/anatomy/spine/contracts"
 	"io"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -32,7 +33,7 @@ import (
 // taken in the order it came beside the typed lines. Its reflexes have
 // already had their chance on the spine as the body said it. The run ends
 // once standard input and every body that hears have ended.
-func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, card *spine.Card, dir string, mem *mb.Memory, first string, in io.Reader, hq *hearing, look func() []string) (int, error) {
+func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, card *spine.Card, dir string, mem *mb.Memory, first string, in io.Reader, hq *hearing, look func() []string, onIdle func(), setOnDreamed func(func())) (int, error) {
 	// Typed words are said through her spine first, as the reading her
 	// card's arcs listen on (or typed.words, when she has none), so her
 	// reflexes have their chance; only what no arc answers goes to her mind.
@@ -321,10 +322,40 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		Instant:       instantTable,
 		Mem:           mem,
 	})
+	if setOnDreamed != nil {
+		setOnDreamed(turnGate.InvalidatePortraits)
+	}
+	const maxTrackedEntityPortraits = 64
 	lastWho := ""
 	speakerGrade := "keeper"
 	speakerKnown := true
-	lastPresenceCtx := ""
+	lastKeeperPortrait := ""
+	lastEntityPortraits := map[string]string{}
+	var entityPortraitOrder []string
+	staleAhead := false
+	tellEntityPortrait := func(name, portrait string) bool {
+		if portrait == "" {
+			return false
+		}
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			return false
+		}
+		if prev, ok := lastEntityPortraits[key]; ok && prev == portrait {
+			return false
+		}
+		if _, existed := lastEntityPortraits[key]; !existed {
+			if len(lastEntityPortraits) >= maxTrackedEntityPortraits && len(entityPortraitOrder) > 0 {
+				evict := entityPortraitOrder[0]
+				entityPortraitOrder = entityPortraitOrder[1:]
+				delete(lastEntityPortraits, evict)
+			}
+			entityPortraitOrder = append(entityPortraitOrder, key)
+		}
+		lastEntityPortraits[key] = portrait
+		cv.Tell("[beeKeeper: portrait " + name + "]\n" + portrait)
+		return true
+	}
 	noteWho := func(who, grade, room, words string, at time.Time) {
 		who = strings.TrimSpace(who)
 		if who == "" {
@@ -344,11 +375,17 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			for _, it := range items {
 				lines = append(lines, fmt.Sprintf("- [%s] %s", it.Kind, it.Text))
 			}
-			if ep := mem.BuildPortrait(who); len(ep.Lines) > 0 {
-				lines = append(lines, mb.FormatPortrait(ep))
-			}
+			told := false
 			if len(lines) > 0 {
 				cv.Tell(fmt.Sprintf("[beeKeeper: who %s]\n%s", who, strings.Join(lines, "\n")))
+				told = true
+			}
+			if !strings.EqualFold(who, mb.SourceKeeper) {
+				if ep := mem.BuildPortrait(who); len(ep.Lines) > 0 {
+					if tellEntityPortrait(who, mb.FormatPortrait(ep)) {
+						told = true
+					}
+				}
 			}
 			fmt.Printf("WHO   identified %s (%d recalled)\n", who, len(items))
 			if fired := turnGate.FireEvent(mb.IntentionEvent{
@@ -362,6 +399,12 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 					fl = append(fl, fmt.Sprintf("- [intention %s] %s", f.Intention.ID, f.Intention.Text))
 				}
 				cv.Tell("[beeKeeper: intentions]\n" + strings.Join(fl, "\n"))
+				told = true
+			}
+			if told {
+				if _, on := cv.Aheading(); on {
+					staleAhead = true
+				}
 			}
 		}
 		if strings.TrimSpace(words) != "" {
@@ -411,9 +454,40 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			}
 			return nil
 		}
-		if pt.MindContext != "" && pt.MindContext != lastPresenceCtx {
-			lastPresenceCtx = pt.MindContext
-			cv.Tell(pt.MindContext)
+		toldCtx := staleAhead
+		staleAhead = false
+		if pt.KeeperPortrait != "" && pt.KeeperPortrait != lastKeeperPortrait {
+			lastKeeperPortrait = pt.KeeperPortrait
+			cv.Tell("[beeKeeper: portrait]\n" + pt.KeeperPortrait)
+			toldCtx = true
+		}
+		if len(pt.EntityPortraits) > 0 {
+			names := make([]string, 0, len(pt.EntityPortraits))
+			for k := range pt.EntityPortraits {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if tellEntityPortrait(name, pt.EntityPortraits[name]) {
+					toldCtx = true
+				}
+			}
+		}
+		if pt.HybridRecall.Found && len(pt.HybridRecall.Hits) > 0 {
+			var lines []string
+			for _, h := range pt.HybridRecall.Hits {
+				lines = append(lines, fmt.Sprintf("- [%s %s, source: %s] %s", h.Kind, h.ID, h.Source, h.Text))
+			}
+			cv.Tell("[beeKeeper: recall]\n" + strings.Join(lines, "\n"))
+			toldCtx = true
+		}
+		if len(pt.FiredIntentions) > 0 {
+			var lines []string
+			for _, f := range pt.FiredIntentions {
+				lines = append(lines, fmt.Sprintf("- [intention %s, triggered by %s] %s", f.Intention.ID, f.Event.Name, f.Intention.Text))
+			}
+			cv.Tell("[beeKeeper: intentions]\n" + strings.Join(lines, "\n"))
+			toldCtx = true
 		}
 		// What her senses show now: the board's picture, laid when it has
 		// changed since her last turn (her window keeps what was laid).
@@ -424,8 +498,17 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 			} else {
 				cv.Tell("[beeKeeper] What your eyes and ears tell you now, read just now from the house (answer from these when asked about it):\n- " + pic)
 			}
+			toldCtx = true
 			for _, l := range strings.Split(pic, "\n- ") {
 				fmt.Printf("      SEES  %s\n", nonEmptyLine(l, "nothing"))
+			}
+		}
+		// If speculative Ahead ran before new turn context (portraits, recall,
+		// intentions, or SEES) was queued, drop the stale Ahead so context is
+		// included on this turn rather than lagging by one turn.
+		if voice && toldCtx {
+			if _, on := cv.Aheading(); on {
+				cv.Drop()
 			}
 		}
 		windowOnce = true // -window: the window of each turn's first call
@@ -559,6 +642,7 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		return err
 	}
 	typed := func(words string) error {
+		hq.notifySpeech()
 		fmt.Printf("\nHEARD %s: %s\n", m.speaker, words)
 		return turn(words, answeredByArc(words), "typed:keeper", false, turnMeta{
 			grade: "keeper",
@@ -606,6 +690,12 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				continue // -ahead=false: her answer waits for the final words
 			}
 			if r.Name != heard {
+				if turnGate.Gate().IsClosed() {
+					continue
+				}
+				if tv, _ := r.Says["tv_cadence"].(bool); tv {
+					continue
+				}
 				// The person's words so far. Each partial begins her answer
 				// ahead, or begins it again when the words have grown (cheap:
 				// the old call cancelled, the slot's cache kept). Where the
@@ -671,6 +761,9 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		if lines == nil && !open {
 			break // standard input and every body that hears have ended
 		}
+		if onIdle != nil {
+			onIdle()
+		}
 		select {
 		case w, ok := <-lines:
 			if !ok {
@@ -717,10 +810,28 @@ func (h *hearing) poke() {
 	}
 }
 
-func (h *hearing) push(r contracts.Reading) {
+func (h *hearing) setOnPush(fn func()) {
+	h.mu.Lock()
+	h.onPush = fn
+	h.mu.Unlock()
+}
+
+func (h *hearing) notifySpeech() {
+	h.mu.Lock()
+	cb := h.onPush
+	h.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func (h *hearing) push(r contracts.Reading, speech bool) {
 	h.mu.Lock()
 	h.heard = append(h.heard, r)
-	cb := h.onPush
+	var cb func()
+	if speech {
+		cb = h.onPush
+	}
 	h.mu.Unlock()
 	if cb != nil {
 		cb()
