@@ -325,7 +325,10 @@ func (h hands) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 	return r
 }
 
-var windowOnce bool
+var (
+	windowOnce       bool
+	lastWindowSystem string
+)
 
 // traced is the engine, telling what was asked and what was proposed.
 type traced struct {
@@ -367,10 +370,20 @@ func (e traced) Chat(ctx context.Context, q engine.Request, onDelta func(string)
 	for _, l := range told {
 		fmt.Printf("      told: %s\n", clip(strings.TrimPrefix(l, "[beeKeeper] "), 300))
 	}
-	if e.window && windowOnce {
-		windowOnce = false
+	if e.window {
+		sys := ""
 		for _, m := range q.Messages {
-			fmt.Printf("      ---- %s ----\n%s\n", m.Role, indent(m.Content))
+			if m.Role == "system" {
+				sys = m.Content
+				break
+			}
+		}
+		if windowOnce || (sys != "" && sys != lastWindowSystem) {
+			windowOnce = false
+			lastWindowSystem = sys
+			for _, m := range q.Messages {
+				fmt.Printf("      ---- %s ----\n%s\n", m.Role, indent(m.Content))
+			}
 		}
 	}
 	rep, err := e.Engine.Chat(ctx, q, onDelta)

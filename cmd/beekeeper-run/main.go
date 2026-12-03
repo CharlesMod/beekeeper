@@ -98,7 +98,7 @@ type conf struct {
 	Start string `json:"start,omitempty"`
 	// Cast is a folder of character cards a body writes, <safe name>.json
 	// each: an item about one of them has that card's voice laid after the
-	// kit. Default <state>/cast, when that folder exists.
+	// kit. Default <state>/cast (read lazily as cards are written).
 	Cast string `json:"cast,omitempty"`
 	// Serve keeps her up for as long as her bodies are (a game's session):
 	// nothing owed that can move is no end, only a wait for the next event.
@@ -132,7 +132,7 @@ func main() {
 	fs.StringVar(&c.Adapter, "adapter", "", "which adapter's world to give centralComplex; default the first with one")
 	fs.StringVar(&c.State, "state", "", "the flight's folder: all she keeps is under it (default ~/.local/share/beekeeper/bees/<bee>)")
 	fs.StringVar(&c.State, "dir", "", "the same as -state")
-	fs.StringVar(&c.Cast, "cast", "", "a folder of character cards (<name>.json) laid after the kit for an item about that character; default <state>/cast when it exists")
+	fs.StringVar(&c.Cast, "cast", "", "a folder of character cards (<name>.json) laid after the kit for an item about that character; default <state>/cast")
 	fs.StringVar(&c.Grant, "grant", "", "the grant's file (leash's grant, or {acts, reach}): what she may do, kept to as well as her card")
 	fs.StringVar(&c.Way, "way", "", "tend's socket: dialled, tend is plugged in on it, and a call it sends goes through her gate")
 	fs.Var(&bodies, "body", "a body to start, as a command line speaking the spine's wire (may be given again)")
@@ -181,6 +181,7 @@ func main() {
 			pick("bee", &c.Bee, f.Bee)
 			pick("role", &c.Role, f.Role)
 			pick("adapter", &c.Adapter, f.Adapter)
+			pick("cast", &c.Cast, f.Cast)
 			pick("grant", &c.Grant, f.Grant)
 			pick("way", &c.Way, f.Way)
 			pick("bridge", &c.Bridge, f.Bridge)
@@ -388,9 +389,7 @@ func run(c conf) (code int, err error) {
 		c.State = filepath.Join(home, ".local/share/beekeeper/bees", bee.Name)
 	}
 	if c.Cast == "" {
-		if fi, err := os.Stat(filepath.Join(c.State, "cast")); err == nil && fi.IsDir() {
-			c.Cast = filepath.Join(c.State, "cast")
-		}
+		c.Cast = filepath.Join(c.State, "cast")
 	}
 	if err := os.MkdirAll(c.State, 0o700); err != nil {
 		return Fell, err
@@ -520,7 +519,7 @@ func run(c conf) (code int, err error) {
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir, cmd.Stderr = dir, os.Stderr
 		cmd.Env = append(bodyEnv(), env...)
-		cmd.Env = append(cmd.Env, "BEE_ROLE="+role.Name, "BEE_STATE="+c.State)
+		cmd.Env = append(cmd.Env, "BEE_ROLE="+role.Name, "BEE_STATE="+c.State, "BEE_CAST="+c.Cast)
 		if c.Bridge != "" {
 			kv := c.Bridge
 			if !strings.Contains(kv, "=") {
@@ -830,7 +829,11 @@ func run(c conf) (code int, err error) {
 	// Two slots when the engine can give them: her steward keeps slot 0 and
 	// her reader and warden slot 1, so neither lays over the other's
 	// cached window; with one, all of hers share it.
-	prof := engine.Profile{Name: bee.Name, Slots: 2, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}
+	clientName := bee.Name
+	if len(bee.Roles) > 1 && role.Name != "" {
+		clientName = bee.Name + "/" + role.Name
+	}
+	prof := engine.Profile{Name: clientName, Slots: 2, MinSlots: 1, CtxMax: 32768, CtxFloor: 8192}
 	if c.Model != "" {
 		prof.Prefer, prof.CanUse = []string{c.Model}, []string{c.Model}
 	}

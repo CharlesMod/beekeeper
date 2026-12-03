@@ -29,7 +29,7 @@ var notFileName = regexp.MustCompile(`[^a-z0-9]+`)
 func castFile(name string) string {
 	s := strings.Trim(notFileName.ReplaceAllString(strings.ToLower(name), "_"), "_")
 	if s == "" {
-		return "colonist"
+		return "colonist.json"
 	}
 	return s + ".json"
 }

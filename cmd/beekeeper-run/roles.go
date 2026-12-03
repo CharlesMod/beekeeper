@@ -64,7 +64,7 @@ func flyRoles(c conf, spec string, fs *flag.FlagSet) int {
 	var pass []string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "roles", "role", "state", "dir":
+		case "roles", "role", "state", "dir", "standin":
 			return
 		case "body":
 			for _, b := range c.Bodies {
@@ -102,8 +102,8 @@ func flyRoles(c conf, spec string, fs *flag.FlagSet) int {
 			codes[i] = Fell
 			continue
 		}
-		if c.State != "" {
-			if b, err := os.ReadFile(filepath.Join(c.State, "run.json")); err == nil {
+		if state != "" {
+			if b, err := os.ReadFile(filepath.Join(state, "run.json")); err == nil {
 				os.WriteFile(filepath.Join(dir, "run.json"), b, 0o600)
 			}
 		}
@@ -122,10 +122,12 @@ func flyRoles(c conf, spec string, fs *flag.FlagSet) int {
 		args := append([]string{"-role=" + role, "-state=" + dir}, pass...)
 		if c.Standin != "" {
 			// a role's own script, X.<role>.json beside X.json, when there is one
+			script := c.Standin
 			own := strings.TrimSuffix(c.Standin, ".json") + "." + role + ".json"
 			if _, err := os.Stat(own); err == nil {
-				args = append(args, "-standin="+own)
+				script = own
 			}
+			args = append(args, "-standin="+script)
 		}
 		cmd := exec.Command(exe, args...)
 		cmd.Stdout, cmd.Stderr = pw, pw
