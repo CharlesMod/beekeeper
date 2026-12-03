@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
+	"github.com/CharlesMod/bees/anatomy/presence"
 
 	"github.com/CharlesMod/beekeeper/keeper"
 )
@@ -294,19 +295,125 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 		return Fell, fmt.Errorf("her thread: %w", err)
 	}
 	defer cv.Close()
+
+	// Presence turn gate: address gating, deterministic follow-up threading,
+	// zero-model instant verbs, verbatim keeper self-facts, portraits, hybrid
+	// recall, and event-triggered intentions.
+	scene, err := presence.OpenScene(filepath.Join(dir, "scene.jsonl"))
+	if err != nil {
+		scene = presence.NewMemoryScene()
+	} else {
+		defer scene.Close()
+	}
+	assistantName := strings.SplitN(cv.Name, "/", 2)[0]
+	if cv.Card != nil && strings.TrimSpace(cv.Card.Name) != "" {
+		assistantName = cv.Card.Name
+	}
+	instantTable := presence.NewInstantTable(presence.InstantDeps{
+		Timers: presence.NewMemoryTimerStore(nil),
+		Lists:  presence.NewMemoryListStore(),
+	})
+	turnGate := keeper.NewTurnGate(keeper.TurnGateConfig{
+		AssistantName: assistantName,
+		Wake:          cv.Wake,
+		Gate:          presence.NewAddressGate(),
+		Scene:         scene,
+		Instant:       instantTable,
+		Mem:           mem,
+	})
+	lastWho := ""
+	speakerGrade := "keeper"
+	speakerKnown := true
+	lastPresenceCtx := ""
+	noteWho := func(who, grade, room, words string, at time.Time) {
+		who = strings.TrimSpace(who)
+		if who == "" {
+			return
+		}
+		m.speaker = who
+		if grade != "" {
+			speakerGrade = grade
+		} else if !strings.EqualFold(who, "keeper") {
+			speakerGrade = "known"
+		}
+		speakerKnown = !strings.EqualFold(speakerGrade, "unknown")
+		if who != lastWho {
+			lastWho = who
+			items := mem.RecallWho(who)
+			var lines []string
+			for _, it := range items {
+				lines = append(lines, fmt.Sprintf("- [%s] %s", it.Kind, it.Text))
+			}
+			if ep := mem.BuildPortrait(who); len(ep.Lines) > 0 {
+				lines = append(lines, mb.FormatPortrait(ep))
+			}
+			if len(lines) > 0 {
+				cv.Tell(fmt.Sprintf("[beeKeeper: who %s]\n%s", who, strings.Join(lines, "\n")))
+			}
+			fmt.Printf("WHO   identified %s (%d recalled)\n", who, len(items))
+			if fired := turnGate.FireEvent(mb.IntentionEvent{
+				Name:    "seen.who",
+				At:      at,
+				Summary: who,
+				Fields:  map[string]string{"who": who, "room": room},
+			}); len(fired) > 0 {
+				var fl []string
+				for _, f := range fired {
+					fl = append(fl, fmt.Sprintf("- [intention %s] %s", f.Intention.ID, f.Intention.Text))
+				}
+				cv.Tell("[beeKeeper: intentions]\n" + strings.Join(fl, "\n"))
+			}
+		}
+		if strings.TrimSpace(words) != "" {
+			_, _ = mem.RecordAbout(mb.ByPerson, "words", words, []string{who})
+		}
+	}
+
 	seen := "" // the picture last laid
 	// turn is one turn: the words, whether an arc has answered them, and the
 	// door her reply names: typed:keeper for typed words; none for words a
 	// body heard, as her reply is her own words to whoever is in the room
 	// (a door that is not the owner's would hold every reply for his
 	// fingerprint). What she does on the world for them still meets her gate.
-	turn := func(words string, answered bool, asked string, voice bool) error {
+	turn := func(words string, answered bool, asked string, voice bool, meta turnMeta) error {
 		if answered {
 			cv.Drop() // a reflex answered: nothing begun ahead is said
 			// A reflex answered; her mind is not asked. The words are still
 			// the person's, kept as such.
 			mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
 			return nil
+		}
+		// Run strict AIcore presence gate before invoking the mind.
+		pt := turnGate.HandleTurn(ctx, keeper.TurnInput{
+			Words:     words,
+			Speaker:   m.speaker,
+			Grade:     meta.grade,
+			Known:     meta.known,
+			Wake:      meta.wake,
+			Room:      meta.room,
+			TVCadence: meta.tvCadence,
+			At:        time.Now(),
+		})
+		if pt.Silent {
+			cv.Drop()
+			fmt.Printf("GATE  silent (%s: %s)\n", pt.Address.Addressed, pt.Address.Reason)
+			return nil
+		}
+		if pt.Handled {
+			cv.Drop()
+			_, _ = mem.RecordAbout(mb.ByPerson, "words", words, []string{m.speaker})
+			if pt.Reply != "" {
+				speakWith("", pt.Reply, asked, true, nil)
+				_, _ = mem.Record(mb.ByMind, "said", pt.Reply)
+			}
+			for _, f := range pt.FiredIntentions {
+				cv.Tell(fmt.Sprintf("[beeKeeper: intentions] %s", f.Intention.Text))
+			}
+			return nil
+		}
+		if pt.MindContext != "" && pt.MindContext != lastPresenceCtx {
+			lastPresenceCtx = pt.MindContext
+			cv.Tell(pt.MindContext)
 		}
 		// What her senses show now: the board's picture, laid when it has
 		// changed since her last turn (her window keeps what was laid).
@@ -453,7 +560,11 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	}
 	typed := func(words string) error {
 		fmt.Printf("\nHEARD %s: %s\n", m.speaker, words)
-		return turn(words, answeredByArc(words), "typed:keeper", false)
+		return turn(words, answeredByArc(words), "typed:keeper", false, turnMeta{
+			grade: "keeper",
+			known: true,
+			wake:  true,
+		})
 	}
 	if first != "" {
 		if err := typed(first); err != nil {
@@ -474,6 +585,14 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 	for ctx.Err() == nil {
 		got, open := hq.take()
 		for _, r := range got {
+			if r.Name == "seen.who" || r.Name == "heard.who" || r.Name == "heard.voice" {
+				who := readingString(r, "who", "person", "name")
+				if who == "" {
+					who = r.Key
+				}
+				noteWho(who, readingString(r, "grade"), readingString(r, "room"), readingString(r, "words"), r.At)
+				continue
+			}
 			if p, ok := r.Says["sound_s"].(float64); ok {
 				micMu.Lock()
 				micAt, micPos = r.At, p
@@ -538,8 +657,11 @@ func converse(ctx context.Context, cv *keeper.Conversation, sp *spine.Spine, car
 				fmt.Printf("\nHEARING %s so far: %s (%s, by %s): her answer %s in %s\n", m.speaker, words, r.Name, r.Known.By, how, time.Since(t).Round(time.Microsecond))
 				continue
 			}
+			if who := readingString(r, "who", "person"); who != "" {
+				noteWho(who, readingString(r, "grade"), readingString(r, "room"), "", r.At)
+			}
 			fmt.Printf("\nHEARD %s: %s (%s, by %s)\n", m.speaker, words, r.Name, r.Known.By)
-			if err := turn(words, answeredOnSpine(r), "", true); err != nil {
+			if err := turn(words, answeredOnSpine(r), "", true, readingTurnMeta(r, speakerGrade, speakerKnown)); err != nil {
 				return Fell, err
 			}
 		}
@@ -579,10 +701,11 @@ var aheadOn = true
 // her persona arc's name a body says (pushed by its line's tap), and how many
 // bodies that hear still have their stream open. wake is poked on each.
 type hearing struct {
-	mu    sync.Mutex
-	heard []contracts.Reading
-	open  int
-	wake  chan struct{}
+	mu     sync.Mutex
+	heard  []contracts.Reading
+	open   int
+	wake   chan struct{}
+	onPush func()
 }
 
 func newHearing() *hearing { return &hearing{wake: make(chan struct{}, 1)} }
@@ -597,8 +720,52 @@ func (h *hearing) poke() {
 func (h *hearing) push(r contracts.Reading) {
 	h.mu.Lock()
 	h.heard = append(h.heard, r)
+	cb := h.onPush
 	h.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	h.poke()
+}
+
+type turnMeta struct {
+	grade     string
+	known     bool
+	wake      bool
+	room      string
+	tvCadence bool
+}
+
+func readingString(r contracts.Reading, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := r.Says[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func readingTurnMeta(r contracts.Reading, defaultGrade string, defaultKnown bool) turnMeta {
+	meta := turnMeta{
+		grade: defaultGrade,
+		known: defaultKnown,
+		wake:  true,
+		room:  readingString(r, "room"),
+	}
+	if g := readingString(r, "grade"); g != "" {
+		meta.grade = g
+		meta.known = !strings.EqualFold(g, "unknown")
+	}
+	if tv, ok := r.Says["tv_cadence"].(bool); ok {
+		meta.tvCadence = tv
+		if tv {
+			meta.wake = false
+		}
+	}
+	if w, ok := r.Says["wake"].(bool); ok {
+		meta.wake = w
+	}
+	return meta
 }
 
 // opened counts a body that hears in (1) or out (-1).

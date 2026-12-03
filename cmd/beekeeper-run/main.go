@@ -564,7 +564,9 @@ func run(c conf) (code int, err error) {
 				qmu.Lock()
 				tapped = append(tapped, *m.Reading)
 				qmu.Unlock()
-				if talking && (m.Reading.Name == heardName || (m.Reading.Name == partialName || m.Reading.Name == likelyName) && partialName != heardName) {
+				if talking && (m.Reading.Name == heardName ||
+					(m.Reading.Name == partialName || m.Reading.Name == likelyName) && partialName != heardName ||
+					m.Reading.Name == "seen.who" || m.Reading.Name == "heard.who" || m.Reading.Name == "heard.voice") {
 					hq.push(*m.Reading)
 				}
 				nudge()
@@ -855,6 +857,19 @@ func run(c conf) (code int, err error) {
 	// --- what happens when the world speaks ---
 	seenMoved := map[string]bool{}
 	verdictSeq := 0
+	stallSeq := 0
+	var dreamOne *keeper.One
+	var dreamMu sync.Mutex
+	var dreamCancel context.CancelFunc
+	cancelDream := func() {
+		dreamMu.Lock()
+		c := dreamCancel
+		dreamMu.Unlock()
+		if c != nil {
+			c()
+		}
+	}
+	hq.onPush = cancelDream
 	status := statuses(store)
 	wakes := 0
 	mine := "" // her one task, the order her flight ends with
@@ -912,6 +927,7 @@ func run(c conf) (code int, err error) {
 		tapped, own, outside = nil, nil, nil
 		qmu.Unlock()
 		var names []string
+		sawNewDay := false
 		for _, r := range ours {
 			if _, err := sp.Say(ctx, r); err != nil {
 				fmt.Printf("      the spine refused a reading %s: %v\n", thingOf(r), err)
@@ -920,6 +936,9 @@ func run(c conf) (code int, err error) {
 			said = append(said, r)
 		}
 		for _, r := range said {
+			if r.Name == "event.new_day" {
+				sawNewDay = true
+			}
 			if err := store.Read(r); err != nil {
 				fmt.Printf("      the store did not take %s: %v\n", thingOf(r), err)
 			}
@@ -987,8 +1006,42 @@ func run(c conf) (code int, err error) {
 				fmt.Printf("MEMORY case %s kept: on %s, did %s: %s by %s\n", id, v.Objective, clip(v.Did, 80), v.Result, v.Check)
 			}
 		}
+		// A stall goes to memory as a lesson; hidden checks are refused by LearnStall.
+		for _, s := range store.Stalls(stallSeq) {
+			stallSeq = s.Seq
+			id, err := mem.LearnStall(s, "")
+			if err != nil {
+				if !s.Hidden {
+					fmt.Printf("MEMORY stall lesson not kept (%s): %v\n", s.Objective, err)
+				}
+			} else {
+				fmt.Printf("MEMORY lesson %s kept from stall on %s: %s\n", id, s.Objective, clip(s.Why, 100))
+			}
+		}
 		for _, ev := range sp.Events() {
 			route(ev)
+		}
+		// On a new-day boundary, run the Dreamer pass if memory has unread events,
+		// yielding cleanly if the keeper starts speaking.
+		if sawNewDay && mem != nil && mem.DreamOwed() && dreamOne != nil {
+			dctx, dcancel := context.WithCancel(ctx)
+			dreamMu.Lock()
+			dreamCancel = dcancel
+			dreamMu.Unlock()
+			res, err := keeper.RunDreamPass(dctx, mem, keeper.DreamOneAsk(dreamOne))
+			dreamMu.Lock()
+			dreamCancel = nil
+			dreamMu.Unlock()
+			dcancel()
+			switch {
+			case err != nil:
+				fmt.Printf("MEMORY dreamer pass failed: %v\n", err)
+			case res.Yielded:
+				fmt.Println("MEMORY dreamer pass yielded on keeper interruption; nothing half-written")
+			case res.Ran:
+				fmt.Printf("MEMORY dreamer pass folded %d events: %d admitted, %d let go, day line #%d\n",
+					res.Report.Read, len(res.Report.Admitted), len(res.Report.LetGo), res.Report.Day)
+			}
 		}
 	}
 
@@ -1131,6 +1184,7 @@ func run(c conf) (code int, err error) {
 		judgeNames = append(judgeNames, j.name)
 	}
 	judgeOne := &keeper.One{Mind: mind, Slot: oneSlot, Settings: set}
+	dreamOne = judgeOne
 	judgedOnce := map[string]bool{}
 	// Her role's kit, read once: the files her card names, laid first in her window.
 	kitText, err := keeper.LoadKit(bee.Dir, kitPaths(role))
