@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/CharlesMod/beekeeper/engine"
 )
@@ -119,7 +120,7 @@ func (s *Steward) setup() {
 				{Name: "check", Kind: "text", Says: s.checkSays("the name of a check on the world's list"), Valid: s.checkNames},
 				{Name: "params", Kind: "text", Says: "the check's params as name=value, comma separated, such as: path=/a/b.txt, text=the words"},
 				{Name: "kind", Kind: "text", Says: "objective or idle"},
-				{Name: "leans", Kind: "text", Says: "the world's values it leans on, comma separated (they order the agenda)"},
+				{Name: "leans", Kind: "text", Says: "the world's values it leans on, each one a listed value, separated by commas or spaces (they order the agenda)"},
 				{Name: "last", Kind: "bool", Says: "only on an item that asks for an order's objectives: false while parts of the order remain to propose; true, or left out, on its last part"}}},
 		Act{Name: "review", Own: true, Says: "Answer a review of the whole board: the current objectives to keep and to drop, by id, and new objectives to add, each judged by the store as a proposal. Or say no change.",
 			Params: []Param{{Name: "keep", Kind: "text", Says: "ids to keep, comma separated"},
@@ -144,7 +145,7 @@ func (s *Steward) setup() {
 			s.acts[i] = a
 			continue
 		}
-		j := Param{Name: "judge", Kind: "text", Says: "in place of a check, only where no check can tell: one of her judges, " + strings.Join(s.Judges, ", ") + "; leave it out when you name a check"}
+		j := Param{Name: "judge", Kind: "text", Says: "in place of a check, only where no check can tell: one of her judges, " + QuoteList(s.Judges) + "; leave it out when you name a check"}
 		if a.Name == "propose" {
 			a.Params = append(append(append([]Param{}, a.Params[:2]...), j), a.Params[2:]...)
 		} else {
@@ -422,8 +423,8 @@ func (s *Steward) checkLines(r *Refusal, props ...Proposal) *Refusal {
 				got = append(got, k)
 			}
 			sort.Strings(got)
-			x.Why += fmt.Sprintf("; check %s wants params %s, and params gave %s: missing %s", c.Name, strings.Join(c.Params, ", "), strings.Join(got, ", "), strings.Join(missing, ", "))
-			x.Lifts = "give params as name=value for each of: " + strings.Join(c.Params, ", ")
+			x.Why += fmt.Sprintf("; check %s wants params %s, and params gave %s: missing %s", c.Name, QuoteList(c.Params), QuoteList(got), QuoteList(missing))
+			x.Lifts = "give params as name=value for each of: " + QuoteList(c.Params)
 			break
 		}
 	}
@@ -460,8 +461,15 @@ func (s *Steward) settledBy(p Proposal) *Refusal {
 	case p.Check != "" && p.Judge != "":
 		return &Refusal{Rule: "settled", Why: "a goal names a check or a judge, not both", Lifts: "drop one of the two", Count: 1}
 	case p.Check == "" && p.Judge == "":
-		r := &Refusal{Rule: "settled", Why: "a goal names how it is settled: a check from the world's list, or a judge", Lifts: "name a check, or a judge where only looking or reading can tell", Count: 1, Valid: s.Judges}
-		return r
+		why := "a goal names how it is settled: a check from the world's list, or a judge"
+		if names := s.checkNames(); len(names) > 0 {
+			why += ". The checks are " + QuoteList(names)
+		}
+		lifts := "name a check from the world's list in check"
+		if len(s.Judges) > 0 {
+			lifts += ", or a judge in judge (" + QuoteList(s.Judges) + ") where only looking or reading can tell"
+		}
+		return &Refusal{Rule: "settled", Why: why, Lifts: lifts, Count: 1, Valid: s.Judges}
 	case p.Judge != "" && !slices.Contains(s.Judges, p.Judge):
 		return &Refusal{Rule: "settled", Why: p.Judge + " is not one of her judges", Lifts: "name one of hers", Count: 1, Valid: s.Judges}
 	}
@@ -673,7 +681,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		return t, false, false
 	case "propose":
 		pr := Proposal{Kind: str(p.Args["kind"], "objective"), Says: str(p.Args["says"], ""), Check: s.checkName(str(p.Args["check"], "")),
-			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: ids(str(p.Args["leans"], "")), Judge: str(p.Args["judge"], "")}
+			Args: kv(str(p.Args["params"], "")), Order: orderOf(it), Leans: idsOf(p.Args["leans"]), Judge: str(p.Args["judge"], "")}
 		// Unsaid is the last part (a mind that never says it ends the ask as
 		// before); false is what she says on purpose while parts remain.
 		last := p.Args["last"] != false && str(p.Args["last"], "") != "false"
@@ -698,7 +706,7 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 		rv.NoChange, _ = p.Args["no_change"].(bool)
 		adds, _ := p.Args["add"].([]map[string]any)
 		for _, a := range adds {
-			add := Proposal{Kind: "objective", Says: str(a["says"], ""), Check: s.checkName(str(a["check"], "")), Args: kv(str(a["params"], "")), Leans: ids(str(a["leans"], "")), Judge: str(a["judge"], "")}
+			add := Proposal{Kind: "objective", Says: str(a["says"], ""), Check: s.checkName(str(a["check"], "")), Args: kv(str(a["params"], "")), Leans: idsOf(a["leans"]), Judge: str(a["judge"], "")}
 			s.strayJudge(&add)
 			if r := s.settledBy(add); r != nil {
 				return refuse("review", r)
@@ -808,6 +816,41 @@ func (s *Steward) shelfKeep(name, text string) string {
 }
 
 func orderOf(it Item) string { return it.Order }
+
+// idsOf reads a list of ids a mind may give as a JSON array or as text
+// separated by commas or spaces; each item stands alone.
+func idsOf(v any) []string {
+	switch x := v.(type) {
+	case []any:
+		var out []string
+		for _, e := range x {
+			out = append(out, idsOf(e)...)
+		}
+		return out
+	case []string:
+		var out []string
+		for _, e := range x {
+			out = append(out, idsOf(e)...)
+		}
+		return out
+	case string:
+		// A list sent to a text param arrives written as JSON text.
+		if t := strings.TrimSpace(x); strings.HasPrefix(t, "[") {
+			var l []any
+			if json.Unmarshal([]byte(t), &l) == nil {
+				return idsOf(l)
+			}
+		}
+		var out []string
+		for _, f := range strings.FieldsFunc(x, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+			if f = strings.Trim(f, `"'`); f != "" {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	return nil
+}
 
 func ids(s string) []string {
 	var out []string

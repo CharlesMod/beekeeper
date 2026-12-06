@@ -1,6 +1,10 @@
 package keeper
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
 
 // Step is what loop control decides about one proposed act.
 type Step int
@@ -87,13 +91,32 @@ func ordinal(n int) string {
 	return fmt.Sprintf("%dth", n)
 }
 
+// QuoteList says a list of values plainly for a mind: each quoted, never a
+// raw Go slice. One value is "a"; two are "a" or "b"; more are one of "a",
+// "b" or "c".
+func QuoteList(v []string) string {
+	q := make([]string, len(v))
+	for i, x := range v {
+		q[i] = strconv.Quote(x)
+	}
+	switch len(q) {
+	case 0:
+		return ""
+	case 1:
+		return q[0]
+	case 2:
+		return q[0] + " or " + q[1]
+	}
+	return "one of " + strings.Join(q[:len(q)-1], ", ") + " or " + q[len(q)-1]
+}
+
 // RefusalText renders a refusal as the harness's own words: the real rule,
 // what lifts it, what is valid, what is owed, and how many times this very
 // call has met it.
 func RefusalText(what string, r *Refusal) string {
 	s := fmt.Sprintf("[beeKeeper] refused: %s. Rule %q: %s. It lifts when you %s.", what, r.Rule, r.Why, r.Lifts)
 	if len(r.Valid) > 0 {
-		s += fmt.Sprintf(" Valid: %v.", r.Valid)
+		s += " Valid: " + QuoteList(r.Valid) + "."
 	}
 	if len(r.Owed) > 0 {
 		s += " Still owed:"
