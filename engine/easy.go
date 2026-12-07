@@ -21,9 +21,11 @@ import (
 // llama-server, whose served n_ctx is then the share). It speaks the
 // engine's attach, its proxy's chat route, and its refusals.
 type Easy struct {
-	Base   string // e.g. http://127.0.0.1:47480
-	Token  string // a bearer token, for a non-loopback engine
-	Client *http.Client
+	Base     string // e.g. http://127.0.0.1:47535 or http://127.0.0.1:47610/minds/bees
+	Token    string // a bearer token, for a non-loopback engine
+	Model    string // optional OpenAI model/mind id (for generic /v1 endpoints such as Hive gateway)
+	Priority string // optional X-Easy-Priority value (e.g. "keeper", "interactive", "worker", "background")
+	Client   *http.Client
 
 	mu      sync.Mutex
 	share   Share
@@ -86,6 +88,9 @@ func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Re
 	}
 	if e.Token != "" {
 		r.Header.Set("Authorization", "Bearer "+e.Token)
+	}
+	if e.Priority != "" {
+		r.Header.Set("X-Easy-Priority", e.Priority)
 	}
 	return r, nil
 }
@@ -193,6 +198,9 @@ func (e *Easy) props(ctx context.Context) (Share, error) {
 		return Share{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return e.fromOpenAIModel(ctx)
+	}
 	var p struct {
 		NCtx int `json:"n_ctx"`
 		Gen  struct {
@@ -201,13 +209,92 @@ func (e *Easy) props(ctx context.Context) (Share, error) {
 		Model string `json:"model_path"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
-		return Share{}, fmt.Errorf("no attach route and no /props: %w", err)
+		return e.fromOpenAIModel(ctx)
 	}
 	n := p.Gen.NCtx
 	if n == 0 {
 		n = p.NCtx
 	}
 	s := Share{Slots: 1, Context: n, Model: p.Model, Usable: true, Why: "a plain model server: its served n_ctx"}
+	e.setShare(s)
+	return s, nil
+}
+
+// fromOpenAIModel reads context_length and slots from an OpenAI-compatible
+// /v1/models/{id} or /v1/models endpoint (such as the Hive LLM gateway).
+func (e *Easy) fromOpenAIModel(ctx context.Context) (Share, error) {
+	root, mind := e.Base, e.Model
+	if i := strings.Index(root, "/minds/"); i >= 0 {
+		if mind == "" {
+			mind = strings.Trim(root[i+len("/minds/"):], "/")
+		}
+		root = root[:i]
+	}
+	root = strings.TrimSuffix(strings.TrimRight(root, "/"), "/v1")
+	get := func(path string) (*http.Response, error) {
+		r, err := http.NewRequestWithContext(ctx, "GET", root+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if e.Token != "" {
+			r.Header.Set("Authorization", "Bearer "+e.Token)
+		}
+		return e.Client.Do(r)
+	}
+	type modelRow struct {
+		ID            string `json:"id"`
+		ContextLength int    `json:"context_length"`
+		Meta          struct {
+			Slots int    `json:"slots"`
+			Phase string `json:"phase"`
+			Wakes bool   `json:"wakes"`
+		} `json:"meta"`
+	}
+	var row modelRow
+	if mind != "" {
+		resp, err := get("/v1/models/" + url.PathEscape(mind))
+		if err != nil {
+			return Share{}, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&row) == nil && row.ID != "" {
+			slots := max(1, row.Meta.Slots)
+			ctxLen := row.ContextLength
+			if ctxLen <= 0 {
+				ctxLen = 32768
+			}
+			s := Share{Slots: slots, Context: ctxLen, Model: row.ID, Usable: true, Why: "OpenAI /v1/models/" + row.ID}
+			e.setShare(s)
+			return s, nil
+		}
+	}
+	resp, err := get("/v1/models")
+	if err != nil {
+		return Share{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Share{}, fmt.Errorf("no attach route, no /props, and /v1/models answered %d", resp.StatusCode)
+	}
+	var list struct {
+		Data []modelRow `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil || len(list.Data) == 0 {
+		return Share{}, fmt.Errorf("no models served at %s/v1/models", root)
+	}
+	row = list.Data[0]
+	for _, m := range list.Data {
+		if m.ID == mind || (mind == "" && m.Meta.Phase == "ready") {
+			row = m
+			break
+		}
+	}
+	slots := max(1, row.Meta.Slots)
+	ctxLen := row.ContextLength
+	if ctxLen <= 0 {
+		ctxLen = 32768
+	}
+	s := Share{Slots: slots, Context: ctxLen, Model: row.ID, Usable: true, Why: "OpenAI /v1/models"}
 	e.setShare(s)
 	return s, nil
 }
@@ -273,6 +360,9 @@ func refusal(resp *http.Response) error {
 func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply, error) {
 	body := map[string]any{"messages": q.Messages, "stream": true, "cache_prompt": true, "id_slot": q.Slot,
 		"stream_options": map[string]any{"include_usage": true}}
+	if e.Model != "" {
+		body["model"] = e.Model
+	}
 	if len(q.Tools) > 0 {
 		body["tools"] = q.Tools
 	}
