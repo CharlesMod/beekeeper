@@ -27,18 +27,18 @@ Bred, not built: each of these traces to a failure seen in an earlier harness.
 | Folder | What it is |
 |---|---|
 | `engine/` | A call on a mind: the chat shape, the share it is given, "the mind is away", and a client of easyEngine (attach, streamed chat on a held slot, the look route for pictures, the event stream that says when the mind is back). It also speaks to a plain llama-server. |
-| `keeper/` | The library: the window in three bands, the acts offered and the reading of an answer, loop control, clipping, the steward, the conversation and its thread with compaction in layers, the one-question role (`One`), a cast of characters made at run time, and planning an answer while the person is still talking (`Ahead`). It declares the small interfaces it needs of the other pieces (`keeper/ports.go`). |
+| `keeper/` | The library: the window in three bands, the acts offered and the reading of an answer, loop control, clipping, the steward, the conversation and its thread with compaction in layers, the branching session store (`SessionStore`, `tree.jsonl`, `/fork`, `/rewind`, `/undo` checkpoints), pure-stdlib `UnifiedDiff`, the unified interactive tool-calling `Harness`, the one-question role (`One`), a cast of characters made at run time, and planning an answer while the person is still talking (`Ahead`). It declares the small interfaces it needs of the other pieces (`keeper/ports.go`). |
 | `wire/` | The join to the bees: the spine's gate as the keeper's hands, centralComplex's store as its agenda, mushroomBody as its memory, ganglia's hands and a body's declared acts as its offered acts, the warden's second answer. |
 | `cmd/beekeeper-run` | One bee from her folder, on events, until she lands, is blocked, or rests: the runner HiveOS's `tend` starts for every flight. `-roles a,b` or `-roles all` flies each role of a caste as its own flight at once (a game's steward, narrator and cast). |
 | `cmd/beekeeper-chat` | A terminal chat with a bee. |
 | `cmd/beekeeper-http` | An HTTP door that speaks the common chat-completions shape, streamed, with a loopback route for the owner's answer to a held act. |
 | `cmd/beekeeper-discord`, `doors/discord` | A Discord door. |
 | `standin/engine/` | A scripted stand-in for easyEngine, so everything can be shown with no card and no model. |
-| `examples/` | Runnable proofs whose output a person can read: `steward`, `conversation`, `one`, `cast`, `claims`, `stewardkit`, `contact` (first contact with a real engine), `stand-in-phone`, `discord`. |
+| `examples/` | Runnable proofs whose output a person can read: `steward`, `conversation`, `harness`, `one`, `cast`, `claims`, `stewardkit`, `contact` (first contact with a real engine), `stand-in-phone`, `discord`. |
 
 ## Building it
 
-beeKeeper is one piece of HiveOS. Its library builds alone; the runner, the doors and the examples need the `bees` repository (private) beside it. `go.mod` reaches it by a local `replace` (`/home/cmod/bees`); elsewhere, a `go.work` beside the checkouts does the same:
+beeKeeper is one piece of HiveOS. Its library (`engine/`, `keeper/`) builds with the standard library alone; `go.mod` pins `bees` to a real Git revision so `GOWORK=off go build ./...` works cleanly on any machine. For local cross-repo development, use a local `go.work` beside the checkouts:
 
 ```
 go 1.24
