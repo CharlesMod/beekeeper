@@ -1,0 +1,603 @@
+// beekeeper-bench is a headless CLI driver for beeKeeper's unified keeper.Harness,
+// faithfully mirroring hive/code's baseline toolset (read_file, edit_file,
+// write_file, grep, find_files, run_shell, run_check) for head-to-head harness
+// benchmarking and iteration.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/CharlesMod/beekeeper/engine"
+	"github.com/CharlesMod/beekeeper/keeper"
+)
+
+func main() {
+	var (
+		baseURL    = flag.String("base-url", "http://127.0.0.1:47535", "OpenAI/Hive gateway base URL (without /v1)")
+		model      = flag.String("model", "qwen4", "model/mind id")
+		workdir    = flag.String("workdir", ".", "workspace directory")
+		promptFlag = flag.String("prompt", "", "prompt text")
+		promptFile = flag.String("prompt-file", "", "file containing prompt text")
+		sessionDir = flag.String("session-dir", "", "session dir (defaults to temp dir)")
+		maxSteps   = flag.Int("max-steps", 40, "max tool steps per turn")
+		timeoutSec = flag.Int("timeout", 240, "overall wall timeout seconds")
+		ctxLen     = flag.Int("ctx", 262144, "context length")
+	)
+	flag.Parse()
+
+	prompt := *promptFlag
+	if *promptFile != "" {
+		b, err := os.ReadFile(*promptFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "read prompt-file:", err)
+			os.Exit(2)
+		}
+		prompt = string(b)
+	}
+	if strings.TrimSpace(prompt) == "" {
+		fmt.Fprintln(os.Stderr, "beekeeper-bench: -prompt or -prompt-file required")
+		os.Exit(2)
+	}
+
+	absWork, err := filepath.Abs(*workdir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "workdir:", err)
+		os.Exit(2)
+	}
+
+	sdir := *sessionDir
+	if sdir == "" {
+		sdir, err = os.MkdirTemp("", "beekeeper-bench-sess-*")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mkdtemp:", err)
+			os.Exit(2)
+		}
+		defer os.RemoveAll(sdir)
+	}
+
+	store, err := keeper.OpenSessionStore(sdir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "open session:", err)
+		os.Exit(2)
+	}
+
+	base := strings.TrimRight(*baseURL, "/")
+	base = strings.TrimSuffix(base, "/v1")
+	eng := engine.NewEasy(base, "")
+	eng.Model = *model
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
+	defer cancel()
+
+	// Probe /v1/models best-effort for context length.
+	activeCtx := *ctxLen
+	if sh, err := eng.Attach(ctx, engine.Profile{}); err == nil && sh.Context > 0 {
+		activeCtx = sh.Context
+	}
+
+	runner := &toolRunner{root: absWork, store: store}
+	band1 := buildBand1(absWork)
+
+	h := keeper.NewHarness(keeper.HarnessConfig{
+		Store:    store,
+		Band1:    band1,
+		Tools:    toolDefs(),
+		Label:    "beeKeeper",
+		MaxSteps: *maxSteps,
+		Engine: func() (engine.Engine, string, int) {
+			return eng, *model, activeCtx
+		},
+		ExecTool: runner.execTool,
+		OnEvent: func(ev keeper.Event) {
+			switch ev.Kind {
+			case "tool_call":
+				fmt.Fprintf(os.Stderr, "[tool] %s %s\n", ev.Tool, ev.Args)
+			case "tool_result":
+				fmt.Fprintf(os.Stderr, "[res ] %s: %s\n", ev.Tool, ev.Text)
+			case "warning", "fact":
+				fmt.Fprintf(os.Stderr, "[%s] %s\n", ev.Kind, ev.Text)
+			case "numbers":
+				if ev.Numbers != nil {
+					fmt.Fprintf(os.Stderr, "[nums] prompt=%d cached=%d gen=%d took=%s\n",
+						ev.Numbers.PromptTokens, ev.Numbers.CachedTokens, ev.Numbers.GenTokens, ev.Numbers.Took.Round(time.Millisecond))
+				}
+			}
+		},
+	})
+
+	ans, err := h.Turn(ctx, prompt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "turn error: %v\n", err)
+		if ans != "" {
+			fmt.Println(ans)
+		}
+		os.Exit(1)
+	}
+	fmt.Println(ans)
+}
+
+func buildBand1(root string) string {
+	return strings.TrimSpace(`You are beeKeeper, a surgical local coding agent running inside HiveOS.
+
+Rules:
+- Read files before editing; make minimal, exact changes with edit_file or write_file.
+- Verify every requirement and edge case with run_check or run_shell before finishing, not just the visible smoke tests.
+- Keep answers concise, direct, and grounded in observed tool output.
+
+` + repoMap(root))
+}
+
+func repoMap(root string) string {
+	var files []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == ".git" || name == "__pycache__" || name == "node_modules" || name == ".pytest_cache" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err == nil {
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	sort.Strings(files)
+	if len(files) > 80 {
+		files = append(files[:80], fmt.Sprintf("... (%d more files)", len(files)-80))
+	}
+	return "Workspace: " + root + "\nFiles:\n- " + strings.Join(files, "\n- ")
+}
+
+func makeTool(name, desc string, props map[string]any, required []string) engine.Tool {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	b, _ := json.Marshal(schema)
+	var t engine.Tool
+	t.Type = "function"
+	t.Function.Name = name
+	t.Function.Description = desc
+	t.Function.Parameters = b
+	return t
+}
+
+func toolDefs() []engine.Tool {
+	return []engine.Tool{
+		makeTool("read_file",
+			"Read lines of a workspace file with line numbers. Use start_line and end_line for large files.",
+			map[string]any{
+				"path":       map[string]any{"type": "string", "description": "Workspace-relative file path"},
+				"start_line": map[string]any{"type": "integer", "description": "1-based first line (default 1)"},
+				"end_line":   map[string]any{"type": "integer", "description": "1-based last line inclusive (default start_line+249)"},
+			}, []string{"path"}),
+		makeTool("edit_file",
+			"Replace an exact target snippet in an existing file. Records an undo checkpoint and returns a unified diff.",
+			map[string]any{
+				"path":        map[string]any{"type": "string", "description": "Workspace-relative file path"},
+				"target":      map[string]any{"type": "string", "description": "Exact existing text to replace (include surrounding lines if not unique)"},
+				"replacement": map[string]any{"type": "string", "description": "Complete replacement text"},
+			}, []string{"path", "target", "replacement"}),
+		makeTool("write_file",
+			"Create a new file or overwrite an existing file inside the workspace. Records an undo checkpoint.",
+			map[string]any{
+				"path":    map[string]any{"type": "string", "description": "Workspace-relative file path"},
+				"content": map[string]any{"type": "string", "description": "Full file contents"},
+			}, []string{"path", "content"}),
+		makeTool("grep",
+			"Search files in the workspace by regular expression, returning file:line:text matches.",
+			map[string]any{
+				"pattern": map[string]any{"type": "string", "description": "Regular expression pattern"},
+				"path":    map[string]any{"type": "string", "description": "Optional subdirectory or file to search"},
+				"glob":    map[string]any{"type": "string", "description": "Optional filename glob filter (e.g. *.go)"},
+			}, []string{"pattern"}),
+		makeTool("find_files",
+			"Find workspace files matching a filename glob or substring.",
+			map[string]any{
+				"pattern": map[string]any{"type": "string", "description": "Optional glob or substring (e.g. *.go or route)"},
+				"dir":     map[string]any{"type": "string", "description": "Optional workspace-relative subdirectory"},
+			}, nil),
+		makeTool("run_shell",
+			"Run a shell command inside the workspace.",
+			map[string]any{
+				"command": map[string]any{"type": "string", "description": "Shell command to execute in workspace root"},
+			}, []string{"command"}),
+		makeTool("run_check",
+			"Run the repository verification/test command and record its verified exit code.",
+			map[string]any{
+				"command": map[string]any{"type": "string", "description": "Optional verification command"},
+			}, nil),
+	}
+}
+
+type toolRunner struct {
+	root  string
+	store *keeper.SessionStore
+}
+
+func (r *toolRunner) resolve(p string) (string, string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", "", fmt.Errorf("empty path")
+	}
+	var abs string
+	if filepath.IsAbs(p) {
+		abs = filepath.Clean(p)
+	} else {
+		abs = filepath.Clean(filepath.Join(r.root, p))
+	}
+	rel, err := filepath.Rel(r.root, abs)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", "", fmt.Errorf("path %q escapes workspace", p)
+	}
+	return abs, filepath.ToSlash(rel), nil
+}
+
+func (r *toolRunner) execTool(ctx context.Context, name, rawArgs string, readOnly bool) keeper.ToolResult {
+	args := map[string]any{}
+	if strings.TrimSpace(rawArgs) != "" {
+		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+			return keeper.ToolResult{Output: "error: invalid JSON arguments: " + err.Error()}
+		}
+	}
+	switch name {
+	case "read_file":
+		return r.readFile(args)
+	case "edit_file":
+		return r.editFile(args)
+	case "write_file":
+		return r.writeFile(args)
+	case "grep":
+		return r.grep(args)
+	case "find_files":
+		return r.findFiles(args)
+	case "run_shell":
+		return r.runShell(ctx, args, false)
+	case "run_check":
+		return r.runShell(ctx, args, true)
+	default:
+		return keeper.ToolResult{Output: fmt.Sprintf("error: unknown tool %q", name)}
+	}
+}
+
+func strArg(m map[string]any, k string) string {
+	v, ok := m[k]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func intArg(m map[string]any, k string, def int) int {
+	v, ok := m[k]
+	if !ok || v == nil {
+		return def
+	}
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	default:
+		return def
+	}
+}
+
+func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
+	abs, rel, err := r.resolve(strArg(args, "path"))
+	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+	}
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error()}
+	}
+	if bytes.IndexByte(raw[:min(len(raw), 1024)], 0) >= 0 {
+		return keeper.ToolResult{Output: fmt.Sprintf("%s: binary file (%d bytes)", rel, len(raw))}
+	}
+	text := string(raw)
+	lines := keeper.SplitLines(text)
+
+	_, hasStart := args["start_line"]
+	_, hasEnd := args["end_line"]
+	// Large-file symbol map (BEEKEEPER_SYMBOLMAP): when reading a large code file
+	// without an explicit range, return its line-numbered symbol map + head preview
+	// so the model jumps directly to the relevant handlers.
+	if !hasStart && !hasEnd && (len(lines) > 300 || len(raw) > 12000) {
+		if syms := keeper.ExtractSymbols(rel, text); len(syms) > 0 {
+			return keeper.ToolResult{Output: keeper.FormatSymbolMap(rel, text, 50)}
+		}
+	}
+
+	start := intArg(args, "start_line", 1)
+	if start < 1 {
+		start = 1
+	}
+	end := intArg(args, "end_line", start+249)
+	if end < start {
+		end = start
+	}
+	if end-start > 399 {
+		end = start + 399
+	}
+	if start > len(lines) {
+		return keeper.ToolResult{Output: fmt.Sprintf("%s: %d lines total (requested start_line %d)", rel, len(lines), start)}
+	}
+	if end > len(lines) {
+		end = len(lines)
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "%s (lines %d-%d of %d):\n", rel, start, end, len(lines))
+	const maxBytes = 32 << 10
+	for i := start; i <= end; i++ {
+		line := fmt.Sprintf("%5d | %s\n", i, lines[i-1])
+		if out.Len()+len(line) > maxBytes {
+			fmt.Fprintf(&out, "... (truncated at 32 KiB; call read_file with start_line=%d to continue)\n", i)
+			break
+		}
+		out.WriteString(line)
+	}
+	if end < len(lines) {
+		fmt.Fprintf(&out, "... (%d more lines; call read_file with start_line=%d to continue)\n", len(lines)-end, end+1)
+	}
+	return keeper.ToolResult{Output: out.String()}
+}
+
+func (r *toolRunner) editFile(args map[string]any) keeper.ToolResult {
+	p := strArg(args, "path")
+	target := strArg(args, "target")
+	repl := strArg(args, "replacement")
+	abs, rel, err := r.resolve(p)
+	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+	}
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error()}
+	}
+	oldText := string(raw)
+	outcome, err := keeper.ApplyEdit(oldText, target, repl, rel)
+	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error()}
+	}
+	if _, err := r.store.SaveCheckpoint(abs, rel); err != nil {
+		return keeper.ToolResult{Output: "error saving undo checkpoint: " + err.Error()}
+	}
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(abs); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := os.WriteFile(abs, []byte(outcome.NewText), mode); err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error()}
+	}
+	diff := keeper.UnifiedDiff(rel, oldText, outcome.NewText, 3)
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "edited %s (checkpoint saved)", rel)
+	if outcome.Note != "" {
+		msg.WriteByte(' ')
+		msg.WriteString(outcome.Note)
+	}
+	if synErr := keeper.CheckSyntax(abs, []byte(outcome.NewText)); synErr != "" {
+		fmt.Fprintf(&msg, "\n[SYNTAX ERROR in %s: %s — fix immediately]", rel, synErr)
+	}
+	msg.WriteByte('\n')
+	msg.WriteString(clipText(diff, 8<<10))
+	return keeper.ToolResult{
+		Output: msg.String(),
+		Diff:   diff,
+	}
+}
+
+func (r *toolRunner) writeFile(args map[string]any) keeper.ToolResult {
+	p := strArg(args, "path")
+	content := strArg(args, "content")
+	abs, rel, err := r.resolve(p)
+	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+	}
+	oldBytes, _ := os.ReadFile(abs)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error()}
+	}
+	if _, err := r.store.SaveCheckpoint(abs, rel); err != nil {
+		return keeper.ToolResult{Output: "error saving undo checkpoint: " + err.Error()}
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error()}
+	}
+	diff := keeper.UnifiedDiff(rel, string(oldBytes), content, 3)
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "wrote %s (%d bytes)", rel, len(content))
+	if synErr := keeper.CheckSyntax(abs, []byte(content)); synErr != "" {
+		fmt.Fprintf(&msg, "\n[SYNTAX ERROR in %s: %s — fix immediately]", rel, synErr)
+	}
+	msg.WriteByte('\n')
+	msg.WriteString(clipText(diff, 6<<10))
+	return keeper.ToolResult{
+		Output: msg.String(),
+		Diff:   diff,
+	}
+}
+
+func (r *toolRunner) grep(args map[string]any) keeper.ToolResult {
+	pat := strArg(args, "pattern")
+	if pat == "" {
+		return keeper.ToolResult{Output: "error: pattern required"}
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return keeper.ToolResult{Output: "error: invalid regex: " + err.Error()}
+	}
+	searchRoot := r.root
+	if sub := strArg(args, "path"); sub != "" {
+		abs, _, err := r.resolve(sub)
+		if err != nil {
+			return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+		}
+		searchRoot = abs
+	}
+	glob := strArg(args, "glob")
+	var matches []string
+	const maxMatches = 120
+	_ = filepath.WalkDir(searchRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || len(matches) >= maxMatches {
+			return nil
+		}
+		if d.IsDir() {
+			n := d.Name()
+			if n == ".git" || n == "__pycache__" || n == "node_modules" || n == ".pytest_cache" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if glob != "" {
+			if ok, _ := filepath.Match(glob, d.Name()); !ok {
+				return nil
+			}
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
+		rel, _ := filepath.Rel(r.root, p)
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		ln := 0
+		for sc.Scan() {
+			ln++
+			line := sc.Text()
+			if re.MatchString(line) {
+				matches = append(matches, fmt.Sprintf("%s:%d:%s", filepath.ToSlash(rel), ln, clipText(line, 240)))
+				if len(matches) >= maxMatches {
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if len(matches) == 0 {
+		return keeper.ToolResult{Output: "no matches"}
+	}
+	return keeper.ToolResult{Output: strings.Join(matches, "\n")}
+}
+
+func (r *toolRunner) findFiles(args map[string]any) keeper.ToolResult {
+	pat := strArg(args, "pattern")
+	searchRoot := r.root
+	if sub := strArg(args, "dir"); sub != "" {
+		abs, _, err := r.resolve(sub)
+		if err != nil {
+			return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+		}
+		searchRoot = abs
+	}
+	var out []string
+	_ = filepath.WalkDir(searchRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			n := d.Name()
+			if n == ".git" || n == "__pycache__" || n == "node_modules" || n == ".pytest_cache" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(r.root, p)
+		rel = filepath.ToSlash(rel)
+		if pat == "" {
+			out = append(out, rel)
+			return nil
+		}
+		ok, _ := filepath.Match(pat, d.Name())
+		if ok || strings.Contains(strings.ToLower(rel), strings.ToLower(pat)) {
+			out = append(out, rel)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	if len(out) == 0 {
+		return keeper.ToolResult{Output: "no files matched"}
+	}
+	if len(out) > 200 {
+		out = append(out[:200], fmt.Sprintf("... (%d more)", len(out)-200))
+	}
+	return keeper.ToolResult{Output: strings.Join(out, "\n")}
+}
+
+func (r *toolRunner) runShell(ctx context.Context, args map[string]any, isCheck bool) keeper.ToolResult {
+	cmdStr := strArg(args, "command")
+	if cmdStr == "" && isCheck {
+		if _, err := os.Stat(filepath.Join(r.root, "go.mod")); err == nil {
+			cmdStr = "go test ./..."
+		} else {
+			cmdStr = "pytest -q"
+		}
+	}
+	if cmdStr == "" {
+		return keeper.ToolResult{Output: "error: command required"}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "bash", "-c", cmdStr)
+	cmd.Dir = r.root
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = 1
+			buf.WriteString("\nerror: " + err.Error())
+		}
+	}
+	out := keeper.ClipOutputHeadTail(buf.String(), 16<<10)
+	res := keeper.ToolResult{
+		Output: fmt.Sprintf("exit_code=%d\n%s", exitCode, out),
+	}
+	if isCheck || strings.Contains(cmdStr, "pytest") || strings.Contains(cmdStr, "unittest") ||
+		strings.Contains(cmdStr, "go test") || strings.Contains(cmdStr, "make check") {
+		res.Check = &keeper.CheckReceipt{
+			Command:  cmdStr,
+			ExitCode: exitCode,
+			Passed:   exitCode == 0,
+			Output:   out,
+			At:       time.Now(),
+		}
+	}
+	return res
+}
+
+func clipText(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes] + fmt.Sprintf("\n... (truncated %d bytes)", len(s)-maxBytes)
+}
