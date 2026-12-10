@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -381,5 +382,131 @@ func TestSessionListAndResumeMeta(t *testing.T) {
 	br, _ := reopened.Branch()
 	if br != "exp" || reopened.Meta().Frame != "poe" {
 		t.Fatalf("resume failed: branch=%q meta=%+v", br, reopened.Meta())
+	}
+}
+
+type strictJSONEng struct {
+	calls int
+}
+
+func (s *strictJSONEng) Share() engine.Share { return engine.Share{Slots: 1, Context: 32768, Usable: true} }
+func (s *strictJSONEng) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return s.Share(), nil
+}
+func (s *strictJSONEng) Chat(_ context.Context, q engine.Request, _ func(string)) (engine.Reply, error) {
+	// Simulate llama.cpp's strict Jinja parser: fail with HTTP 500 if any historical
+	// assistant tool_call carries malformed JSON arguments!
+	for _, m := range q.Messages {
+		for _, tc := range m.ToolCalls {
+			if !json.Valid([]byte(tc.Function.Arguments)) {
+				return engine.Reply{}, errors.New("HTTP 500: Failed to parse tool call arguments as JSON")
+			}
+		}
+	}
+	s.calls++
+	if s.calls == 1 {
+		return engine.Reply{
+			Finish:    "length",
+			ToolCalls: []engine.ToolCall{mkCall("c1", "write_file", `{"path":"big.py","content":"unterminated`)},
+		}, nil
+	}
+	return engine.Reply{Content: "Split into small chunks cleanly."}, nil
+}
+
+func TestStreamedTruncatedToolCallDoesNotPoisonStore(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &strictJSONEng{}
+	execCalls := 0
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("write_file")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		ExecTool: func(context.Context, string, string, bool) ToolResult {
+			execCalls++
+			return ToolResult{}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "create big test file")
+	if err != nil {
+		t.Fatalf("expected clean recovery without poisoning store, got err=%v", err)
+	}
+	if execCalls != 0 {
+		t.Fatalf("malformed tool call must not execute, got execCalls=%d", execCalls)
+	}
+	if !strings.Contains(ans, "Split into small chunks") || eng.calls != 2 {
+		t.Fatalf("unexpected recovery: calls=%d ans=%q", eng.calls, ans)
+	}
+	for _, m := range store.Messages() {
+		for _, tc := range m.ToolCalls {
+			if !json.Valid([]byte(tc.Function.Arguments)) {
+				t.Fatalf("poisoned invalid JSON found in SessionStore: %q", tc.Function.Arguments)
+			}
+		}
+	}
+}
+
+func TestCheckWriteGuardAndReadDedup(t *testing.T) {
+	dir := t.TempDir()
+	bigPath := filepath.Join(dir, "big.py")
+	bigBody := strings.Repeat("x = 1 # padding line to exceed byte and line guard threshold\n", 90)
+	if err := os.WriteFile(bigPath, []byte(bigBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWriteGuard(bigPath, "big.py", false); err == nil {
+		t.Fatal("expected CheckWriteGuard to refuse whole-file overwrite of large existing file")
+	}
+	if err := CheckWriteGuard(bigPath, "big.py", true); err != nil {
+		t.Fatalf("expected append=true to bypass overwrite guard, got: %v", err)
+	}
+	if err := CheckWriteGuard(filepath.Join(dir, "new.py"), "new.py", false); err != nil {
+		t.Fatalf("expected new file creation to pass, got: %v", err)
+	}
+
+	// Verify pure-read dedup avoids re-executing identical read_file with no intervening edits.
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEng{replies: []engine.Reply{
+		{ToolCalls: []engine.ToolCall{mkCall("1", "read_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("2", "read_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("3", "edit_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("4", "read_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("5", "run_check", `{}`)}},
+		{Content: "Done."},
+	}}
+	readExecs := 0
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("read_file"), mkTool("edit_file"), mkTool("run_check")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		ExecTool: func(_ context.Context, name, _ string, _ bool) ToolResult {
+			switch name {
+			case "read_file":
+				readExecs++
+				return ToolResult{Output: "file body"}
+			case "edit_file":
+				return ToolResult{Output: "edited", Diff: "-a\n+b\n"}
+			case "run_check":
+				return ToolResult{Output: "ok", Check: &CheckReceipt{Command: "pytest", Passed: true, At: time.Now()}}
+			}
+			return ToolResult{}
+		},
+	})
+	if _, err := h.Turn(context.Background(), "fix a.py"); err != nil {
+		t.Fatal(err)
+	}
+	// Call 1 executes, call 2 is deduplicated (0 exec), edit resets dedup, call 4 executes -> total 2!
+	if readExecs != 2 {
+		t.Fatalf("expected exactly 2 read_file executions (2nd deduplicated, 4th ran after edit), got %d", readExecs)
 	}
 }

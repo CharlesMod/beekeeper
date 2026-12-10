@@ -6,11 +6,38 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+// MaxWholeFileOverwriteLines and MaxWholeFileOverwriteBytes bound the size of an
+// existing file that write_file may overwrite wholesale without append=true.
+// Larger existing files must be edited surgically via edit_file.
+const (
+	MaxWholeFileOverwriteLines = 80
+	MaxWholeFileOverwriteBytes = 2500
+)
+
+// CheckWriteGuard enforces BeeKeeper's mechanical anti-clobber rule: existing
+// non-trivial files must be modified with edit_file (or write_file append=true)
+// rather than rewritten wholesale from scratch.
+func CheckWriteGuard(absPath, relPath string, appendMode bool) error {
+	if appendMode {
+		return nil
+	}
+	raw, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil // new file or unreadable -> allow creation
+	}
+	lines := bytes.Count(raw, []byte("\n")) + 1
+	if lines > MaxWholeFileOverwriteLines && len(raw) > MaxWholeFileOverwriteBytes {
+		return fmt.Errorf("refusing whole-file overwrite of existing file %s (%d lines, %d bytes); use edit_file for targeted changes or write_file with append=true", relPath, lines, len(raw))
+	}
+	return nil
+}
 
 var linePrefixRe = regexp.MustCompile(`(?m)^[ \t]*\d+[ \t]*\|[ \t]?`)
 

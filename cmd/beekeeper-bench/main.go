@@ -200,10 +200,11 @@ func toolDefs() []engine.Tool {
 				"replacement": map[string]any{"type": "string", "description": "Complete replacement text"},
 			}, []string{"path", "target", "replacement"}),
 		makeTool("write_file",
-			"Create a new file or overwrite an existing file inside the workspace. Records an undo checkpoint.",
+			"Create a new file, overwrite a short file, or append chunks (append=true) inside the workspace. Keep each chunk <= 4000 bytes; use edit_file for large existing files.",
 			map[string]any{
 				"path":    map[string]any{"type": "string", "description": "Workspace-relative file path"},
-				"content": map[string]any{"type": "string", "description": "Full file contents"},
+				"content": map[string]any{"type": "string", "description": "File contents (or chunk to append when append=true)"},
+				"append":  map[string]any{"type": "boolean", "description": "Append content to end of file instead of overwriting"},
 			}, []string{"path", "content"}),
 		makeTool("grep",
 			"Search files in the workspace by regular expression, returning file:line:text matches.",
@@ -411,11 +412,24 @@ func (r *toolRunner) editFile(args map[string]any) keeper.ToolResult {
 	}
 }
 
+func boolArg(m map[string]any, k string) bool {
+	v, ok := m[k]
+	if !ok || v == nil {
+		return false
+	}
+	b, ok := v.(bool)
+	return ok && b
+}
+
 func (r *toolRunner) writeFile(args map[string]any) keeper.ToolResult {
 	p := strArg(args, "path")
 	content := strArg(args, "content")
+	appendMode := boolArg(args, "append")
 	abs, rel, err := r.resolve(p)
 	if err != nil {
+		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+	}
+	if err := keeper.CheckWriteGuard(abs, rel, appendMode); err != nil {
 		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
 	}
 	oldBytes, _ := os.ReadFile(abs)
@@ -425,13 +439,21 @@ func (r *toolRunner) writeFile(args map[string]any) keeper.ToolResult {
 	if _, err := r.store.SaveCheckpoint(abs, rel); err != nil {
 		return keeper.ToolResult{Output: "error saving undo checkpoint: " + err.Error()}
 	}
-	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+	newContent := content
+	if appendMode {
+		newContent = string(oldBytes) + content
+	}
+	if err := os.WriteFile(abs, []byte(newContent), 0o644); err != nil {
 		return keeper.ToolResult{Output: "error: " + err.Error()}
 	}
-	diff := keeper.UnifiedDiff(rel, string(oldBytes), content, 3)
+	diff := keeper.UnifiedDiff(rel, string(oldBytes), newContent, 3)
 	var msg strings.Builder
-	fmt.Fprintf(&msg, "wrote %s (%d bytes)", rel, len(content))
-	if synErr := keeper.CheckSyntax(abs, []byte(content)); synErr != "" {
+	if appendMode {
+		fmt.Fprintf(&msg, "appended %d bytes to %s (total %d bytes)", len(content), rel, len(newContent))
+	} else {
+		fmt.Fprintf(&msg, "wrote %s (%d bytes)", rel, len(newContent))
+	}
+	if synErr := keeper.CheckSyntax(abs, []byte(newContent)); synErr != "" {
 		fmt.Fprintf(&msg, "\n[SYNTAX ERROR in %s: %s — fix immediately]", rel, synErr)
 	}
 	msg.WriteByte('\n')

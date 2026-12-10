@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -284,6 +285,36 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 		lastText = text
 
+		// Hard Mechanism: intercept streamed truncated/malformed tool-call JSON
+		// BEFORE appending to SessionStore. Persisting invalid JSON inside an
+		// assistant tool_call poisons every subsequent turn with HTTP 500 in
+		// llama.cpp's chat template parser.
+		if badTools := invalidToolCallNames(rep.ToolCalls); len(badTools) > 0 {
+			if toolJSONRetries < 3 && step+2 < h.cfg.MaxSteps {
+				toolJSONRetries++
+				reason := rep.Finish
+				if reason == "" {
+					reason = "truncated"
+				}
+				h.Emit(Event{Kind: "warning", Text: fmt.Sprintf("discarded invalid/truncated tool-call JSON (%s, finish=%s); retrying", strings.Join(badTools, ", "), reason)})
+				recovery := fmt.Sprintf("[%s: your %s call was truncated before its JSON finished (finish=%s) and was discarded so session history stays valid. Retry with smaller arguments.]", h.label, strings.Join(badTools, ", "), reason)
+				for _, bt := range badTools {
+					if bt == "write_file" || bt == "edit_file" {
+						recovery = fmt.Sprintf("[%s: your %s call was truncated before its JSON finished (finish=%s) and was discarded. Keep each write_file chunk <= 4000 bytes and use append=true for continuation chunks, or make smaller targeted edit_file calls.]", h.label, strings.Join(badTools, ", "), reason)
+						break
+					}
+				}
+				if _, aerr := h.cfg.Store.Append(TreeNode{
+					Role:    "user",
+					Content: recovery,
+				}); aerr != nil {
+					return lastText, aerr
+				}
+				continue
+			}
+			return lastText, fmt.Errorf("truncated/invalid tool-call JSON (%s) persisted after %d retries", strings.Join(badTools, ", "), toolJSONRetries)
+		}
+
 		if _, err := h.cfg.Store.Append(TreeNode{
 			Role:      "assistant",
 			Content:   text,
@@ -355,6 +386,26 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				res = ToolResult{
 					Output: fmt.Sprintf("loop guard: identical call %s returned the exact same output %d times; %s is withheld for the next turn — pick a different action.", tc.Function.Name, seenIdentical[sig]+1, tc.Function.Name),
 					Denied: true,
+				}
+			} else if isPureReadTool(tc.Function.Name) && seenIdentical[sig] >= 1 {
+				// Mechanical no-op deduplication: repeating an identical pure read/search
+				// call with no intervening edits/writes returns a compact 1-line stub
+				// immediately without re-executing or bloating context.
+				seenIdentical[sig]++
+				res = ToolResult{
+					Output: fmt.Sprintf("[identical to earlier %s result (%dx) — no edits since; omitted — inspect a different range/file or make an edit]", tc.Function.Name, seenIdentical[sig]),
+				}
+				recentSigs = append(recentSigs, sig+"#"+lastOutputHash[sig])
+				recentTools = append(recentTools, tc.Function.Name)
+				if len(recentSigs) >= 6 {
+					k := len(recentSigs)
+					if recentSigs[k-1] == recentSigs[k-3] && recentSigs[k-3] == recentSigs[k-5] &&
+						recentSigs[k-2] == recentSigs[k-4] && recentSigs[k-4] == recentSigs[k-6] &&
+						recentSigs[k-1] != recentSigs[k-2] {
+						withheldNext[recentTools[k-1]] = true
+						withheldNext[recentTools[k-2]] = true
+						h.Emit(Event{Kind: "fact", Text: "breaking period-2 tool alternation"})
+					}
 				}
 			} else {
 				res = h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, false)
@@ -476,9 +527,46 @@ func (h *Harness) buildWindow() []engine.Message {
 	msgs := make([]engine.Message, 0, 16)
 	msgs = append(msgs, engine.Message{Role: "system", Content: h.cfg.Band1})
 	if h.cfg.Store != nil {
-		msgs = append(msgs, h.cfg.Store.Messages()...)
+		for _, m := range h.cfg.Store.Messages() {
+			if len(m.ToolCalls) > 0 {
+				sanitized := make([]engine.ToolCall, len(m.ToolCalls))
+				copy(sanitized, m.ToolCalls)
+				for i := range sanitized {
+					a := strings.TrimSpace(sanitized[i].Function.Arguments)
+					if a == "" || !json.Valid([]byte(a)) {
+						sanitized[i].Function.Arguments = "{}"
+					}
+				}
+				m.ToolCalls = sanitized
+			}
+			msgs = append(msgs, m)
+		}
 	}
 	return msgs
+}
+
+func invalidToolCallNames(calls []engine.ToolCall) []string {
+	var bad []string
+	for _, tc := range calls {
+		a := strings.TrimSpace(tc.Function.Arguments)
+		if a != "" && !json.Valid([]byte(a)) {
+			name := tc.Function.Name
+			if name == "" {
+				name = "tool"
+			}
+			bad = append(bad, name)
+		}
+	}
+	return bad
+}
+
+func isPureReadTool(name string) bool {
+	switch name {
+	case "read_file", "grep", "find_files":
+		return true
+	default:
+		return false
+	}
 }
 
 func filterTools(tools []engine.Tool, withheld map[string]bool) []engine.Tool {
