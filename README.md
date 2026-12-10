@@ -33,6 +33,7 @@ Bred, not built: each of these traces to a failure seen in an earlier harness.
 | `cmd/beekeeper-chat` | A terminal chat with a bee. |
 | `cmd/beekeeper-http` | An HTTP door that speaks the common chat-completions shape, streamed, with a loopback route for the owner's answer to a held act. |
 | `cmd/beekeeper-discord`, `doors/discord` | A Discord door. |
+| `cmd/beekeeper-bench` | Headless CLI driver for benchmarking `keeper.Harness` against OpenAI/Hive gateways. |
 | `standin/engine/` | A scripted stand-in for easyEngine, so everything can be shown with no card and no model. |
 | `examples/` | Runnable proofs whose output a person can read: `steward`, `conversation`, `harness`, `one`, `cast`, `claims`, `stewardkit`, `contact` (first contact with a real engine), `stand-in-phone`, `discord`. |
 
@@ -85,6 +86,7 @@ Under HiveOS, `tend` starts it with `-role`, `-grant` and `-way`. It exits 0 whe
 
 ## Where it stands
 
+- **Benchmarked S-tier against rival local harnesses (2026-12).** Across 24 gold-validated coding tasks on local `qwen4` (14-task suite + 10-task unseen blind holdout), Go `keeper.Harness` ranked **#1 / S-tier** (`9/10` in `57.2s` avg, `0` timeouts on the blind holdout vs `mini-swe-agent` `9/10` in `109.4s`, `Pi` `8/10` in `89.7s`, `DSH` `7/10` in `75.0s`, and `Hermes` `4/5` in `171.5s` with `4/5` timeouts). Full tables, ablations, and live cross-frame GPU compaction numbers are in [`docs/BENCHMARKS-2026-12.md`](docs/BENCHMARKS-2026-12.md).
 - **Flown on a real model.** Gemma 4 26B A4B on Poe's engine: native tool calls, a required call obeyed, results read from the user message, and the stable prefix served from the cache. The writer, artist and queen land with no fingerprint asked.
 - **In the house.** Rocky's conversations, his planning while you talk (his answer begun on your words so far and confirmed or changed on your last ones), and the bees he sends run through it. The RimWorld game's steward, narrator and cast are built on it and flown offline; the live game is next.
 - **Owed and open** are listed, piece by piece, in [`docs/worklog.md`](docs/worklog.md).
