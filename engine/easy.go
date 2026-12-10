@@ -25,6 +25,8 @@ type Easy struct {
 	Token    string // a bearer token, for a non-loopback engine
 	Model    string // optional OpenAI model/mind id (for generic /v1 endpoints such as Hive gateway)
 	Priority string // optional X-Easy-Priority value (e.g. "keeper", "interactive", "worker", "background")
+	Frame    string // optional X-Hive-Frame pin (e.g. "sprinter", "poe", "epona"; empty or "fastest" lets arbiter choose)
+	Fallback string // optional X-Hive-Fallback role/mind for automatic failover when primary frame yields
 	Client   *http.Client
 
 	mu      sync.Mutex
@@ -91,6 +93,12 @@ func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Re
 	}
 	if e.Priority != "" {
 		r.Header.Set("X-Easy-Priority", e.Priority)
+	}
+	if f := strings.TrimSpace(e.Frame); f != "" && !strings.EqualFold(f, "fastest") {
+		r.Header.Set("X-Hive-Frame", f)
+	}
+	if fb := strings.TrimSpace(e.Fallback); fb != "" && !strings.EqualFold(fb, "none") {
+		r.Header.Set("X-Hive-Fallback", fb)
 	}
 	return r, nil
 }

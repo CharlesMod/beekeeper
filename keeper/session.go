@@ -45,8 +45,23 @@ type FileBackup struct {
 // absolute workspace path (refusing traversal outside the workspace root).
 type PathResolver func(relPath string) (absPath, cleanRel string, err error)
 
-// SessionStore persists a branching conversation tree (tree.jsonl) and
-// reversible per-edit file checkpoints (checkpoints/*.json) on disk.
+// SessionMeta holds resumable session metadata persisted alongside tree.jsonl
+// in meta.json so /sessions and /resume can list and restore past sessions.
+type SessionMeta struct {
+	Name              string    `json:"name"`
+	Dir               string    `json:"dir,omitempty"`
+	Title             string    `json:"title,omitempty"`
+	ActiveBranch      string    `json:"active_branch,omitempty"`
+	Model             string    `json:"model,omitempty"`
+	Frame             string    `json:"frame,omitempty"`
+	NodeCount         int       `json:"node_count"`
+	LastPromptPreview string    `json:"last_prompt_preview,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// SessionStore persists a branching conversation tree (tree.jsonl),
+// resumable metadata (meta.json), and reversible per-edit file checkpoints
+// (checkpoints/*.json) on disk.
 type SessionStore struct {
 	mu      sync.Mutex
 	dir     string
@@ -56,6 +71,7 @@ type SessionStore struct {
 	branch  string
 	seq     int
 	backups []FileBackup
+	meta    SessionMeta
 }
 
 // OpenSessionStore opens or creates a branching session store in dir.
@@ -68,10 +84,15 @@ func OpenSessionStore(dir string) (*SessionStore, error) {
 		nodes:  map[string]*TreeNode{},
 		heads:  map[string]string{"main": ""},
 		branch: "main",
+		meta: SessionMeta{
+			Name: filepath.Base(dir),
+			Dir:  dir,
+		},
 	}
 	if err := s.loadTree(); err != nil {
 		return nil, err
 	}
+	s.loadMeta()
 	if err := s.loadCheckpoints(); err != nil {
 		return nil, err
 	}
@@ -79,6 +100,132 @@ func OpenSessionStore(dir string) (*SessionStore, error) {
 }
 
 func (s *SessionStore) treePath() string { return filepath.Join(s.dir, "tree.jsonl") }
+func (s *SessionStore) metaPath() string { return filepath.Join(s.dir, "meta.json") }
+
+func (s *SessionStore) loadMeta() {
+	raw, err := os.ReadFile(s.metaPath())
+	if err != nil {
+		return
+	}
+	var m SessionMeta
+	if json.Unmarshal(raw, &m) == nil {
+		if m.Name == "" {
+			m.Name = filepath.Base(s.dir)
+		}
+		m.Dir = s.dir
+		s.meta = m
+		if m.ActiveBranch != "" {
+			if _, ok := s.heads[m.ActiveBranch]; ok {
+				s.branch = m.ActiveBranch
+			}
+		}
+	}
+}
+
+func (s *SessionStore) writeMetaLocked() {
+	s.meta.Name = filepath.Base(s.dir)
+	s.meta.Dir = s.dir
+	s.meta.ActiveBranch = s.branch
+	s.meta.NodeCount = len(s.order)
+	if s.meta.UpdatedAt.IsZero() {
+		s.meta.UpdatedAt = time.Now().UTC()
+	}
+	b, err := json.MarshalIndent(s.meta, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(s.metaPath(), b, 0o600)
+}
+
+// Meta returns a snapshot of the session's resumable metadata.
+func (s *SessionStore) Meta() SessionMeta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.meta
+	m.Name = filepath.Base(s.dir)
+	m.Dir = s.dir
+	m.ActiveBranch = s.branch
+	m.NodeCount = len(s.order)
+	return m
+}
+
+// UpdateMeta updates persisted session settings (title, model, frame) for /resume.
+func (s *SessionStore) UpdateMeta(title, model, frame string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if title != "" {
+		s.meta.Title = title
+	}
+	if model != "" {
+		s.meta.Model = model
+	}
+	if frame != "" {
+		s.meta.Frame = frame
+	}
+	s.meta.UpdatedAt = time.Now().UTC()
+	s.writeMetaLocked()
+}
+
+// ListSessions scans rootDir for stored beeKeeper sessions and returns them
+// sorted most-recently-updated first.
+func ListSessions(rootDir string) ([]SessionMeta, error) {
+	entries, err := os.ReadDir(rootDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []SessionMeta
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(rootDir, e.Name())
+		treeInfo, terr := os.Stat(filepath.Join(dir, "tree.jsonl"))
+		metaRaw, merr := os.ReadFile(filepath.Join(dir, "meta.json"))
+		if terr != nil && merr != nil {
+			continue
+		}
+		m := SessionMeta{Name: e.Name(), Dir: dir}
+		if merr == nil {
+			_ = json.Unmarshal(metaRaw, &m)
+			m.Name = e.Name()
+			m.Dir = dir
+		}
+		if m.UpdatedAt.IsZero() && treeInfo != nil {
+			m.UpdatedAt = treeInfo.ModTime().UTC()
+		}
+		if m.NodeCount == 0 && terr == nil {
+			if st, err := OpenSessionStore(dir); err == nil {
+				m = st.Meta()
+				if m.UpdatedAt.IsZero() {
+					m.UpdatedAt = treeInfo.ModTime().UTC()
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+// LatestSession returns the name of the most recently updated session in rootDir.
+func LatestSession(rootDir string) (string, error) {
+	list, err := ListSessions(rootDir)
+	if err != nil {
+		return "", err
+	}
+	if len(list) == 0 {
+		return "", errors.New("no saved sessions found")
+	}
+	return list[0].Name, nil
+}
 
 func (s *SessionStore) loadTree() error {
 	f, err := os.Open(s.treePath())
@@ -174,6 +321,14 @@ func (s *SessionStore) Append(n TreeNode) (TreeNode, error) {
 	s.nodes[n.ID] = &cp
 	s.order = append(s.order, n.ID)
 	s.heads[s.branch] = n.ID
+	if n.Role == "user" && n.Content != "" {
+		s.meta.LastPromptPreview = firstLineClip(n.Content, 100)
+	}
+	if n.Model != "" {
+		s.meta.Model = n.Model
+	}
+	s.meta.UpdatedAt = n.At
+	s.writeMetaLocked()
 	return n, nil
 }
 
@@ -309,6 +464,18 @@ func (s *SessionStore) Messages() []engine.Message {
 	return msgs
 }
 
+// CompactWithSummary appends an externally produced (e.g. cross-frame GPU
+// compacted) summary as a compact node on the active branch.
+func (s *SessionStore) CompactWithSummary(summary string) string {
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return ""
+	}
+	summary = clipString(summary, 8000)
+	_, _ = s.Append(TreeNode{Role: "compact", Content: summary})
+	return summary
+}
+
 // Compact summarizes older nodes on the active branch into a single compact
 // node, leaving Band-1 prefixes untouched. Returns "" when fewer than 6 nodes
 // exist since the last compaction.
@@ -419,4 +586,9 @@ func (s *SessionStore) CheckpointCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.backups)
+}
+
+// Dir returns the on-disk directory backing this session store.
+func (s *SessionStore) Dir() string {
+	return s.dir
 }

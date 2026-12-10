@@ -1,0 +1,385 @@
+package keeper
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/CharlesMod/beekeeper/engine"
+)
+
+func TestApplyEditLadderAndNearMissHint(t *testing.T) {
+	src := "def foo(x):\n    y = x + 1\n    return y * 2\n\ndef bar(z):\n    return z - 1\n"
+
+	// 1. Exact match
+	out, err := ApplyEdit(src, "    y = x + 1\n    return y * 2", "    y = x + 2\n    return y * 3", "a.py")
+	if err != nil || out.RepairClass != "exact" || !strings.Contains(out.NewText, "return y * 3") {
+		t.Fatalf("exact edit failed: %+v err=%v", out, err)
+	}
+
+	// 2. Display line-number prefix strip ("   2 | " and "2|")
+	out, err = ApplyEdit(src, "    2 |     y = x + 1\n    3 |     return y * 2", "    2 |     y = x + 5\n    3 |     return y * 2", "a.py")
+	if err != nil || out.RepairClass != "prefix" || !strings.Contains(out.NewText, "y = x + 5") {
+		t.Fatalf("prefix edit failed: %+v err=%v", out, err)
+	}
+
+	// 3. Indentation shift preservation
+	out, err = ApplyEdit(src, "y = x + 1\nreturn y * 2", "y = x + 9\nreturn y * 2", "a.py")
+	if err != nil || out.RepairClass != "indent" || !strings.Contains(out.NewText, "    y = x + 9\n    return y * 2") {
+		t.Fatalf("indent repair failed: %+v err=%v", out, err)
+	}
+
+	// 4. Unambiguous near-miss hint (never auto-applies)
+	_, err = ApplyEdit(src, "def foo(x):\n    y = x + 999\n    return y * 2", "x", "a.py")
+	if err == nil || !strings.Contains(err.Error(), "lines 1-3") {
+		t.Fatalf("expected near-miss hint for lines 1-3, got: %v", err)
+	}
+}
+
+func TestCheckSyntaxGoPythonJSON(t *testing.T) {
+	dir := t.TempDir()
+	goBad := filepath.Join(dir, "bad.go")
+	_ = os.WriteFile(goBad, []byte("package p\nfunc x( {\n"), 0o644)
+	if msg := CheckSyntax(goBad, []byte("package p\nfunc x( {\n")); msg == "" {
+		t.Fatal("expected Go syntax error")
+	}
+	goGood := filepath.Join(dir, "good.go")
+	if msg := CheckSyntax(goGood, []byte("package p\nfunc x() {}\n")); msg != "" {
+		t.Fatalf("unexpected Go syntax error: %s", msg)
+	}
+	jsonBad := filepath.Join(dir, "bad.json")
+	if msg := CheckSyntax(jsonBad, []byte(`{"a": 1,}`)); msg == "" {
+		t.Fatal("expected JSON syntax error")
+	}
+	pyBad := filepath.Join(dir, "bad.py")
+	_ = os.WriteFile(pyBad, []byte("def f(:\n  pass\n"), 0o644)
+	if msg := CheckSyntax(pyBad, []byte("def f(:\n  pass\n")); msg == "" {
+		t.Fatal("expected Python syntax error")
+	}
+}
+
+func TestSymbolMapAndHeadTailClip(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("class Engine:\n")
+	for i := 0; i < 400; i++ {
+		if i == 200 {
+			b.WriteString("    def critical_handler(self, x):\n")
+		}
+		b.WriteString("        pass\n")
+	}
+	smap := FormatSymbolMap("engine.py", b.String(), 5)
+	if !strings.Contains(smap, "critical_handler") || !strings.Contains(smap, "L202") {
+		t.Fatalf("symbol map missing critical_handler line: %s", smap)
+	}
+
+	big := strings.Repeat("INFO ok line\n", 400) + "AssertionError: expected 42 got 0\n" + strings.Repeat("INFO tail line\n", 400)
+	clipped := ClipOutputHeadTail(big, 800)
+	if len(clipped) > 1200 || !strings.Contains(clipped, "AssertionError: expected 42 got 0") {
+		t.Fatalf("ClipOutputHeadTail lost failure line or exceeded budget: len=%d\n%s", len(clipped), clipped)
+	}
+}
+
+type mockEng struct {
+	mu           sync.Mutex
+	replies      []engine.Reply
+	idx          int
+	seenToolSets [][]string
+}
+
+func (m *mockEng) Share() engine.Share { return engine.Share{Slots: 1, Context: 32768, Usable: true} }
+func (m *mockEng) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return m.Share(), nil
+}
+func (m *mockEng) Chat(_ context.Context, q engine.Request, _ func(string)) (engine.Reply, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	names := make([]string, 0, len(q.Tools))
+	for _, tl := range q.Tools {
+		names = append(names, tl.Function.Name)
+	}
+	m.seenToolSets = append(m.seenToolSets, names)
+	if m.idx >= len(m.replies) {
+		return engine.Reply{Content: "done"}, nil
+	}
+	r := m.replies[m.idx]
+	m.idx++
+	return r, nil
+}
+
+func mkTool(name string) engine.Tool {
+	var t engine.Tool
+	t.Type = "function"
+	t.Function.Name = name
+	t.Function.Parameters = json.RawMessage(`{"type":"object"}`)
+	return t
+}
+
+func mkCall(id, name, args string) engine.ToolCall {
+	var c engine.ToolCall
+	c.ID = id
+	c.Type = "function"
+	c.Function.Name = name
+	c.Function.Arguments = args
+	return c
+}
+
+func TestArmDWithholdingAndVerifyNudge(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEng{replies: []engine.Reply{
+		// Steps 0..3: 4 identical-output read_file calls -> 4th is refused & triggers Arm D 1-turn withhold on Step 4!
+		{ToolCalls: []engine.ToolCall{mkCall("1", "read_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("2", "read_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("3", "read_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("4", "read_file", `{"path":"a.py"}`)}},
+		// Step 4: read_file MUST be withheld from q.Tools; model edits file -> resets exhaustion & sets dirtySinceCheck!
+		{ToolCalls: []engine.ToolCall{mkCall("5", "edit_file", `{"path":"a.py"}`)}},
+		// Step 5: read_file MUST be back (1-turn withhold only!); model tries to finish without running check -> VerifyNudge fires!
+		{Content: "Fixed it."},
+		// Step 6: model runs check -> passes
+		{ToolCalls: []engine.ToolCall{mkCall("6", "run_check", `{}`)}},
+		// Step 7: final answer
+		{Content: "All tests pass now."},
+	}}
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("read_file"), mkTool("edit_file"), mkTool("run_check")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		ExecTool: func(_ context.Context, name, _ string, _ bool) ToolResult {
+			switch name {
+			case "read_file":
+				return ToolResult{Output: "same file contents"}
+			case "edit_file":
+				return ToolResult{Output: "edited", Diff: "-a\n+b\n"}
+			case "run_check":
+				return ToolResult{Output: "OK", Check: &CheckReceipt{Command: "pytest", Passed: true, At: time.Now()}}
+			}
+			return ToolResult{}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "fix a.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ans, "All tests pass") || strings.Contains(ans, "unbacked claim") {
+		t.Fatalf("unexpected final answer: %q", ans)
+	}
+	if len(eng.seenToolSets) < 6 {
+		t.Fatalf("expected >=6 steps, got %d", len(eng.seenToolSets))
+	}
+	// Steps 0..3 MUST preserve full tool schema (Band-1 KV cache stability!)
+	for s := 0; s <= 3; s++ {
+		if len(eng.seenToolSets[s]) != 3 {
+			t.Fatalf("KV cache busted early on step %d: %v", s, eng.seenToolSets[s])
+		}
+	}
+	// Step 4 MUST withhold read_file
+	for _, n := range eng.seenToolSets[4] {
+		if n == "read_file" {
+			t.Fatalf("Arm D failed: read_file was NOT withheld on step 4: %v", eng.seenToolSets[4])
+		}
+	}
+	// Step 5 MUST restore read_file (1-turn withhold only!)
+	found := false
+	for _, n := range eng.seenToolSets[5] {
+		if n == "read_file" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Arm D failed: read_file was not restored on step 5: %v", eng.seenToolSets[5])
+	}
+}
+
+func TestFleetCompactorSkipsCPUAndParallelizesTwoGPUFrames(t *testing.T) {
+	var mu sync.Mutex
+	framesHit := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/arbiter":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"frame": "sprinter",
+				"frames": []map[string]any{
+					{
+						"frame": "poe", "vram_total_gib": 48, "vram_used_gib": 38,
+						"minds": []map[string]any{{"name": "bees", "phase": "ready", "ctx_per_slot": 65536, "slots": 2, "prefill_tok_s": 420.0}},
+					},
+					{
+						"frame": "epona", "vram_total_gib": 16, "vram_used_gib": 14,
+						"minds": []map[string]any{{"name": "bees", "phase": "ready", "ctx_per_slot": 65536, "slots": 1, "prefill_tok_s": 210.0}},
+					},
+					{
+						// CPU-only frame MUST be skipped!
+						"frame": "slowcpu", "vram_total_gib": 16, "vram_used_gib": 0.5,
+						"minds": []map[string]any{{"name": "bees", "phase": "ready", "ctx_per_slot": 65536, "slots": 1, "prefill_tok_s": 12.0}},
+					},
+					{
+						// Asleep frame MUST be skipped!
+						"frame": "asleepbox", "vram_total_gib": 16, "vram_used_gib": 0,
+						"minds": []map[string]any{{"name": "bees", "phase": "asleep", "wakes": true, "ctx_per_slot": 65536}},
+					},
+				},
+			})
+		case "/v1/chat/completions":
+			fr := r.Header.Get("X-Hive-Frame")
+			mu.Lock()
+			framesHit[fr]++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Summary from " + fr + "\"}}]}\n\ndata: [DONE]\n\n"))
+		}
+	}))
+	defer srv.Close()
+
+	fc := NewFleetCompactor(srv.URL, []string{"poe", "epona", "slowcpu", "asleepbox"})
+	fc.MinParallelChars = 200 // low threshold for test
+
+	workers, err := fc.DiscoverWorkers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workers) != 2 || workers[0].Frame != "poe" || workers[1].Frame != "epona" {
+		t.Fatalf("expected only [poe, epona] GPU workers, got %+v", workers)
+	}
+
+	var nodes []TreeNode
+	for i := 0; i < 10; i++ {
+		nodes = append(nodes, TreeNode{Role: "user", Content: strings.Repeat("work step detail ", 8)})
+	}
+	sum, via, err := fc.CompactNodes(context.Background(), nodes)
+	if err != nil || sum == "" || !strings.HasPrefix(via, "parallel(") {
+		t.Fatalf("expected parallel compaction, got sum=%q via=%q err=%v", sum, via, err)
+	}
+	if framesHit["poe"] == 0 || framesHit["epona"] == 0 || framesHit["slowcpu"] > 0 {
+		t.Fatalf("unexpected frame dispatch counts: %+v", framesHit)
+	}
+}
+
+func TestFleetCompactorParsesLiveArbiterOffersSchema(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"frame": "sprinter",
+			"offers": []map[string]any{
+				{
+					"frame": "poe",
+					"cards": []map[string]any{{"id": "card0", "mib": 24576, "free_mib": 5723}, {"id": "card1", "mib": 24576, "free_mib": 2879}},
+					"minds": []map[string]any{{"name": "bees", "phase": "ready", "ctx_per_slot": 262144, "slots": 2, "prefill_tok_s": 763.6, "decode_tok_s": 24.7}},
+				},
+				{
+					"frame": "epona",
+					"cards": []map[string]any{{"id": "card0", "mib": 16384, "free_mib": 15869}},
+					"minds": []map[string]any{{"name": "bees", "phase": "asleep", "wakes": true, "ctx_per_slot": 262144}},
+				},
+				{
+					"frame": "cpuframe",
+					"cards": []map[string]any{{"id": "card0", "mib": 16384, "free_mib": 15900}},
+					"minds": []map[string]any{{"name": "bees", "phase": "ready", "ctx_per_slot": 65536, "slots": 1}},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	fc := NewFleetCompactor(srv.URL, []string{"poe", "epona", "cpuframe"})
+	workers, err := fc.DiscoverWorkers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workers) != 1 || workers[0].Frame != "poe" || workers[0].Mind != "bees" {
+		t.Fatalf("expected only ready GPU poe/bees from live offers schema, got %+v", workers)
+	}
+}
+
+type failOnceEng struct {
+	calls int
+}
+
+func (f *failOnceEng) Share() engine.Share { return engine.Share{Slots: 1, Context: 32768, Usable: true} }
+func (f *failOnceEng) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return f.Share(), nil
+}
+func (f *failOnceEng) Chat(_ context.Context, _ engine.Request, _ func(string)) (engine.Reply, error) {
+	f.calls++
+	if f.calls == 1 {
+		return engine.Reply{}, &engine.Away{Code: "server_error", Why: "Failed to parse tool call arguments as JSON"}
+	}
+	return engine.Reply{Content: "Recovered cleanly with smaller edit."}, nil
+}
+
+func TestTruncatedToolCallJSONRecovery(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &failOnceEng{}
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("write_file")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		ExecTool: func(context.Context, string, string, bool) ToolResult { return ToolResult{} },
+	})
+	ans, err := h.Turn(context.Background(), "write big file")
+	if err != nil {
+		t.Fatalf("expected recovery from truncated tool call JSON, got err=%v", err)
+	}
+	if !strings.Contains(ans, "Recovered cleanly") || eng.calls != 2 {
+		t.Fatalf("unexpected recovery result: calls=%d ans=%q", eng.calls, ans)
+	}
+}
+
+func TestSessionListAndResumeMeta(t *testing.T) {
+	root := t.TempDir()
+	s1, err := OpenSessionStore(filepath.Join(root, "alpha"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s1.Append(TreeNode{Role: "user", Content: "first task"})
+	s1.UpdateMeta("Alpha Session", "qwen4", "sprinter")
+	time.Sleep(10 * time.Millisecond)
+
+	s2, err := OpenSessionStore(filepath.Join(root, "beta"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s2.Append(TreeNode{Role: "user", Content: "second task"})
+	_, _ = s2.Fork("exp")
+	_, _ = s2.Append(TreeNode{Role: "user", Content: "branched prompt"})
+	s2.UpdateMeta("Beta Session", "bonfire", "poe")
+
+	list, err := ListSessions(root)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListSessions got %+v err=%v", list, err)
+	}
+	if list[0].Name != "beta" || list[0].Frame != "poe" || list[0].ActiveBranch != "exp" {
+		t.Fatalf("expected beta most recent on exp/poe, got %+v", list[0])
+	}
+	latest, err := LatestSession(root)
+	if err != nil || latest != "beta" {
+		t.Fatalf("LatestSession got %q err=%v", latest, err)
+	}
+
+	// Re-open beta and verify active branch & model/frame restored!
+	reopened, err := OpenSessionStore(filepath.Join(root, "beta"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, _ := reopened.Branch()
+	if br != "exp" || reopened.Meta().Frame != "poe" {
+		t.Fatalf("resume failed: branch=%q meta=%+v", br, reopened.Meta())
+	}
+}

@@ -2,6 +2,8 @@ package keeper
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -82,17 +84,24 @@ type HarnessConfig struct {
 	// ClaimsCheck reports whether assistant text claims verification passed.
 	// Defaults to ClaimsTestsPassed when nil.
 	ClaimsCheck func(text string) bool
+	// Compactor optionally offloads context compaction across ready GPU-backed Hive frames.
+	Compactor *FleetCompactor
 	// Label prefixes harness warnings/nudges (defaults to "beeKeeper").
 	Label string
 	// OnEvent receives live streaming, tool, diff, worker, and telemetry events.
 	OnEvent func(Event)
-	// MaxSteps caps tool iterations per user turn (default 24).
+	// MaxSteps caps tool iterations per user turn (default 40).
 	MaxSteps int
+	// DisableVerifyNudge disables the post-edit verification continuation nudge.
+	DisableVerifyNudge bool
 }
 
 // Harness is beeKeeper's unified 3-band KV-cache-preserving interactive agent
-// runtime: branching SessionStore, loop control, unbacked-claim verification,
-// auto-compaction at 80% context, and read-only worker execution.
+// runtime: branching SessionStore, Arm-D structural loop breaking (progress-exempt
+// repeat collapse + 1-turn tool schema withholding + period-2 alternation guard),
+// post-edit verification guard, premature zero-tool exit guard, unbacked-claim
+// verification, 60% pre-warm + 80% cross-frame GPU auto-compaction, and
+// read-only parallel worker execution.
 type Harness struct {
 	cfg   HarnessConfig
 	label string
@@ -104,7 +113,7 @@ type Harness struct {
 // NewHarness initializes a Harness with an immutable Band-1 prefix.
 func NewHarness(cfg HarnessConfig) *Harness {
 	if cfg.MaxSteps <= 0 {
-		cfg.MaxSteps = 24
+		cfg.MaxSteps = 40
 	}
 	if cfg.ClaimsCheck == nil {
 		cfg.ClaimsCheck = ClaimsTestsPassed
@@ -118,6 +127,20 @@ func NewHarness(cfg HarnessConfig) *Harness {
 
 // Band1 returns the immutable Band-1 system prompt.
 func (h *Harness) Band1() string { return h.cfg.Band1 }
+
+// SetStore swaps the active SessionStore (used when resuming a past session).
+func (h *Harness) SetStore(s *SessionStore) {
+	h.mu.Lock()
+	h.cfg.Store = s
+	h.mu.Unlock()
+}
+
+// Store returns the active SessionStore.
+func (h *Harness) Store() *SessionStore {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cfg.Store
+}
 
 // LastNumbers returns the most recent turn's token and cache telemetry.
 func (h *Harness) LastNumbers() TurnNumbers {
@@ -141,14 +164,33 @@ func (h *Harness) EmitWorker(ws WorkerStatus) {
 
 // Compact summarizes older turns on the active branch without altering Band 1.
 func (h *Harness) Compact() string {
+	return h.CompactWithContext(context.Background())
+}
+
+// CompactWithContext summarizes older turns on the active branch, preferring
+// ready GPU-backed Hive frames via FleetCompactor when configured and available,
+// and falling back cleanly to local extractive compaction.
+func (h *Harness) CompactWithContext(ctx context.Context) string {
 	if h.cfg.Store == nil {
 		return ""
+	}
+	if h.cfg.Compactor != nil {
+		nodes := h.cfg.Store.Path()
+		if summary, via, err := h.cfg.Compactor.CompactNodes(ctx, nodes); err == nil && summary != "" {
+			saved := h.cfg.Store.CompactWithSummary(summary)
+			if via != "" {
+				h.Emit(Event{Kind: "fact", Text: "compacted via " + via + ": " + firstLineClip(saved, 80)})
+			}
+			return saved
+		}
 	}
 	return h.cfg.Store.Compact()
 }
 
 // Turn runs one full user turn: preprocess -> append -> multi-step tool loop
-// with loop breaking, unbacked-claim checking, and 80% auto-compaction.
+// with Arm-D structural loop breaking, post-edit verification guard,
+// premature-narration continuation, unbacked-claim checking, and 60%/80%
+// cross-frame compaction.
 func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	expanded := userPrompt
 	if h.cfg.PreprocessPrompt != nil {
@@ -158,8 +200,19 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		return "", err
 	}
 
-	seenCalls := map[string]int{}
+	seenIdentical := map[string]int{} // keyed by tool:args -> consecutive identical-output count
+	lastOutputHash := map[string]string{}
+	withheldNext := map[string]bool{} // Arm D: tools withheld for ONLY the single next turn on true death spirals (>=4 identical)
+	recentSigs := make([]string, 0, 8)
+	recentTools := make([]string, 0, 8)
+
 	hadGreenCheck := false
+	dirtySinceCheck := false
+	lastCheckFailed := false
+	lastCheckSummary := ""
+	verifyNudges := 0
+	emptyStartNudges := 0
+	toolJSONRetries := 0
 	var lastText string
 
 	for step := 0; step < h.cfg.MaxSteps; step++ {
@@ -169,16 +222,34 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		msgs := h.buildWindow()
 		eng, model, ctxLen := h.cfg.Engine()
 
+		// Arm D: offer full tool schema minus any tool withheld for this single turn.
+		offeredTools := filterTools(h.cfg.Tools, withheldNext)
+		// Clear 1-turn withhold immediately after building this turn's schema (Arm D, not Arm E).
+		withheldNext = map[string]bool{}
+
 		var streamed strings.Builder
 		rep, err := eng.Chat(ctx, engine.Request{
 			Messages: msgs,
-			Tools:    h.cfg.Tools,
+			Tools:    offeredTools,
 			Slot:     0,
 		}, func(delta string) {
 			streamed.WriteString(delta)
 			h.Emit(Event{Kind: "delta", Text: delta})
 		})
 		if err != nil {
+			// Recover from llama.cpp/OpenAI HTTP 500 caused by a tool call truncated
+			// at max_tokens (malformed JSON arguments) instead of aborting the turn.
+			if toolJSONRetries < 2 && isTruncatedToolCallErr(err) && step+2 < h.cfg.MaxSteps {
+				toolJSONRetries++
+				h.Emit(Event{Kind: "warning", Text: "recovered from truncated tool-call JSON; retrying with smaller step"})
+				if _, aerr := h.Store().Append(TreeNode{
+					Role:    "user",
+					Content: fmt.Sprintf("[%s: your previous tool call was truncated before its JSON finished. Make smaller, incremental edits or split large writes into smaller steps and continue.]", h.label),
+				}); aerr != nil {
+					return lastText, err
+				}
+				continue
+			}
 			return lastText, err
 		}
 
@@ -195,9 +266,14 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		h.mu.Unlock()
 		h.Emit(Event{Kind: "numbers", Numbers: &nums})
 
+		// Speculatively pre-warm compaction frames at 60% context utilization.
+		if h.cfg.Compactor != nil && ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*3)/5 {
+			h.cfg.Compactor.MaybePrewarm(ctx)
+		}
+
 		// Auto-compact Band 2 if prompt usage crossed 80% of the active context window.
 		if ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*4)/5 {
-			if summary := h.Compact(); summary != "" {
+			if summary := h.CompactWithContext(ctx); summary != "" {
 				h.Emit(Event{Kind: "fact", Text: "compacted older turns: " + firstLineClip(summary, 90)})
 			}
 		}
@@ -218,6 +294,47 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 
 		if len(rep.ToolCalls) == 0 {
+			// Guard 1: Premature zero-tool narration on turn 0 (fixes Pi-style 1-turn exit).
+			if step == 0 && emptyStartNudges == 0 && len(h.cfg.Tools) > 0 && looksLikeUnactedPlan(text) {
+				emptyStartNudges++
+				h.Emit(Event{Kind: "fact", Text: "nudging premature zero-tool start"})
+				if _, err := h.cfg.Store.Append(TreeNode{
+					Role:    "user",
+					Content: "Proceed now and execute the tools directly to inspect and solve the task.",
+				}); err != nil {
+					return lastText, err
+				}
+				continue
+			}
+
+			// Guard 2: Post-edit verification guard — if files were modified since the
+			// last passing verification check (or the latest check failed), nudge to
+			// actually run verification before concluding.
+			if !h.cfg.DisableVerifyNudge && verifyNudges < 2 && step+2 < h.cfg.MaxSteps {
+				if dirtySinceCheck {
+					verifyNudges++
+					h.Emit(Event{Kind: "fact", Text: "requesting post-edit verification receipt"})
+					if _, err := h.cfg.Store.Append(TreeNode{
+						Role:    "user",
+						Content: fmt.Sprintf("[%s: you modified files since your last passing check. Run the verification tests (and verify edge cases for every requirement) before finishing.]", h.label),
+					}); err != nil {
+						return lastText, err
+					}
+					continue
+				}
+				if lastCheckFailed && h.cfg.ClaimsCheck != nil && h.cfg.ClaimsCheck(text) {
+					verifyNudges++
+					h.Emit(Event{Kind: "fact", Text: "blocking false-green claim after failing receipt"})
+					if _, err := h.cfg.Store.Append(TreeNode{
+						Role:    "user",
+						Content: fmt.Sprintf("[%s: your last verification check FAILED (%s). Fix the failure and re-run verification before finishing.]", h.label, lastCheckSummary),
+					}); err != nil {
+						return lastText, err
+					}
+					continue
+				}
+			}
+
 			if !hadGreenCheck && h.cfg.ClaimsCheck != nil && h.cfg.ClaimsCheck(text) {
 				warn := fmt.Sprintf("[%s: unbacked claim — no passing test/build receipt ran in this turn; use /check or run_check to verify]", h.label)
 				h.Emit(Event{Kind: "warning", Text: warn})
@@ -228,23 +345,70 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 
 		for _, tc := range rep.ToolCalls {
 			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
-			seenCalls[sig]++
 			h.Emit(Event{Kind: "tool_call", Tool: tc.Function.Name, Args: clipString(tc.Function.Arguments, 240)})
 
 			var res ToolResult
-			if seenCalls[sig] >= 3 {
+			if seenIdentical[sig] >= 3 {
+				// Arm D: only refuse & withhold after 3 prior IDENTICAL-OUTPUT runs of the
+				// exact same call with no intervening edits or mutations (preserves Band-1 KV cache!).
+				withheldNext[tc.Function.Name] = true
 				res = ToolResult{
-					Output: fmt.Sprintf("loop guard: repeated identical call %s %d times; stop repeating this call and try a different approach or summarize what is blocked.", tc.Function.Name, seenCalls[sig]),
+					Output: fmt.Sprintf("loop guard: identical call %s returned the exact same output %d times; %s is withheld for the next turn — pick a different action.", tc.Function.Name, seenIdentical[sig]+1, tc.Function.Name),
 					Denied: true,
 				}
 			} else {
 				res = h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, false)
-				if seenCalls[sig] == 2 {
-					res.Output += fmt.Sprintf("\n[%s: you just ran this exact call twice — change your approach if you are stuck]", h.label)
+				outHash := shortHash(res.Output)
+
+				// Progress-exempt rule: any successful file edit/write or mutating shell command
+				// clears repeat exhaustion so subsequent checks/reads run freely.
+				mutatingShell := tc.Function.Name == "run_shell" && looksLikeMutatingShell(tc.Function.Arguments)
+				if res.Diff != "" || mutatingShell {
+					if res.Diff != "" {
+						dirtySinceCheck = true
+					}
+					seenIdentical = map[string]int{}
+					lastOutputHash = map[string]string{}
+					recentSigs = recentSigs[:0]
+					recentTools = recentTools[:0]
+				} else {
+					if prev, ok := lastOutputHash[sig]; ok && prev == outHash {
+						seenIdentical[sig]++
+						if seenIdentical[sig] >= 2 {
+							// Collapse verbose duplicate output starting on 3rd identical result
+							// without busting the Band-1 KV cache yet; withhold on the 4th.
+							res.Output = fmt.Sprintf("[identical to earlier %s result (%dx) — omitted; try a different action]", tc.Function.Name, seenIdentical[sig]+1)
+						}
+					} else {
+						lastOutputHash[sig] = outHash
+						seenIdentical[sig] = 1
+					}
+					// Period-2 alternation detector (H-33): 3 full cycles (A, B, A, B, A, B) with no edits.
+					recentSigs = append(recentSigs, sig+"#"+outHash)
+					recentTools = append(recentTools, tc.Function.Name)
+					if len(recentSigs) >= 6 {
+						k := len(recentSigs)
+						if recentSigs[k-1] == recentSigs[k-3] && recentSigs[k-3] == recentSigs[k-5] &&
+							recentSigs[k-2] == recentSigs[k-4] && recentSigs[k-4] == recentSigs[k-6] &&
+							recentSigs[k-1] != recentSigs[k-2] {
+							withheldNext[recentTools[k-1]] = true
+							withheldNext[recentTools[k-2]] = true
+							h.Emit(Event{Kind: "fact", Text: "breaking period-2 tool alternation"})
+						}
+					}
 				}
 			}
-			if res.Check != nil && res.Check.Passed {
-				hadGreenCheck = true
+
+			if res.Check != nil {
+				if res.Check.Passed {
+					hadGreenCheck = true
+					dirtySinceCheck = false
+					lastCheckFailed = false
+					lastCheckSummary = ""
+				} else {
+					lastCheckFailed = true
+					lastCheckSummary = fmt.Sprintf("cmd=%q exit=%d", res.Check.Command, res.Check.ExitCode)
+				}
 			}
 			if res.Diff != "" {
 				h.Emit(Event{Kind: "diff", Tool: tc.Function.Name, Diff: res.Diff})
@@ -315,6 +479,58 @@ func (h *Harness) buildWindow() []engine.Message {
 		msgs = append(msgs, h.cfg.Store.Messages()...)
 	}
 	return msgs
+}
+
+func filterTools(tools []engine.Tool, withheld map[string]bool) []engine.Tool {
+	if len(withheld) == 0 || len(tools) == 0 {
+		return tools
+	}
+	out := make([]engine.Tool, 0, len(tools))
+	for _, t := range tools {
+		if !withheld[t.Function.Name] {
+			out = append(out, t)
+		}
+	}
+	// Never withhold ALL tools at once — if everything was withheld, keep full set.
+	if len(out) == 0 {
+		return tools
+	}
+	return out
+}
+
+var unactedPlanRe = regexp.MustCompile(`(?i)^\s*(let me|i['’]?ll|i will|first[,\s]+(?:let me|i['’]?ll|i will)|checking |inspecting |reading |looking at )`)
+
+func looksLikeUnactedPlan(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(trimmed) > 500 {
+		return false
+	}
+	return unactedPlanRe.MatchString(trimmed)
+}
+
+func looksLikeMutatingShell(rawArgs string) bool {
+	s := strings.ToLower(rawArgs)
+	for _, tok := range []string{">", " rm ", "rm -", " mv ", " cp ", "sed -i", "git checkout", "git reset", "git apply", "tee ", "chmod ", "mkdir ", "touch "} {
+		if strings.Contains(s, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTruncatedToolCallErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "parse tool call") ||
+		strings.Contains(s, "tool call arguments") ||
+		(strings.Contains(s, "server_error") && strings.Contains(s, "json"))
+}
+
+func shortHash(s string) string {
+	sum := sha1.Sum([]byte(s))
+	return hex.EncodeToString(sum[:6])
 }
 
 var testClaimRe = regexp.MustCompile(`(?i)\b(all tests pass(?:ed|ing)?|tests? (?:now )?pass(?:ed|ing)?|build succeeded|compiled cleanly|go test .* passed)\b`)

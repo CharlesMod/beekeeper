@@ -1,0 +1,396 @@
+package keeper
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CharlesMod/beekeeper/engine"
+)
+
+// CompactionWorker describes one ready GPU-backed Hive frame/slot eligible to
+// participate in parallel cross-frame context compaction.
+type CompactionWorker struct {
+	Frame       string
+	Mind        string
+	Phase       string
+	Ctx         int
+	PrefillTokS float64
+	DecodeTokS  float64
+	Slots       int
+	GPUBacked   bool
+}
+
+// FleetCompactor accelerates context compaction across ready GPU-backed Hive
+// frames via the local Hive LLM gateway (ported from hermes/hive/compaction.py).
+// It skips asleep and CPU-only frames so no slow straggler bottlenecks the map
+// phase, runs map-reduce in parallel across 2+ GPU frames when the window is
+// large, disables thinking, caps compaction max_tokens, and supports speculative
+// pre-warming at 60% context utilization.
+type FleetCompactor struct {
+	GatewayURL       string   // e.g. http://127.0.0.1:47535
+	Token            string   // optional bearer token
+	PreferredFrames  []string // e.g. ["poe", "epona"]; empty means any remote ready GPU frame
+	Parallel         bool     // enable 2+ GPU frame map-reduce (default true)
+	Prewarm          bool     // enable speculative pre-warm at 60% ctx (default true)
+	MinParallelChars int      // default 20000
+	MaxChunks        int      // default 3
+	MaxOutputTokens  int      // default 1024
+	Client           *http.Client
+
+	mu            sync.Mutex
+	prewarmLastAt map[string]time.Time
+}
+
+// NewFleetCompactor creates a FleetCompactor configured for the local Hive gateway.
+func NewFleetCompactor(gatewayURL string, preferredFrames []string) *FleetCompactor {
+	if strings.TrimSpace(gatewayURL) == "" {
+		gatewayURL = "http://127.0.0.1:47535"
+	}
+	return &FleetCompactor{
+		GatewayURL:       strings.TrimRight(gatewayURL, "/"),
+		PreferredFrames:  preferredFrames,
+		Parallel:         true,
+		Prewarm:          true,
+		MinParallelChars: 20000,
+		MaxChunks:        3,
+		MaxOutputTokens:  1024,
+		Client:           &http.Client{Timeout: 120 * time.Second},
+		prewarmLastAt:    map[string]time.Time{},
+	}
+}
+
+type arbiterFrameEntry struct {
+	Frame        string  `json:"frame"`
+	VRAMTotalGiB float64 `json:"vram_total_gib"`
+	VRAMUsedGiB  float64 `json:"vram_used_gib"`
+	Cards        []struct {
+		ID      string `json:"id"`
+		MiB     int    `json:"mib"`
+		FreeMiB int    `json:"free_mib"`
+	} `json:"cards"`
+	Minds []struct {
+		Name        string  `json:"name"`
+		Phase       string  `json:"phase"`
+		Wakes       bool    `json:"wakes"`
+		CtxPerSlot  int     `json:"ctx_per_slot"`
+		Slots       int     `json:"slots"`
+		PrefillTokS float64 `json:"prefill_tok_s"`
+		DecodeTokS  float64 `json:"decode_tok_s"`
+	} `json:"minds"`
+}
+
+func (f arbiterFrameEntry) vramGiB() (totalGiB, usedGiB float64) {
+	if f.VRAMTotalGiB > 0 {
+		return f.VRAMTotalGiB, f.VRAMUsedGiB
+	}
+	var totMiB, freeMiB int
+	for _, c := range f.Cards {
+		totMiB += c.MiB
+		freeMiB += c.FreeMiB
+	}
+	if totMiB > 0 {
+		used := totMiB - freeMiB
+		if used < 0 {
+			used = 0
+		}
+		return float64(totMiB) / 1024.0, float64(used) / 1024.0
+	}
+	return 0, 0
+}
+
+type arbiterPayload struct {
+	Frame  string              `json:"frame"`
+	Offers []arbiterFrameEntry `json:"offers"` // live HiveOS /v1/arbiter schema
+	Frames []arbiterFrameEntry `json:"frames"` // compatibility schema
+}
+
+// DiscoverWorkers queries GET /v1/arbiter on the Hive gateway and returns ready,
+// GPU-backed CompactionWorkers ordered by preferred frame list then prefill speed.
+// Asleep and CPU-offloaded frames are strictly excluded from active GPU pools.
+func (fc *FleetCompactor) DiscoverWorkers(ctx context.Context) ([]CompactionWorker, error) {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, fc.GatewayURL+"/v1/arbiter", nil)
+	if err != nil {
+		return nil, err
+	}
+	if fc.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+fc.Token)
+	}
+	client := fc.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("arbiter HTTP %d", resp.StatusCode)
+	}
+	var arb arbiterPayload
+	if err := json.NewDecoder(resp.Body).Decode(&arb); err != nil {
+		return nil, err
+	}
+	return selectCompactionWorkers(arb, fc.PreferredFrames), nil
+}
+
+func selectCompactionWorkers(arb arbiterPayload, preferred []string) []CompactionWorker {
+	prefOrder := map[string]int{}
+	for i, f := range preferred {
+		if low := strings.ToLower(strings.TrimSpace(f)); low != "" {
+			prefOrder[low] = i
+		}
+	}
+	localLow := strings.ToLower(strings.TrimSpace(arb.Frame))
+
+	entries := arb.Offers
+	if len(entries) == 0 {
+		entries = arb.Frames
+	}
+	var readyGPU []CompactionWorker
+	for _, f := range entries {
+		low := strings.ToLower(strings.TrimSpace(f.Frame))
+		if len(prefOrder) > 0 {
+			if _, ok := prefOrder[low]; !ok {
+				continue
+			}
+		} else if localLow != "" && low == localLow {
+			continue
+		}
+		vramTotal, vramUsed := f.vramGiB()
+		var best *CompactionWorker
+		for _, m := range f.Minds {
+			if m.Phase != "ready" {
+				continue
+			}
+			if m.CtxPerSlot > 0 && m.CtxPerSlot < 16384 {
+				continue
+			}
+			// Detect GPU-backed vs CPU-only offload (matches hermes/hive 89dbfe058).
+			gpuBacked := true
+			if m.PrefillTokS > 0 {
+				gpuBacked = m.PrefillTokS >= 80.0
+			} else if vramTotal >= 8.0 && vramUsed < 2.0 {
+				gpuBacked = false
+			}
+			if !gpuBacked {
+				continue
+			}
+			w := CompactionWorker{
+				Frame:       f.Frame,
+				Mind:        m.Name,
+				Phase:       m.Phase,
+				Ctx:         m.CtxPerSlot,
+				PrefillTokS: m.PrefillTokS,
+				DecodeTokS:  m.DecodeTokS,
+				Slots:       max(1, m.Slots),
+				GPUBacked:   true,
+			}
+			if best == nil || w.PrefillTokS > best.PrefillTokS || (w.PrefillTokS == best.PrefillTokS && w.Ctx > best.Ctx) {
+				cp := w
+				best = &cp
+			}
+		}
+		if best != nil {
+			readyGPU = append(readyGPU, *best)
+		}
+	}
+
+	sort.Slice(readyGPU, func(i, j int) bool {
+		pi, oki := prefOrder[strings.ToLower(readyGPU[i].Frame)]
+		pj, okj := prefOrder[strings.ToLower(readyGPU[j].Frame)]
+		if !oki {
+			pi = 999
+		}
+		if !okj {
+			pj = 999
+		}
+		if pi != pj {
+			return pi < pj
+		}
+		if readyGPU[i].PrefillTokS != readyGPU[j].PrefillTokS {
+			return readyGPU[i].PrefillTokS > readyGPU[j].PrefillTokS
+		}
+		return readyGPU[i].Frame < readyGPU[j].Frame
+	})
+	return readyGPU
+}
+
+// CompactNodes summarizes older conversation nodes using ready GPU-backed Hive
+// frames (map-reduce across 2+ GPU frames for large histories, single fast call
+// otherwise, thinking explicitly off). Returns ("", nil) if no remote GPU frame
+// is available so the caller cleanly falls back to local compaction.
+func (fc *FleetCompactor) CompactNodes(ctx context.Context, nodes []TreeNode) (summary string, via string, err error) {
+	if len(nodes) < 6 {
+		return "", "", nil
+	}
+	workers, err := fc.DiscoverWorkers(ctx)
+	if err != nil || len(workers) == 0 {
+		return "", "", err
+	}
+
+	transcript := formatNodesForCompaction(nodes)
+	minChars := fc.MinParallelChars
+	if minChars <= 0 {
+		minChars = 20000
+	}
+	maxOut := fc.MaxOutputTokens
+	if maxOut <= 0 {
+		maxOut = 1024
+	}
+	maxChunks := fc.MaxChunks
+	if maxChunks <= 0 {
+		maxChunks = 3
+	}
+
+	// Only map-reduce when 2+ distinct GPU frames are ready AND transcript is large.
+	if fc.Parallel && len(workers) >= 2 && len(transcript) >= minChars {
+		k := min(len(workers), maxChunks)
+		chunks := splitEvenChunks(transcript, k)
+		digests := make([]string, len(chunks))
+		var wg sync.WaitGroup
+		var firstErr error
+		var errMu sync.Mutex
+		for i, ch := range chunks {
+			wg.Add(1)
+			go func(idx int, chunkText string, w CompactionWorker) {
+				defer wg.Done()
+				prompt := fmt.Sprintf("Summarize chunk %d/%d of an engineering session into concise bullet points preserving exact file paths, symbol names, commands run, test results, and open bugs:\n\n%s",
+					idx+1, len(chunks), chunkText)
+				out, cerr := fc.callWorker(ctx, w, prompt, min(maxOut, 768))
+				if cerr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					errMu.Unlock()
+					return
+				}
+				digests[idx] = strings.TrimSpace(out)
+			}(i, ch, workers[i])
+		}
+		wg.Wait()
+		if firstErr == nil {
+			var combined strings.Builder
+			for i, d := range digests {
+				fmt.Fprintf(&combined, "### Part %d\n%s\n\n", i+1, d)
+			}
+			mergePrompt := "Merge these chronological session digests into one structured checkpoint (Goal, Files Changed, Verified Results, Open Issues/Next Steps). Be concise and preserve exact paths/SHAs:\n\n" + combined.String()
+			merged, merr := fc.callWorker(ctx, workers[0], mergePrompt, maxOut)
+			if merr == nil && strings.TrimSpace(merged) != "" {
+				framesUsed := make([]string, 0, k)
+				for i := 0; i < k; i++ {
+					framesUsed = append(framesUsed, workers[i].Frame+"/"+workers[i].Mind)
+				}
+				return strings.TrimSpace(merged), "parallel(" + strings.Join(framesUsed, ",") + ")", nil
+			}
+		}
+	}
+
+	// Single fast GPU compaction call on the fastest ready worker.
+	prompt := "Summarize this engineering session into one concise structured checkpoint (Goal, Files Changed, Verified Results, Open Issues/Next Steps). Preserve exact file paths, symbol names, and test outcomes:\n\n" + clipString(transcript, 48000)
+	out, cerr := fc.callWorker(ctx, workers[0], prompt, maxOut)
+	if cerr != nil {
+		return "", "", cerr
+	}
+	return strings.TrimSpace(out), workers[0].Frame + "/" + workers[0].Mind, nil
+}
+
+func (fc *FleetCompactor) callWorker(ctx context.Context, w CompactionWorker, prompt string, maxTokens int) (string, error) {
+	eng := engine.NewEasy(fc.GatewayURL, fc.Token)
+	eng.Model = w.Mind
+	eng.Priority = "worker"
+	eng.Frame = w.Frame
+	if fc.Client != nil {
+		eng.Client = fc.Client
+	}
+	rep, err := eng.Chat(ctx, engine.Request{
+		Messages: []engine.Message{
+			{Role: "system", Content: "You are a precise session compactor. Output plain structured markdown with zero filler."},
+			{Role: "user", Content: prompt},
+		},
+		MaxTokens: maxTokens,
+		Think:     "off",
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	return rep.Content, nil
+}
+
+// MaybePrewarm speculatively pings configured compaction frames in the
+// background once prompt utilization crosses 60%, throttled by a 5-min cooldown.
+func (fc *FleetCompactor) MaybePrewarm(ctx context.Context) {
+	if !fc.Prewarm || len(fc.PreferredFrames) == 0 {
+		return
+	}
+	now := time.Now()
+	var due []string
+	fc.mu.Lock()
+	for _, f := range fc.PreferredFrames {
+		low := strings.ToLower(strings.TrimSpace(f))
+		if low == "" {
+			continue
+		}
+		if last, ok := fc.prewarmLastAt[low]; !ok || now.Sub(last) > 5*time.Minute {
+			fc.prewarmLastAt[low] = now
+			due = append(due, f)
+		}
+	}
+	fc.mu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	go func() {
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = fc.DiscoverWorkers(pctx)
+	}()
+}
+
+func formatNodesForCompaction(nodes []TreeNode) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		switch n.Role {
+		case "user":
+			fmt.Fprintf(&b, "[USER] %s\n", clipString(n.Content, 1200))
+		case "assistant":
+			if n.Content != "" {
+				fmt.Fprintf(&b, "[ASSISTANT] %s\n", clipString(n.Content, 1200))
+			}
+			for _, tc := range n.ToolCalls {
+				fmt.Fprintf(&b, "[TOOL_CALL] %s(%s)\n", tc.Function.Name, clipString(tc.Function.Arguments, 300))
+			}
+		case "tool":
+			fmt.Fprintf(&b, "[TOOL_RESULT %s] %s\n", n.ToolName, clipString(n.Content, 800))
+		case "compact":
+			fmt.Fprintf(&b, "[PRIOR_SUMMARY]\n%s\n", n.Content)
+		}
+	}
+	return b.String()
+}
+
+func splitEvenChunks(s string, k int) []string {
+	if k <= 1 || len(s) < 2 {
+		return []string{s}
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) < k {
+		return []string{s}
+	}
+	per := (len(lines) + k - 1) / k
+	var chunks []string
+	for i := 0; i < len(lines); i += per {
+		end := min(i+per, len(lines))
+		chunks = append(chunks, strings.Join(lines[i:end], "\n"))
+	}
+	return chunks
+}
