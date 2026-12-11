@@ -160,10 +160,54 @@ func repoMap(root string) string {
 		return nil
 	})
 	sort.Strings(files)
-	if len(files) > 80 {
-		files = append(files[:80], fmt.Sprintf("... (%d more files)", len(files)-80))
+	if len(files) <= 80 {
+		return "Workspace: " + root + "\nFiles:\n- " + strings.Join(files, "\n- ")
 	}
-	return "Workspace: " + root + "\nFiles:\n- " + strings.Join(files, "\n- ")
+	// Large repo: show root-level files + compact 2-level directory summary so
+	// src/ and tests/ are immediately visible instead of truncated behind .github/ or docs/.
+	var rootFiles []string
+	dirCounts := map[string]int{}
+	dirSample := map[string]string{}
+	for _, f := range files {
+		parts := strings.Split(f, "/")
+		if len(parts) == 1 {
+			rootFiles = append(rootFiles, f)
+			continue
+		}
+		key := parts[0]
+		if len(parts) >= 3 {
+			key = parts[0] + "/" + parts[1]
+		}
+		dirCounts[key]++
+		if dirSample[key] == "" {
+			dirSample[key] = f
+		}
+	}
+	dirs := make([]string, 0, len(dirCounts))
+	for k := range dirCounts {
+		dirs = append(dirs, k)
+	}
+	sort.Strings(dirs)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Workspace: %s (%d files total)\n", root, len(files))
+	if len(rootFiles) > 0 {
+		if len(rootFiles) > 20 {
+			rootFiles = append(rootFiles[:20], fmt.Sprintf("... (%d more root files)", len(rootFiles)-20))
+		}
+		b.WriteString("Root files:\n- " + strings.Join(rootFiles, "\n- ") + "\n")
+	}
+	b.WriteString("Directories:\n")
+	limit := len(dirs)
+	if limit > 60 {
+		limit = 60
+	}
+	for _, d := range dirs[:limit] {
+		fmt.Fprintf(&b, "- %s/ (%d files, e.g. %s)\n", d, dirCounts[d], dirSample[d])
+	}
+	if len(dirs) > limit {
+		fmt.Fprintf(&b, "- ... (%d more directories)\n", len(dirs)-limit)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func makeTool(name, desc string, props map[string]any, required []string) engine.Tool {
@@ -190,7 +234,7 @@ func toolDefs() []engine.Tool {
 			map[string]any{
 				"path":       map[string]any{"type": "string", "description": "Workspace-relative file path"},
 				"start_line": map[string]any{"type": "integer", "description": "1-based first line (default 1)"},
-				"end_line":   map[string]any{"type": "integer", "description": "1-based last line inclusive (default start_line+249)"},
+				"end_line":   map[string]any{"type": "integer", "description": "1-based last line inclusive (default start_line+399)"},
 			}, []string{"path"}),
 		makeTool("edit_file",
 			"Replace an exact target snippet in an existing file. Records an undo checkpoint and returns a unified diff.",
@@ -200,7 +244,7 @@ func toolDefs() []engine.Tool {
 				"replacement": map[string]any{"type": "string", "description": "Complete replacement text"},
 			}, []string{"path", "target", "replacement"}),
 		makeTool("write_file",
-			"Create a new file, overwrite a short file, or append chunks (append=true) inside the workspace. Keep each chunk <= 4000 bytes; use edit_file for large existing files.",
+			"Create a new file, overwrite a short file (<=80 lines), or append chunks (append=true). Overwriting existing files >80 lines is refused (always use edit_file). Keep new files/tests concise (<=4000 bytes per call).",
 			map[string]any{
 				"path":    map[string]any{"type": "string", "description": "Workspace-relative file path"},
 				"content": map[string]any{"type": "string", "description": "File contents (or chunk to append when append=true)"},
@@ -324,12 +368,13 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 
 	_, hasStart := args["start_line"]
 	_, hasEnd := args["end_line"]
-	// Large-file symbol map (BEEKEEPER_SYMBOLMAP): when reading a large code file
-	// without an explicit range, return its line-numbered symbol map + head preview
-	// so the model jumps directly to the relevant handlers.
-	if !hasStart && !hasEnd && (len(lines) > 300 || len(raw) > 12000) {
+	// Large-file symbol map (BEEKEEPER_SYMBOLMAP): for genuinely large files
+	// (>600 lines or >28 KiB) without an explicit range, return a symbol map +
+	// 80-line head preview so the model jumps directly to the relevant handlers.
+	// Medium files (<=600 lines) return directly in a single turn.
+	if !hasStart && !hasEnd && (len(lines) > 600 || len(raw) > 28000) {
 		if syms := keeper.ExtractSymbols(rel, text); len(syms) > 0 {
-			return keeper.ToolResult{Output: keeper.FormatSymbolMap(rel, text, 50)}
+			return keeper.ToolResult{Output: keeper.FormatSymbolMap(rel, text, 80)}
 		}
 	}
 
@@ -337,12 +382,12 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 	if start < 1 {
 		start = 1
 	}
-	end := intArg(args, "end_line", start+249)
+	end := intArg(args, "end_line", start+399)
 	if end < start {
 		end = start
 	}
-	if end-start > 399 {
-		end = start + 399
+	if end-start > 799 {
+		end = start + 799
 	}
 	if start > len(lines) {
 		return keeper.ToolResult{Output: fmt.Sprintf("%s: %d lines total (requested start_line %d)", rel, len(lines), start)}
@@ -352,11 +397,11 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "%s (lines %d-%d of %d):\n", rel, start, end, len(lines))
-	const maxBytes = 32 << 10
+	const maxBytes = 48 << 10
 	for i := start; i <= end; i++ {
 		line := fmt.Sprintf("%5d | %s\n", i, lines[i-1])
 		if out.Len()+len(line) > maxBytes {
-			fmt.Fprintf(&out, "... (truncated at 32 KiB; call read_file with start_line=%d to continue)\n", i)
+			fmt.Fprintf(&out, "... (truncated at 48 KiB; call read_file with start_line=%d to continue)\n", i)
 			break
 		}
 		out.WriteString(line)
@@ -495,8 +540,10 @@ func (r *toolRunner) grep(args map[string]any) keeper.ToolResult {
 			}
 			return nil
 		}
+		rel, _ := filepath.Rel(r.root, p)
+		relSlash := filepath.ToSlash(rel)
 		if glob != "" {
-			if ok, _ := filepath.Match(glob, d.Name()); !ok {
+			if !matchGlob(glob, relSlash, d.Name()) {
 				return nil
 			}
 		}
@@ -505,7 +552,6 @@ func (r *toolRunner) grep(args map[string]any) keeper.ToolResult {
 			return nil
 		}
 		defer f.Close()
-		rel, _ := filepath.Rel(r.root, p)
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 64<<10), 1<<20)
 		ln := 0
@@ -615,6 +661,33 @@ func (r *toolRunner) runShell(ctx context.Context, args map[string]any, isCheck 
 		}
 	}
 	return res
+}
+
+func matchGlob(glob, relSlash, baseName string) bool {
+	if !strings.Contains(glob, "/") {
+		ok, _ := filepath.Match(glob, baseName)
+		return ok
+	}
+	pat := filepath.ToSlash(glob)
+	pat = strings.TrimPrefix(pat, "./")
+	for strings.HasPrefix(pat, "**/") {
+		pat = strings.TrimPrefix(pat, "**/")
+	}
+	if ok, _ := filepath.Match(pat, relSlash); ok {
+		return true
+	}
+	if !strings.Contains(pat, "/") {
+		ok, _ := filepath.Match(pat, baseName)
+		return ok
+	}
+	// Allow matching suffix segments for patterns like "tests/*.py" inside "pkg/tests/a.py".
+	parts := strings.Split(relSlash, "/")
+	for i := 1; i < len(parts); i++ {
+		if ok, _ := filepath.Match(pat, strings.Join(parts[i:], "/")); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func clipText(s string, maxBytes int) string {

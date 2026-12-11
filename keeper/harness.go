@@ -212,8 +212,24 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	lastCheckFailed := false
 	lastCheckSummary := ""
 	verifyNudges := 0
+	edgeVerifyNudges := 0
 	emptyStartNudges := 0
 	toolJSONRetries := 0
+	hasEditTool := hasAnyTool(h.cfg.Tools, "edit_file", "write_file")
+	hasShellTool := hasAnyTool(h.cfg.Tools, "run_shell", "run_check")
+	editsMade := 0
+	checksRun := 0
+	pureReadStreak := 0
+	readBudgetNudged := false
+	noEditStepNudged := false
+	failSpinCount := 0
+	failSpinNudged := false
+	deadlineNudged := false
+	turnStart := time.Now()
+	var totalBudget time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		totalBudget = time.Until(dl)
+	}
 	var lastText string
 
 	for step := 0; step < h.cfg.MaxSteps; step++ {
@@ -364,6 +380,26 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					}
 					continue
 				}
+				// Guard 2b (v8): Eager single-check exit gate — if the agent edited files,
+				// ran only ONE test command (often just a minimal visible smoke test), and
+				// still has plenty of time left, require one concise boundary/edge-case check
+				// before declaring done (without editing working code unless a check fails).
+				remOK := true
+				if dl, ok := ctx.Deadline(); ok {
+					remOK = time.Until(dl) > 50*time.Second
+				}
+				if editsMade > 0 && checksRun == 1 && !dirtySinceCheck && !lastCheckFailed &&
+					verifyNudges == 0 && edgeVerifyNudges == 0 && hasShellTool && remOK && step+3 < h.cfg.MaxSteps {
+					edgeVerifyNudges++
+					h.Emit(Event{Kind: "fact", Text: "requesting concise boundary/edge-case check before exit"})
+					if _, err := h.cfg.Store.Append(TreeNode{
+						Role:    "user",
+						Content: fmt.Sprintf("[%s: before finishing, run ONE concise run_shell check (e.g. a short inline test script, not a giant file) testing tricky boundary/edge cases from every requirement in the prompt (negative/backwards inputs, empty/zero values, exact boundaries, invalid inputs). Only edit code if a case fails.]", h.label),
+					}); err != nil {
+						return lastText, err
+					}
+					continue
+				}
 			}
 
 			if !hadGreenCheck && h.cfg.ClaimsCheck != nil && h.cfg.ClaimsCheck(text) {
@@ -374,11 +410,12 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			return lastText, nil
 		}
 
-		for _, tc := range rep.ToolCalls {
+		for tcIdx, tc := range rep.ToolCalls {
 			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
 			h.Emit(Event{Kind: "tool_call", Tool: tc.Function.Name, Args: clipString(tc.Function.Arguments, 240)})
 
 			var res ToolResult
+			var mutatingShell bool
 			if seenIdentical[sig] >= 3 {
 				// Arm D: only refuse & withhold after 3 prior IDENTICAL-OUTPUT runs of the
 				// exact same call with no intervening edits or mutations (preserves Band-1 KV cache!).
@@ -413,7 +450,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 
 				// Progress-exempt rule: any successful file edit/write or mutating shell command
 				// clears repeat exhaustion so subsequent checks/reads run freely.
-				mutatingShell := tc.Function.Name == "run_shell" && looksLikeMutatingShell(tc.Function.Arguments)
+				mutatingShell = tc.Function.Name == "run_shell" && looksLikeMutatingShell(tc.Function.Arguments)
 				if res.Diff != "" || mutatingShell {
 					if res.Diff != "" {
 						dirtySinceCheck = true
@@ -451,16 +488,75 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			}
 
 			if res.Check != nil {
+				checksRun++
 				if res.Check.Passed {
 					hadGreenCheck = true
 					dirtySinceCheck = false
 					lastCheckFailed = false
 					lastCheckSummary = ""
+					failSpinCount = 0
+					failSpinNudged = false
 				} else {
 					lastCheckFailed = true
 					lastCheckSummary = fmt.Sprintf("cmd=%q exit=%d", res.Check.Command, res.Check.ExitCode)
+					failSpinCount = 0
+					failSpinNudged = false
 				}
 			}
+			if res.Diff != "" || mutatingShell {
+				editsMade++
+				pureReadStreak = 0
+				failSpinCount = 0
+				failSpinNudged = false
+			} else if res.Check != nil {
+				pureReadStreak = 0
+			} else if isPureReadTool(tc.Function.Name) {
+				pureReadStreak++
+				if lastCheckFailed {
+					failSpinCount++
+				}
+			} else {
+				pureReadStreak = 0
+				if lastCheckFailed {
+					failSpinCount++
+				}
+			}
+
+			// Hard Mechanisms (runtime circuit breakers; zero Band-1 prompt bloat):
+			if tcIdx == len(rep.ToolCalls)-1 {
+				// 1. Deadline-aware time-budget warning (fires once when <=max(40s, 22% budget) remains).
+				if dl, ok := ctx.Deadline(); ok && !deadlineNudged && time.Since(turnStart) > 20*time.Second {
+					rem := time.Until(dl)
+					thresh := 40 * time.Second
+					if pct := (totalBudget * 22) / 100; pct > thresh {
+						thresh = pct
+					}
+					if rem > 0 && rem <= thresh {
+						deadlineNudged = true
+						h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("deadline warning (~%ds left)", int(rem.Seconds()))})
+						res.Output += fmt.Sprintf("\n[%s: ~%ds remaining — stop exploratory debugging, apply your pending source fix with edit_file now, and re-run verification.]", h.label, int(rem.Seconds()))
+					}
+				}
+				// 2. Post-failure debug-spin breaker (stops 5+ consecutive print-debug loops after a failing test).
+				if hasEditTool && lastCheckFailed && failSpinCount >= 3 && !failSpinNudged {
+					failSpinNudged = true
+					h.Emit(Event{Kind: "fact", Text: "nudging after post-failure debug spin with no source edit"})
+					res.Output += fmt.Sprintf("\n[%s: %d debug/read calls since the last failing test with no edit — apply the targeted fix with edit_file now and re-run the test.]", h.label, failSpinCount)
+				}
+				// 3. Pure-read analysis-paralysis breaker (0 edits so far).
+				if hasEditTool && editsMade == 0 {
+					if checksRun == 0 && pureReadStreak >= 6 && !readBudgetNudged {
+						readBudgetNudged = true
+						h.Emit(Event{Kind: "fact", Text: "nudging after pure-read streak with no test or edit"})
+						res.Output += fmt.Sprintf("\n[%s: %d read/search calls with no test run or edit yet — reproduce the failing test via run_shell/run_check or edit the target file now.]", h.label, pureReadStreak)
+					} else if step >= 10 && !noEditStepNudged {
+						noEditStepNudged = true
+						h.Emit(Event{Kind: "fact", Text: "nudging after 10+ steps with 0 edits"})
+						res.Output += fmt.Sprintf("\n[%s: step %d with 0 file edits so far — stop browsing and apply your best targeted edit now, then verify with tests.]", h.label, step+1)
+					}
+				}
+			}
+
 			if res.Diff != "" {
 				h.Emit(Event{Kind: "diff", Tool: tc.Function.Name, Diff: res.Diff})
 			}
@@ -567,6 +663,17 @@ func isPureReadTool(name string) bool {
 	default:
 		return false
 	}
+}
+
+func hasAnyTool(tools []engine.Tool, names ...string) bool {
+	for _, t := range tools {
+		for _, n := range names {
+			if t.Function.Name == n {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func filterTools(tools []engine.Tool, withheld map[string]bool) []engine.Tool {

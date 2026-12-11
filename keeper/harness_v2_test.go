@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -508,5 +509,100 @@ func TestCheckWriteGuardAndReadDedup(t *testing.T) {
 	// Call 1 executes, call 2 is deduplicated (0 exec), edit resets dedup, call 4 executes -> total 2!
 	if readExecs != 2 {
 		t.Fatalf("expected exactly 2 read_file executions (2nd deduplicated, 4th ran after edit), got %d", readExecs)
+	}
+}
+
+func TestPureReadBudgetBreaker(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replies []engine.Reply
+	for i := 1; i <= 7; i++ {
+		replies = append(replies, engine.Reply{
+			ToolCalls: []engine.ToolCall{mkCall(fmt.Sprintf("r%d", i), "read_file", fmt.Sprintf(`{"path":"f%d.py"}`, i))},
+		})
+	}
+	replies = append(replies, engine.Reply{Content: "Finished."})
+	eng := &mockEng{replies: replies}
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("read_file"), mkTool("edit_file")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		ExecTool: func(_ context.Context, _ string, args string, _ bool) ToolResult {
+			return ToolResult{Output: "body:" + args}
+		},
+	})
+	if _, err := h.Turn(context.Background(), "fix bug"); err != nil {
+		t.Fatal(err)
+	}
+	nudges := 0
+	for _, m := range store.Messages() {
+		if m.Role == "tool" && strings.Contains(m.Content, "read/search calls with no test run or edit yet") {
+			nudges++
+		}
+	}
+	if nudges != 1 {
+		t.Fatalf("expected exactly 1 pure-read budget nudge at streak 6, got %d", nudges)
+	}
+}
+
+func TestV8FailSpinAndEdgeCaseGate(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEng{replies: []engine.Reply{
+		{ToolCalls: []engine.ToolCall{mkCall("1", "run_check", `{}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("2", "run_shell", `{"command":"python3 -c 'print(1)'"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("3", "run_shell", `{"command":"python3 -c 'print(2)'"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("4", "run_shell", `{"command":"python3 -c 'print(3)'"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("5", "edit_file", `{"path":"a.py"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("6", "run_check", `{}`)}},
+		{Content: "All done."},
+		{ToolCalls: []engine.ToolCall{mkCall("7", "run_shell", `{"command":"python3 -c 'assert True'"}`)}},
+		{Content: "Verified edge cases and done."},
+	}}
+	checkN := 0
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("edit_file"), mkTool("run_shell"), mkTool("run_check")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		ExecTool: func(_ context.Context, name, _ string, _ bool) ToolResult {
+			switch name {
+			case "run_check":
+				checkN++
+				if checkN == 1 {
+					return ToolResult{Output: "FAIL", Check: &CheckReceipt{Command: "pytest", ExitCode: 1, Passed: false, At: time.Now()}}
+				}
+				return ToolResult{Output: "OK", Check: &CheckReceipt{Command: "pytest", ExitCode: 0, Passed: true, At: time.Now()}}
+			case "edit_file":
+				return ToolResult{Output: "edited", Diff: "-a\n+b\n"}
+			default:
+				return ToolResult{Output: "ok"}
+			}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "fix bug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spinNudges := 0
+	for _, m := range store.Messages() {
+		if m.Role == "tool" && strings.Contains(m.Content, "debug/read calls since the last failing test") {
+			spinNudges++
+		}
+	}
+	if spinNudges != 1 {
+		t.Fatalf("expected 1 fail-spin nudge, got %d", spinNudges)
+	}
+	if !strings.Contains(ans, "All done.") && !strings.Contains(ans, "Verified edge cases") {
+		t.Fatalf("unexpected final answer: %q", ans)
 	}
 }
