@@ -397,12 +397,45 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		r.Header.Set("X-Easy-Sampler", q.Sampler)
 	}
 	start := time.Now()
-	resp, err := e.Client.Do(r)
-	if err != nil {
-		if ctx.Err() != nil {
-			return Reply{Finish: "stopped", Numbers: Numbers{Cached: -1, Took: time.Since(start)}}, nil
+	var resp *http.Response
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			r, err = e.req(ctx, "POST", "/v1/chat/completions", body)
+			if err != nil {
+				return Reply{}, err
+			}
+			if q.Sampler != "" {
+				r.Header.Set("X-Easy-Sampler", q.Sampler)
+			}
 		}
-		return Reply{}, err
+		resp, err = e.Client.Do(r)
+		if err != nil {
+			if ctx.Err() != nil {
+				return Reply{Finish: "stopped", Numbers: Numbers{Cached: -1, Took: time.Since(start)}}, nil
+			}
+			if attempt < 2 && isTransientTransportErr(err) {
+				backoff := time.Duration(1500*(1<<attempt)) * time.Millisecond
+				select {
+				case <-ctx.Done():
+					return Reply{Finish: "stopped", Numbers: Numbers{Cached: -1, Took: time.Since(start)}}, nil
+				case <-time.After(backoff):
+					continue
+				}
+			}
+			return Reply{}, err
+		}
+		if (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout) && attempt < 2 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			backoff := time.Duration(1500*(1<<attempt)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return Reply{Finish: "stopped", Numbers: Numbers{Cached: -1, Took: time.Since(start)}}, nil
+			case <-time.After(backoff):
+				continue
+			}
+		}
+		break
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound && e.held != nil && !q.again {
@@ -422,6 +455,20 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		return Reply{}, refusal(resp)
 	}
 	return e.read(ctx, resp, start, onDelta, q.OnTool)
+}
+
+func isTransientTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "eof") ||
+		strings.Contains(s, "connection reset") ||
+		strings.Contains(s, "broken pipe") ||
+		strings.Contains(s, "connection refused")
 }
 
 // read reads a streamed answer. A stream that ends before its end (no

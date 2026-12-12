@@ -31,10 +31,12 @@ func main() {
 		workdir    = flag.String("workdir", ".", "workspace directory")
 		promptFlag = flag.String("prompt", "", "prompt text")
 		promptFile = flag.String("prompt-file", "", "file containing prompt text")
-		sessionDir = flag.String("session-dir", "", "session dir (defaults to temp dir)")
-		maxSteps   = flag.Int("max-steps", 40, "max tool steps per turn")
-		timeoutSec = flag.Int("timeout", 240, "overall wall timeout seconds")
-		ctxLen     = flag.Int("ctx", 262144, "context length")
+		sessionDir        = flag.String("session-dir", "", "session dir (defaults to temp dir)")
+		maxSteps          = flag.Int("max-steps", 45, "max tool steps per turn")
+		maxGenTokens      = flag.Int("max-gen-tokens", 0, "hardware-invariant completion token budget (0 = unlimited)")
+		maxUncachedTokens = flag.Int("max-uncached-tokens", 0, "hardware-invariant uncached prompt token budget (0 = unlimited)")
+		timeoutSec        = flag.Int("timeout", 240, "overall wall timeout seconds (hang safety fuse)")
+		ctxLen            = flag.Int("ctx", 262144, "context length")
 	)
 	flag.Parse()
 
@@ -92,11 +94,13 @@ func main() {
 	band1 := buildBand1(absWork)
 
 	h := keeper.NewHarness(keeper.HarnessConfig{
-		Store:    store,
-		Band1:    band1,
-		Tools:    toolDefs(),
-		Label:    "beeKeeper",
-		MaxSteps: *maxSteps,
+		Store:                   store,
+		Band1:                   band1,
+		Tools:                   toolDefs(),
+		Label:                   "beeKeeper",
+		MaxSteps:                *maxSteps,
+		MaxGenTokens:            *maxGenTokens,
+		MaxUncachedPromptTokens: *maxUncachedTokens,
 		Engine: func() (engine.Engine, string, int) {
 			return eng, *model, activeCtx
 		},

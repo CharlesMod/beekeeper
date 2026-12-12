@@ -606,3 +606,103 @@ func TestV8FailSpinAndEdgeCaseGate(t *testing.T) {
 		t.Fatalf("unexpected final answer: %q", ans)
 	}
 }
+
+func TestV9HardwareInvariantBudgetAndNarrowPytestGate(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEng{replies: []engine.Reply{
+		{Numbers: engine.Numbers{Prompt: 1000, Cached: 0, Completion: 400}, ToolCalls: []engine.ToolCall{mkCall("1", "edit_file", `{"path":"a.py"}`)}},
+		{Numbers: engine.Numbers{Prompt: 1200, Cached: 1000, Completion: 400}, ToolCalls: []engine.ToolCall{mkCall("2", "run_check", `{"command":"pytest-verify tests/test_foo.py::test_bar"}`)}},
+		{Numbers: engine.Numbers{Prompt: 1400, Cached: 1200, Completion: 300}, Content: "Done."},
+		{Numbers: engine.Numbers{Prompt: 1600, Cached: 1400, Completion: 300}, ToolCalls: []engine.ToolCall{mkCall("3", "run_check", `{"command":"pytest-verify tests/test_foo.py"}`)}},
+		{Numbers: engine.Numbers{Prompt: 1800, Cached: 1600, Completion: 100}, Content: "Verified full module."},
+	}}
+	h := NewHarness(HarnessConfig{
+		Store:                   store,
+		Band1:                   "sys",
+		Tools:                   []engine.Tool{mkTool("edit_file"), mkTool("run_shell"), mkTool("run_check")},
+		MaxGenTokens:            3000,
+		MaxUncachedPromptTokens: 20000,
+		Engine:                  func() (engine.Engine, string, int) { return eng, "qwen4", 32768 },
+		ExecTool: func(_ context.Context, name, args string, _ bool) ToolResult {
+			if name == "edit_file" {
+				return ToolResult{Output: "edited", Diff: "-a\n+b\n"}
+			}
+			cmd := "pytest-verify tests/test_foo.py::test_bar"
+			if !strings.Contains(args, "::") {
+				cmd = "pytest-verify tests/test_foo.py"
+			}
+			return ToolResult{Output: "1 passed", Check: &CheckReceipt{Command: cmd, ExitCode: 0, Passed: true, At: time.Now()}}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "fix foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ans, "Verified full module") {
+		t.Fatalf("expected narrow pytest enclosing-module gate to fire, got %q", ans)
+	}
+	foundEnclosing := false
+	for _, m := range store.Messages() {
+		if m.Role == "user" && strings.Contains(m.Content, "tests/test_foo.py") {
+			foundEnclosing = true
+		}
+	}
+	if !foundEnclosing {
+		t.Fatalf("expected enclosing test file tests/test_foo.py in anti-overfit nudge")
+	}
+}
+
+func TestV9ZeroProgressStallResetAndCleanStop(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replies []engine.Reply
+	for i := 1; i <= 7; i++ {
+		replies = append(replies,
+			engine.Reply{ToolCalls: []engine.ToolCall{mkCall(fmt.Sprintf("e%d", i), "edit_file", fmt.Sprintf(`{"path":"a.py","v":%d}`, i))}},
+			engine.Reply{ToolCalls: []engine.ToolCall{mkCall(fmt.Sprintf("c%d", i), "run_check", `{}`)}},
+		)
+	}
+	eng := &mockEng{replies: replies}
+	h := NewHarness(HarnessConfig{
+		Store:  store,
+		Band1:  "sys",
+		Tools:  []engine.Tool{mkTool("edit_file"), mkTool("run_check")},
+		Engine: func() (engine.Engine, string, int) { return eng, "qwen4", 32768 },
+		ExecTool: func(_ context.Context, name, _ string, _ bool) ToolResult {
+			if name == "edit_file" {
+				return ToolResult{Output: "edited", Diff: "-a\n+b\n"}
+			}
+			return ToolResult{
+				Output: "FAILED tests/test_x.py::test_one - AssertionError: 1 != 2\n1 failed in 0.42s",
+				Check: &CheckReceipt{
+					Command:  "pytest",
+					ExitCode: 1,
+					Passed:   false,
+					Output:   "FAILED tests/test_x.py::test_one - AssertionError: 1 != 2\n1 failed in 0.42s",
+					At:       time.Now(),
+				},
+			}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "fix impossible")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ans, "STALLED") {
+		t.Fatalf("expected clean STALLED termination, got %q", ans)
+	}
+	resets := 0
+	for _, m := range store.Messages() {
+		if m.Role == "tool" && strings.Contains(m.Content, "STALL — last 3 edit/check cycles") {
+			resets++
+		}
+	}
+	if resets != 1 {
+		t.Fatalf("expected 1 hypothesis reset before clean STALLED exit, got %d", resets)
+	}
+}

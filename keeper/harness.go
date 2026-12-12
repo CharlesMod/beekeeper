@@ -93,6 +93,12 @@ type HarnessConfig struct {
 	OnEvent func(Event)
 	// MaxSteps caps tool iterations per user turn (default 40).
 	MaxSteps int
+	// MaxGenTokens caps cumulative completion tokens across a Turn (0 = unlimited).
+	// Enables frame-speed-independent compute budgets across heterogeneous GPUs.
+	MaxGenTokens int
+	// MaxUncachedPromptTokens caps cumulative uncached prompt tokens across a Turn (0 = unlimited).
+	// Charges KV-cache-busting harnesses for real prefill compute while rewarding cached prefixes.
+	MaxUncachedPromptTokens int
 	// DisableVerifyNudge disables the post-edit verification continuation nudge.
 	DisableVerifyNudge bool
 }
@@ -225,16 +231,36 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	failSpinCount := 0
 	failSpinNudged := false
 	deadlineNudged := false
+	totalGenTokens := 0
+	totalUncachedPromptTokens := 0
+	lastCheckCmd := ""
+	seenReadKeys := map[string]bool{}
+	newReadsSinceFail := 0
+	lastFailSig := ""
+	prevFailSig := ""
+	zeroProgStreak := 0
+	hypothesisResetDone := false
 	turnStart := time.Now()
 	var totalBudget time.Duration
 	if dl, ok := ctx.Deadline(); ok {
 		totalBudget = time.Until(dl)
 	}
+	hasComputeBudget := h.cfg.MaxGenTokens > 0 || h.cfg.MaxUncachedPromptTokens > 0
 	var lastText string
 
 	for step := 0; step < h.cfg.MaxSteps; step++ {
 		if ctx.Err() != nil {
 			return lastText, ctx.Err()
+		}
+		if h.cfg.MaxGenTokens > 0 && totalGenTokens >= h.cfg.MaxGenTokens {
+			warn := fmt.Sprintf("[%s: reached hardware-invariant gen token budget (%d/%d tokens)]", h.label, totalGenTokens, h.cfg.MaxGenTokens)
+			h.Emit(Event{Kind: "warning", Text: warn})
+			return lastText + "\n" + warn, nil
+		}
+		if h.cfg.MaxUncachedPromptTokens > 0 && totalUncachedPromptTokens >= h.cfg.MaxUncachedPromptTokens {
+			warn := fmt.Sprintf("[%s: reached hardware-invariant uncached prefill budget (%d/%d tokens)]", h.label, totalUncachedPromptTokens, h.cfg.MaxUncachedPromptTokens)
+			h.Emit(Event{Kind: "warning", Text: warn})
+			return lastText + "\n" + warn, nil
 		}
 		msgs := h.buildWindow()
 		eng, model, ctxLen := h.cfg.Engine()
@@ -277,6 +303,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			GenTokens:     rep.Numbers.Completion,
 			ContextLength: ctxLen,
 			Took:          rep.Numbers.Took,
+		}
+		if rep.Numbers.Completion > 0 {
+			totalGenTokens += rep.Numbers.Completion
+		}
+		if rep.Numbers.Prompt > 0 {
+			uncached := rep.Numbers.Prompt
+			if rep.Numbers.Cached > 0 && rep.Numbers.Cached < uncached {
+				uncached -= rep.Numbers.Cached
+			} else if rep.Numbers.Cached >= uncached {
+				uncached = 0
+			}
+			totalUncachedPromptTokens += uncached
 		}
 		h.mu.Lock()
 		h.lastNums = nums
@@ -380,21 +418,34 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					}
 					continue
 				}
-				// Guard 2b (v8): Eager single-check exit gate — if the agent edited files,
-				// ran only ONE test command (often just a minimal visible smoke test), and
-				// still has plenty of time left, require one concise boundary/edge-case check
-				// before declaring done (without editing working code unless a check fails).
+				// Guard 2b (v8/v9): Hidden-test generalization & boundary gate — if the agent
+				// edited files and only ran ONE check (or only ran a narrow `::test_foo` node),
+				// require ONE concise enclosing-module / boundary-case check before declaring
+				// done (without editing working code unless a check fails). Uses frame-invariant
+				// compute budget when configured, falling back to wall deadline otherwise.
 				remOK := true
-				if dl, ok := ctx.Deadline(); ok {
+				if hasComputeBudget {
+					if h.cfg.MaxGenTokens > 0 && (h.cfg.MaxGenTokens-totalGenTokens)*4 < h.cfg.MaxGenTokens {
+						remOK = false
+					}
+					if h.cfg.MaxUncachedPromptTokens > 0 && (h.cfg.MaxUncachedPromptTokens-totalUncachedPromptTokens)*4 < h.cfg.MaxUncachedPromptTokens {
+						remOK = false
+					}
+				} else if dl, ok := ctx.Deadline(); ok {
 					remOK = time.Until(dl) > 50*time.Second
 				}
-				if editsMade > 0 && checksRun == 1 && !dirtySinceCheck && !lastCheckFailed &&
+				narrowFile := extractNarrowPytestFile(lastCheckCmd)
+				if editsMade > 0 && (checksRun == 1 || narrowFile != "") && !dirtySinceCheck && !lastCheckFailed &&
 					verifyNudges == 0 && edgeVerifyNudges == 0 && hasShellTool && remOK && step+3 < h.cfg.MaxSteps {
 					edgeVerifyNudges++
-					h.Emit(Event{Kind: "fact", Text: "requesting concise boundary/edge-case check before exit"})
+					h.Emit(Event{Kind: "fact", Text: "requesting enclosing-module / boundary check before exit"})
+					nudge := fmt.Sprintf("[%s: before finishing, run ONE concise run_shell check (e.g. a short inline test script, not a giant file) testing tricky boundary/edge cases from every requirement in the prompt (negative/backwards inputs, empty/zero values, exact boundaries, invalid inputs). Only edit code if a case fails.]", h.label)
+					if narrowFile != "" {
+						nudge = fmt.Sprintf("[%s: you only verified a single narrow test node. Before finishing, run the enclosing test module (%s) via pytest-verify (or pytest) AND check tricky boundary/edge cases for regressions. Only edit code if a test fails.]", h.label, narrowFile)
+					}
 					if _, err := h.cfg.Store.Append(TreeNode{
 						Role:    "user",
-						Content: fmt.Sprintf("[%s: before finishing, run ONE concise run_shell check (e.g. a short inline test script, not a giant file) testing tricky boundary/edge cases from every requirement in the prompt (negative/backwards inputs, empty/zero values, exact boundaries, invalid inputs). Only edit code if a case fails.]", h.label),
+						Content: nudge,
 					}); err != nil {
 						return lastText, err
 					}
@@ -487,8 +538,10 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				}
 			}
 
+			stalledOut := false
 			if res.Check != nil {
 				checksRun++
+				lastCheckCmd = res.Check.Command
 				if res.Check.Passed {
 					hadGreenCheck = true
 					dirtySinceCheck = false
@@ -496,11 +549,28 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					lastCheckSummary = ""
 					failSpinCount = 0
 					failSpinNudged = false
+					zeroProgStreak = 0
+					lastFailSig = ""
+					prevFailSig = ""
+					newReadsSinceFail = 0
 				} else {
 					lastCheckFailed = true
 					lastCheckSummary = fmt.Sprintf("cmd=%q exit=%d", res.Check.Command, res.Check.ExitCode)
 					failSpinCount = 0
 					failSpinNudged = false
+					// Mechanical zero-progress detector (v9): hash normalized failure lines.
+					// If consecutive failing checks repeat the exact same failure signature
+					// (or oscillate A->B->A) with no new code explored, trigger a hypothesis
+					// reset first, then stop cleanly as STALLED if still stuck.
+					fsig := checkFailureSignature(res.Check.Output)
+					if editsMade > 0 && fsig != "" && (fsig == lastFailSig || (prevFailSig != "" && fsig == prevFailSig)) && newReadsSinceFail == 0 {
+						zeroProgStreak++
+					} else if fsig != lastFailSig {
+						zeroProgStreak = 0
+					}
+					prevFailSig = lastFailSig
+					lastFailSig = fsig
+					newReadsSinceFail = 0
 				}
 			}
 			if res.Diff != "" || mutatingShell {
@@ -512,6 +582,12 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				pureReadStreak = 0
 			} else if isPureReadTool(tc.Function.Name) {
 				pureReadStreak++
+				if !seenReadKeys[sig] {
+					seenReadKeys[sig] = true
+					if lastCheckFailed {
+						newReadsSinceFail++
+					}
+				}
 				if lastCheckFailed {
 					failSpinCount++
 				}
@@ -524,17 +600,43 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 
 			// Hard Mechanisms (runtime circuit breakers; zero Band-1 prompt bloat):
 			if tcIdx == len(rep.ToolCalls)-1 {
-				// 1. Deadline-aware time-budget warning (fires once when <=max(40s, 22% budget) remains).
-				if dl, ok := ctx.Deadline(); ok && !deadlineNudged && time.Since(turnStart) > 20*time.Second {
-					rem := time.Until(dl)
-					thresh := 40 * time.Second
-					if pct := (totalBudget * 22) / 100; pct > thresh {
-						thresh = pct
+				// 0. Zero-progress stall detector (v9): 1-shot hypothesis reset on 3 identical
+				// failing-check cycles; clean STALLED exit if 2 more zero-progress cycles follow.
+				if res.Check != nil && !res.Check.Passed && editsMade > 0 {
+					if !hypothesisResetDone && zeroProgStreak >= 3 {
+						hypothesisResetDone = true
+						zeroProgStreak = 0
+						h.Emit(Event{Kind: "fact", Text: "zero-progress stall detected; injecting hypothesis reset"})
+						res.Output += fmt.Sprintf("\n[%s: STALL — last 3 edit/check cycles produced the exact same failure signature with no new code read. Stop patching around your current edit; inspect an unread caller/definition or revert and try a fundamentally different root cause.]", h.label)
+					} else if hypothesisResetDone && zeroProgStreak >= 2 {
+						stalledOut = true
 					}
-					if rem > 0 && rem <= thresh {
-						deadlineNudged = true
-						h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("deadline warning (~%ds left)", int(rem.Seconds()))})
-						res.Output += fmt.Sprintf("\n[%s: ~%ds remaining — stop exploratory debugging, apply your pending source fix with edit_file now, and re-run verification.]", h.label, int(rem.Seconds()))
+				}
+				// 1. Hardware-invariant compute-budget warning (fires once when <=22% budget remains).
+				// Uses token/step budgets when configured so pacing is identical across fast & slow frames,
+				// falling back to ctx.Deadline() only when no token budget is set.
+				if !deadlineNudged {
+					if hasComputeBudget {
+						genLow := h.cfg.MaxGenTokens > 0 && (h.cfg.MaxGenTokens-totalGenTokens)*100 <= h.cfg.MaxGenTokens*22
+						preLow := h.cfg.MaxUncachedPromptTokens > 0 && (h.cfg.MaxUncachedPromptTokens-totalUncachedPromptTokens)*100 <= h.cfg.MaxUncachedPromptTokens*22
+						stepsRem := h.cfg.MaxSteps - (step + 1)
+						stepLow := h.cfg.MaxSteps >= 15 && stepsRem*100 <= h.cfg.MaxSteps*22
+						if genLow || preLow || stepLow {
+							deadlineNudged = true
+							h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("compute budget warning (gen=%d/%d steps_left=%d)", totalGenTokens, h.cfg.MaxGenTokens, stepsRem)})
+							res.Output += fmt.Sprintf("\n[%s: <=22%% compute budget remaining (steps left=%d) — stop exploratory debugging, apply your best targeted fix with edit_file now, and re-run verification.]", h.label, stepsRem)
+						}
+					} else if dl, ok := ctx.Deadline(); ok && time.Since(turnStart) > 20*time.Second {
+						rem := time.Until(dl)
+						thresh := 40 * time.Second
+						if pct := (totalBudget * 22) / 100; pct > thresh {
+							thresh = pct
+						}
+						if rem > 0 && rem <= thresh {
+							deadlineNudged = true
+							h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("deadline warning (~%ds left)", int(rem.Seconds()))})
+							res.Output += fmt.Sprintf("\n[%s: ~%ds remaining — stop exploratory debugging, apply your pending source fix with edit_file now, and re-run verification.]", h.label, int(rem.Seconds()))
+						}
 					}
 				}
 				// 2. Post-failure debug-spin breaker (stops 5+ consecutive print-debug loops after a failing test).
@@ -573,6 +675,11 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				ToolName:   tc.Function.Name,
 			}); err != nil {
 				return lastText, err
+			}
+			if stalledOut {
+				warn := fmt.Sprintf("[%s: STALLED — zero test-failure progress after hypothesis reset; stopping cleanly]", h.label)
+				h.Emit(Event{Kind: "warning", Text: warn})
+				return lastText + "\n" + warn, nil
 			}
 		}
 	}
@@ -726,6 +833,62 @@ func isTruncatedToolCallErr(err error) bool {
 func shortHash(s string) string {
 	sum := sha1.Sum([]byte(s))
 	return hex.EncodeToString(sum[:6])
+}
+
+var timingNoiseRe = regexp.MustCompile(`\b\d+\.\d+s\b`)
+var narrowPytestRe = regexp.MustCompile(`([A-Za-z0-9_./-]+\.py)::[A-Za-z0-9_.:-]+`)
+
+// checkFailureSignature extracts a timing-stripped hash of key failure/error lines
+// from test output so identical failure loops are detected deterministically.
+func checkFailureSignature(output string) string {
+	var sigLines []string
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "FAILED ") ||
+			strings.HasPrefix(line, "ERROR ") ||
+			strings.HasPrefix(line, "E   ") ||
+			strings.HasPrefix(line, "--- FAIL:") ||
+			strings.Contains(line, "AssertionError") ||
+			strings.Contains(line, "TypeError:") ||
+			strings.Contains(line, "ValueError:") ||
+			strings.Contains(line, "AttributeError:") ||
+			strings.Contains(line, "KeyError:") ||
+			strings.Contains(line, " failed") {
+			norm := timingNoiseRe.ReplaceAllString(line, "Xs")
+			sigLines = append(sigLines, norm)
+			if len(sigLines) >= 12 {
+				break
+			}
+		}
+	}
+	if len(sigLines) == 0 {
+		trimmed := strings.TrimSpace(timingNoiseRe.ReplaceAllString(output, "Xs"))
+		if trimmed == "" {
+			return ""
+		}
+		if len(trimmed) > 512 {
+			trimmed = trimmed[len(trimmed)-512:]
+		}
+		return shortHash(trimmed)
+	}
+	return shortHash(strings.Join(sigLines, "\n"))
+}
+
+// extractNarrowPytestFile returns the enclosing test file when a command targeted
+// a single pytest node (e.g. `pytest-verify tests/foo_test.py::TestA::test_b`),
+// and "" when the command already ran a whole file or directory.
+func extractNarrowPytestFile(cmd string) string {
+	if !strings.Contains(cmd, "pytest") {
+		return ""
+	}
+	m := narrowPytestRe.FindStringSubmatch(cmd)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
 }
 
 var testClaimRe = regexp.MustCompile(`(?i)\b(all tests pass(?:ed|ing)?|tests? (?:now )?pass(?:ed|ing)?|build succeeded|compiled cleanly|go test .* passed)\b`)
