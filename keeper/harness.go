@@ -343,6 +343,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	toolJSONRetries := 0
 	hasEditTool := hasAnyTool(h.cfg.Tools, "edit_file", "write_file")
 	hasShellTool := hasAnyTool(h.cfg.Tools, "run_shell", "run_check")
+	hasWebSearch := hasAnyTool(h.cfg.Tools, "web_search")
+	consecutiveShellMisses := 0
+	webSearchNudged := false
 	editsMade := 0
 	checksRun := 0
 	pureReadStreak := 0
@@ -759,9 +762,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					}
 				}
 
-				// Progress-exempt rule: any successful file edit/write or mutating shell command
-				// clears repeat exhaustion, scratchpad streak, and invalidated read spans.
-				mutatingShell = tc.Function.Name == "run_shell" && looksLikeMutatingShell(tc.Function.Arguments)
+				// Progress-exempt rule: any successful file edit/write or genuinely
+				// mutating shell command (that exited 0!) clears repeat exhaustion,
+				// scratchpad streak, and invalidated read spans. Failed mutating shell
+				// commands (e.g. broken heredocs exiting 127/2) must NOT clear loop
+				// state or count as forward progress.
+				shellFailed := tc.Function.Name == "run_shell" && shellOutputFailed(res.Output)
+				mutatingShell = tc.Function.Name == "run_shell" && !shellFailed && looksLikeMutatingShell(tc.Function.Arguments)
 				if res.Diff != "" || mutatingShell {
 					if res.Diff != "" {
 						dirtySinceCheck = true
@@ -778,7 +785,24 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					lastOutputHash = map[string]string{}
 					recentSigs = recentSigs[:0]
 					scratchpadStreak = 0
+					consecutiveShellMisses = 0
+					webSearchNudged = false
 				} else {
+					if tc.Function.Name == "web_search" || tc.Function.Name == "web_fetch" {
+						consecutiveShellMisses = 0
+						webSearchNudged = false
+					} else if tc.Function.Name == "run_shell" {
+						if shellFailed || shellOutputEmpty(res.Output) {
+							consecutiveShellMisses++
+							if hasWebSearch && !webSearchNudged && consecutiveShellMisses >= 3 {
+								webSearchNudged = true
+								res.Output += "\n[hint: 3 consecutive shell attempts failed or had no effect — stop guessing flags/formats and call web_search (or check exact docs/config) before retrying]"
+							}
+						} else {
+							consecutiveShellMisses = 0
+							webSearchNudged = false
+						}
+					}
 					if isScratchpad {
 						scratchpadStreak++
 					} else if res.Check != nil {
@@ -1178,13 +1202,101 @@ func looksLikeTruncatedOrUnactedStop(text string) bool {
 }
 
 func looksLikeMutatingShell(rawArgs string) bool {
-	s := strings.ToLower(rawArgs)
-	for _, tok := range []string{">", " rm ", "rm -", " mv ", " cp ", "sed -i", "git checkout", "git reset", "git apply", "tee ", "chmod ", "mkdir ", "touch "} {
+	cmd := extractCommandArg(rawArgs)
+	if cmd == "" {
+		cmd = rawArgs
+	}
+	s := strings.ToLower(cmd)
+	if hasFileOutputRedirect(s) {
+		return true
+	}
+	for _, tok := range []string{" rm ", "rm -", " mv ", " cp ", "sed -i", "git checkout", "git reset", "git apply", "tee ", "chmod ", "mkdir ", "touch "} {
 		if strings.Contains(s, tok) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractCommandArg(rawArgs string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(rawArgs), &m) == nil {
+		if c, ok := m["command"].(string); ok {
+			return c
+		}
+	}
+	return ""
+}
+
+// hasFileOutputRedirect detects genuine shell file-write redirections (> file,
+// >> file) while ignoring harmless stderr/null redirects (2>&1, 1>&2, 2>/dev/null,
+// >/dev/null, &>/dev/null) and comparison/arrow operators (>=, ->, =>, !=).
+func hasFileOutputRedirect(s string) bool {
+	cleaned := s
+	for _, harmless := range []string{
+		"2>&1", "1>&2", ">&1", ">&2",
+		"&>/dev/null", "&> /dev/null",
+		"2>/dev/null", "2> /dev/null",
+		">/dev/null", "> /dev/null",
+	} {
+		cleaned = strings.ReplaceAll(cleaned, harmless, " ")
+	}
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] != '>' {
+			continue
+		}
+		// Skip >> second char (already inspected on first >).
+		if i > 0 && cleaned[i-1] == '>' {
+			continue
+		}
+		// Ignore arrows and comparison operators: ->, =>, >=, <>
+		if i > 0 {
+			prev := cleaned[i-1]
+			if prev == '-' || prev == '=' || prev == '<' {
+				continue
+			}
+		}
+		if i+1 < len(cleaned) {
+			next := cleaned[i+1]
+			if next == '=' || next == '&' {
+				continue
+			}
+		}
+		// Ignore > inside simple python/grep expressions like "x > 0" where > is
+		// followed by space + digit (unlikely file target compared to redirect).
+		j := i + 1
+		if j < len(cleaned) && cleaned[j] == '>' {
+			j++
+		}
+		for j < len(cleaned) && (cleaned[j] == ' ' || cleaned[j] == '\t') {
+			j++
+		}
+		if j >= len(cleaned) {
+			continue
+		}
+		// Must look like a file path / quote / var / tilde, not a bare number comparison.
+		c := cleaned[j]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func shellOutputFailed(out string) bool {
+	first := firstLineClip(strings.TrimSpace(out), 80)
+	if !strings.HasPrefix(first, "exit ") {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(first, "exit "))
+	fields := strings.Fields(rest)
+	return len(fields) > 0 && fields[0] != "0"
+}
+
+func shellOutputEmpty(out string) bool {
+	trimmed := strings.TrimSpace(out)
+	return trimmed == "" || trimmed == "exit 0"
 }
 
 func isTruncatedToolCallErr(err error) bool {

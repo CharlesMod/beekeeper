@@ -202,3 +202,82 @@ func TestLoopGuardReanchorsToLongTermGoalAndBreaksLoop(t *testing.T) {
 		t.Fatalf("expected autonomous continuation after re-anchor, got: %q", ans)
 	}
 }
+
+func TestLooksLikeMutatingShellIgnoresStderrAndNullRedirects(t *testing.T) {
+	nonMutating := []string{
+		`{"command":"ssh deck@host 'ps aux | grep bin/app | head -3' 2>&1"}`,
+		`{"command":"strings shortcuts.vdf 2>/dev/null | grep -A5 app"}`,
+		`{"command":"curl -s http://localhost:8080 >/dev/null"}`,
+		`{"command":"python3 -c 'print(x >= 10 and y > 0)' 1>&2"}`,
+		`{"command":"grep -n 'a->b' src/main.cpp 2>&1"}`,
+	}
+	for _, cmd := range nonMutating {
+		if looksLikeMutatingShell(cmd) {
+			t.Errorf("looksLikeMutatingShell(%s) = true, want false", cmd)
+		}
+	}
+	mutating := []string{
+		`{"command":"echo hi > out.txt"}`,
+		`{"command":"cat >> log.txt << 'EOF'\nhi\nEOF"}`,
+		`{"command":"rm -f tmp.sh"}`,
+		`{"command":"sed -i 's/a/b/' file.txt"}`,
+		`{"command":"ssh deck@host 'cat > ~/Games/start.sh'"}`,
+	}
+	for _, cmd := range mutating {
+		if !looksLikeMutatingShell(cmd) {
+			t.Errorf("looksLikeMutatingShell(%s) = false, want true", cmd)
+		}
+	}
+}
+
+type failingShellTrialEng struct {
+	calls     int
+	sawHint   bool
+}
+
+func (e *failingShellTrialEng) Share() engine.Share { return engine.Share{Context: 65536} }
+func (e *failingShellTrialEng) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return e.Share(), nil
+}
+func (e *failingShellTrialEng) Chat(_ context.Context, q engine.Request, _ func(string)) (engine.Reply, error) {
+	e.calls++
+	for _, m := range q.Messages {
+		if strings.Contains(m.Content, "call web_search") {
+			e.sawHint = true
+			return engine.Reply{Content: "Good catch, calling web_search instead of guessing."}, nil
+		}
+	}
+	var tc engine.ToolCall
+	tc.ID = "tc-sh"
+	tc.Type = "function"
+	tc.Function.Name = "run_shell"
+	tc.Function.Arguments = `{"command":"try_guess_` + string(rune('0'+e.calls)) + ` 2>&1"}`
+	return engine.Reply{ToolCalls: []engine.ToolCall{tc}}, nil
+}
+
+func TestFailedShellStreakNudgesWebSearch(t *testing.T) {
+	st, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &failingShellTrialEng{}
+	h := NewHarness(HarnessConfig{
+		Store:    st,
+		Band1:    "sys",
+		Tools:    []engine.Tool{mkTool("run_shell"), mkTool("web_search")},
+		MaxSteps: 10,
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "primary", 65536
+		},
+		ExecTool: func(context.Context, string, string, bool) ToolResult {
+			return ToolResult{Output: "exit 127\ncommand failed"}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "trigger shortcut programmatically")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !eng.sawHint || !strings.Contains(ans, "calling web_search") {
+		t.Fatalf("expected web_search nudge after 3 failed shell calls, sawHint=%v ans=%q", eng.sawHint, ans)
+	}
+}
