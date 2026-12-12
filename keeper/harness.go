@@ -239,6 +239,8 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	deadlineNudged := false
 	totalGenTokens := 0
 	totalUncachedPromptTokens := 0
+	justCompacted := false
+	budgetGraceSteps := 0
 	lastCheckCmd := ""
 	seenReadKeys := map[string]bool{}
 	newReadsSinceFail := 0
@@ -259,14 +261,24 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			return lastText, ctx.Err()
 		}
 		if h.cfg.MaxGenTokens > 0 && totalGenTokens >= h.cfg.MaxGenTokens {
-			warn := fmt.Sprintf("[%s: reached hardware-invariant gen token budget (%d/%d tokens)]", h.label, totalGenTokens, h.cfg.MaxGenTokens)
-			h.Emit(Event{Kind: "warning", Text: warn})
-			return lastText + "\n" + warn, nil
+			if dirtySinceCheck && budgetGraceSteps < 2 {
+				budgetGraceSteps++
+				h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("granting post-edit verification grace step %d/2 (gen=%d/%d)", budgetGraceSteps, totalGenTokens, h.cfg.MaxGenTokens)})
+			} else {
+				warn := fmt.Sprintf("[%s: reached hardware-invariant gen token budget (%d/%d tokens)]", h.label, totalGenTokens, h.cfg.MaxGenTokens)
+				h.Emit(Event{Kind: "warning", Text: warn})
+				return lastText + "\n" + warn, nil
+			}
 		}
 		if h.cfg.MaxUncachedPromptTokens > 0 && totalUncachedPromptTokens >= h.cfg.MaxUncachedPromptTokens {
-			warn := fmt.Sprintf("[%s: reached hardware-invariant uncached prefill budget (%d/%d tokens)]", h.label, totalUncachedPromptTokens, h.cfg.MaxUncachedPromptTokens)
-			h.Emit(Event{Kind: "warning", Text: warn})
-			return lastText + "\n" + warn, nil
+			if dirtySinceCheck && budgetGraceSteps < 2 {
+				budgetGraceSteps++
+				h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("granting post-edit verification grace step %d/2 (uncached=%d/%d)", budgetGraceSteps, totalUncachedPromptTokens, h.cfg.MaxUncachedPromptTokens)})
+			} else {
+				warn := fmt.Sprintf("[%s: reached hardware-invariant uncached prefill budget (%d/%d tokens)]", h.label, totalUncachedPromptTokens, h.cfg.MaxUncachedPromptTokens)
+				h.Emit(Event{Kind: "warning", Text: warn})
+				return lastText + "\n" + warn, nil
+			}
 		}
 		msgs := h.buildWindow()
 		eng, model, ctxLen := h.cfg.Engine()
@@ -318,21 +330,34 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			} else if rep.Numbers.Cached >= uncached {
 				uncached = 0
 			}
-			totalUncachedPromptTokens += uncached
+			// v11: do not penalize the hardware-invariant uncached budget for the
+			// single re-prefill right after auto-compaction summarizes Band 2.
+			if justCompacted {
+				justCompacted = false
+			} else {
+				totalUncachedPromptTokens += uncached
+			}
 		}
 		h.mu.Lock()
 		h.lastNums = nums
 		h.mu.Unlock()
 		h.Emit(Event{Kind: "numbers", Numbers: &nums})
 
-		// Speculatively pre-warm compaction frames at 60% context utilization.
-		if h.cfg.Compactor != nil && ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*3)/5 {
+		// Speculatively pre-warm compaction frames at 65% context utilization.
+		if h.cfg.Compactor != nil && ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*13)/20 {
 			h.cfg.Compactor.MaybePrewarm(ctx)
 		}
 
-		// Auto-compact Band 2 if prompt usage crossed 80% of the active context window.
-		if ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*4)/5 {
+		// Auto-compact Band 2 if prompt usage crossed 85% of the active context window.
+		// v11: clear readSpans & seenIdentical on compaction since compacted file contents
+		// are no longer in the model's window (prevents 10-18x false "already read" denials).
+		if ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*17)/20 {
 			if summary := h.CompactWithContext(ctx); summary != "" {
+				readSpans = map[string][][2]int{}
+				seenIdentical = map[string]int{}
+				lastOutputHash = map[string]string{}
+				recentSigs = recentSigs[:0]
+				justCompacted = true
 				h.Emit(Event{Kind: "fact", Text: "compacted older turns: " + firstLineClip(summary, 90)})
 			}
 		}
@@ -383,13 +408,21 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 
 		if len(rep.ToolCalls) == 0 {
-			// Guard 1: Premature zero-tool narration on turn 0 (fixes Pi-style 1-turn exit).
-			if step == 0 && emptyStartNudges == 0 && len(h.cfg.Tools) > 0 && looksLikeUnactedPlan(text) {
+			// Guard 1: Premature zero-tool narration / mid-sentence cutoff (v11: generalized
+			// beyond step 0 whenever no edits have been applied yet, catching truncated
+			// mid-thought stops such as special-token cutoffs on tool-parser source files).
+			if emptyStartNudges < 2 && len(h.cfg.Tools) > 0 && step+2 < h.cfg.MaxSteps &&
+				((step == 0 && looksLikeUnactedPlan(text)) ||
+					(editsMade == 0 && hasEditTool && looksLikeTruncatedOrUnactedStop(text))) {
 				emptyStartNudges++
-				h.Emit(Event{Kind: "fact", Text: "nudging premature zero-tool start"})
+				if step == 0 {
+					h.Emit(Event{Kind: "fact", Text: "nudging premature zero-tool start"})
+				} else {
+					h.Emit(Event{Kind: "fact", Text: "nudging premature mid-turn stop with zero edits"})
+				}
 				if _, err := h.cfg.Store.Append(TreeNode{
 					Role:    "user",
-					Content: "Proceed now and execute the tools directly to inspect and solve the task.",
+					Content: "You stopped before applying the fix. Proceed now and execute edit_file / verification tools directly to solve the task.",
 				}); err != nil {
 					return lastText, err
 				}
@@ -624,7 +657,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				failSpinNudged = false
 			} else if res.Check != nil {
 				pureReadStreak = 0
-			} else if isPureReadTool(tc.Function.Name) {
+			} else if isPureReadTool(tc.Function.Name) || looksLikeReadOnlyShell(tc.Function.Name, tc.Function.Arguments) {
 				pureReadStreak++
 				if !seenReadKeys[sig] {
 					seenReadKeys[sig] = true
@@ -844,7 +877,7 @@ func filterTools(tools []engine.Tool, withheld map[string]bool) []engine.Tool {
 	return out
 }
 
-var unactedPlanRe = regexp.MustCompile(`(?i)^\s*(let me|i['’]?ll|i will|first[,\s]+(?:let me|i['’]?ll|i will)|checking |inspecting |reading |looking at )`)
+var unactedPlanRe = regexp.MustCompile(`(?i)^\s*(let me|i['’]?ll|i will|first[,\s]+(?:let me|i['’]?ll|i will)|checking |inspecting |reading |looking at |now i understand|now let me|i need to )`)
 
 func looksLikeUnactedPlan(text string) bool {
 	trimmed := strings.TrimSpace(text)
@@ -852,6 +885,27 @@ func looksLikeUnactedPlan(text string) bool {
 		return false
 	}
 	return unactedPlanRe.MatchString(trimmed)
+}
+
+// looksLikeTruncatedOrUnactedStop detects mid-turn zero-tool stops where the model
+// either stopped mid-sentence (e.g. unbalanced backtick/paren or trailing colon) or
+// narrated an unacted plan without having made any edits yet.
+func looksLikeTruncatedOrUnactedStop(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return true
+	}
+	if looksLikeUnactedPlan(trimmed) {
+		return true
+	}
+	// Truncated mid-sentence / unbalanced inline code backtick or open paren.
+	if len(trimmed) < 600 {
+		last := trimmed[len(trimmed)-1]
+		if last == ':' || last == '(' || last == '`' || strings.Count(trimmed, "`")%2 == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeMutatingShell(rawArgs string) bool {
@@ -935,7 +989,8 @@ func extractNarrowPytestFile(cmd string) string {
 	return m[1]
 }
 
-var pythonScratchpadRe = regexp.MustCompile(`(?i)\bpython3?\s+-c\b`)
+var pythonScratchpadRe = regexp.MustCompile(`(?i)\bpython3?\s+(-c\b|[^\n]*<<)`)
+var readOnlyShellProbeRe = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(grep|rg|sed\s+-n|cat|head|tail|awk|find|ls|git\s+(?:status|diff|log|show))\b`)
 var readHeaderSpanRe = regexp.MustCompile(`^([^\n(]+?)\s+\(lines\s+(\d+)-(\d+)\s+of\s+\d+\):`)
 
 func looksLikePythonScratchpad(rawArgs string) bool {
@@ -943,10 +998,32 @@ func looksLikePythonScratchpad(rawArgs string) bool {
 		return false
 	}
 	low := strings.ToLower(rawArgs)
-	if strings.Contains(low, "pytest") || strings.Contains(low, "unittest") || looksLikeMutatingShell(rawArgs) {
+	if strings.Contains(low, "pytest") || strings.Contains(low, "unittest") {
+		return false
+	}
+	// Heredocs (python3 << 'EOF' ...) and python -c probes routinely contain '>'
+	// or '->' inside the Python snippet itself; only exempt explicit file-modifying
+	// shell commands before the Python invocation.
+	if strings.Contains(low, "<<") {
+		return true
+	}
+	if strings.Contains(low, "sed -i") || strings.Contains(low, "git apply") || strings.Contains(low, " rm ") {
 		return false
 	}
 	return true
+}
+
+func looksLikeReadOnlyShell(toolName, rawArgs string) bool {
+	if toolName != "run_shell" {
+		return false
+	}
+	low := strings.ToLower(rawArgs)
+	if strings.Contains(low, "pytest") || strings.Contains(low, "unittest") ||
+		strings.Contains(low, "go test") || looksLikeMutatingShell(low) ||
+		looksLikePythonScratchpad(rawArgs) {
+		return false
+	}
+	return readOnlyShellProbeRe.MatchString(rawArgs)
 }
 
 func extractPathArg(rawArgs string) string {

@@ -240,7 +240,7 @@ func toolDefs() []engine.Tool {
 			map[string]any{
 				"path":       map[string]any{"type": "string", "description": "Workspace-relative file path"},
 				"start_line": map[string]any{"type": "integer", "description": "1-based first line (default 1)"},
-				"end_line":   map[string]any{"type": "integer", "description": "1-based last line inclusive (default start_line+399)"},
+				"end_line":   map[string]any{"type": "integer", "description": "1-based last line inclusive (default start_line+249)"},
 			}, []string{"path"}),
 		makeTool("edit_file",
 			"Replace an exact target snippet in an existing file. Records an undo checkpoint and returns a unified diff.",
@@ -250,7 +250,7 @@ func toolDefs() []engine.Tool {
 				"replacement": map[string]any{"type": "string", "description": "Complete replacement text"},
 			}, []string{"path", "target", "replacement"}),
 		makeTool("write_file",
-			"Create a new file, overwrite a short file (<=80 lines), or append chunks (append=true). Overwriting existing files >80 lines is refused (always use edit_file). Keep new files/tests concise (<=4000 bytes per call).",
+			"Create a NEW file, overwrite a short file (<=80 lines), or append chunks (append=true). NEVER use write_file to rewrite an existing file >80 lines (it is always refused — use edit_file with targeted hunks instead). Keep new files/tests concise (<=4000 bytes per call).",
 			map[string]any{
 				"path":    map[string]any{"type": "string", "description": "Workspace-relative file path"},
 				"content": map[string]any{"type": "string", "description": "File contents (or chunk to append when append=true)"},
@@ -375,10 +375,10 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 	_, hasStart := args["start_line"]
 	_, hasEnd := args["end_line"]
 	// Large-file symbol map (BEEKEEPER_SYMBOLMAP): for genuinely large files
-	// (>600 lines or >28 KiB) without an explicit range, return a symbol map +
-	// 80-line head preview so the model jumps directly to the relevant handlers.
-	// Medium files (<=600 lines) return directly in a single turn.
-	if !hasStart && !hasEnd && (len(lines) > 600 || len(raw) > 28000) {
+	// (>500 lines or >24 KiB) without an explicit range, return a symbol map +
+	// 80-line head preview so the model jumps directly to the relevant handlers
+	// without flooding context or triggering premature compaction.
+	if !hasStart && !hasEnd && (len(lines) > 500 || len(raw) > 24000) {
 		if syms := keeper.ExtractSymbols(rel, text); len(syms) > 0 {
 			return keeper.ToolResult{Output: keeper.FormatSymbolMap(rel, text, 80)}
 		}
@@ -388,11 +388,11 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 	if start < 1 {
 		start = 1
 	}
-	end := intArg(args, "end_line", start+399)
+	end := intArg(args, "end_line", start+249)
 	if end < start {
 		end = start
 	}
-	// Anti-peep-hole expansion (v10): if the model asks for a tiny slice (<100
+	// Anti-peep-hole expansion (v10): if the model asks for a tiny slice (<120
 	// lines) with explicit start_line & end_line, widen to at least 120 lines
 	// centered on the request so it doesn't burn 5-10 turns reading 5 lines/turn.
 	const minExplicitWindow = 120
@@ -408,8 +408,8 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 			start = max(1, end-minExplicitWindow+1)
 		}
 	}
-	if end-start > 799 {
-		end = start + 799
+	if end-start > 499 {
+		end = start + 499
 	}
 	if start > len(lines) {
 		return keeper.ToolResult{Output: fmt.Sprintf("%s: %d lines total (requested start_line %d)", rel, len(lines), start)}
@@ -497,7 +497,10 @@ func (r *toolRunner) writeFile(args map[string]any) keeper.ToolResult {
 		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
 	}
 	if err := keeper.CheckWriteGuard(abs, rel, appendMode); err != nil {
-		return keeper.ToolResult{Output: "error: " + err.Error(), Denied: true}
+		return keeper.ToolResult{
+			Output: fmt.Sprintf("error: %v — DO NOT retry write_file on %s; use edit_file with targeted hunks instead.", err, rel),
+			Denied: true,
+		}
 	}
 	oldBytes, _ := os.ReadFile(abs)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
@@ -651,6 +654,11 @@ func (r *toolRunner) runShell(ctx context.Context, args map[string]any, isCheck 
 	if cmdStr == "" {
 		return keeper.ToolResult{Output: "error: command required"}
 	}
+	// GitGuard (v11): prevent destructive git commands (especially `git stash`,
+	// `git reset --hard`, `git clean -f`) from wiping working fixes mid-turn.
+	if reason := benchGitGuard(cmdStr); reason != "" {
+		return keeper.ToolResult{Output: "error: refused by GitGuard: " + reason, Denied: true}
+	}
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "bash", "-c", cmdStr)
@@ -775,6 +783,15 @@ func matchGlob(glob, relSlash, baseName string) bool {
 		}
 	}
 	return false
+}
+
+var benchDestructiveGitRe = regexp.MustCompile(`(?i)\bgit\s+(stash\b|reset\s+--hard\b|clean\s+-[a-z]*f|checkout\s+--\s*\.\b|restore\s+\.\b)`)
+
+func benchGitGuard(cmd string) string {
+	if m := benchDestructiveGitRe.FindString(cmd); m != "" {
+		return fmt.Sprintf("%q is blocked because it can discard your workspace edits (use targeted edit_file or inspect diffs with git diff instead)", m)
+	}
+	return ""
 }
 
 func clipText(s string, maxBytes int) string {
