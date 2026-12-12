@@ -366,8 +366,13 @@ func refusal(resp *http.Response) error {
 
 // Chat makes one streamed call through the engine's proxy.
 func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply, error) {
-	body := map[string]any{"messages": q.Messages, "stream": true, "cache_prompt": true, "id_slot": q.Slot,
-		"stream_options": map[string]any{"include_usage": true}}
+	body := map[string]any{
+		"messages":       q.Messages,
+		"stream":         true,
+		"cache_prompt":   !q.NoCache,
+		"id_slot":        ResolveSlot(q.Slot, q.PinSlot),
+		"stream_options": map[string]any{"include_usage": true},
+	}
 	if e.Model != "" {
 		body["model"] = e.Model
 	}
@@ -623,7 +628,13 @@ func (e *Easy) Look(ctx context.Context, q Look) (Reply, error) {
 		}
 		imgs = append(imgs, im)
 	}
-	body := map[string]any{"images": imgs, "question": q.Question, "stream": true, "id_slot": q.Slot}
+	body := map[string]any{
+		"images":       imgs,
+		"question":     q.Question,
+		"stream":       true,
+		"cache_prompt": !q.NoCache,
+		"id_slot":      ResolveSlot(q.Slot, q.PinSlot),
+	}
 	if q.MaxTokens > 0 {
 		body["max_tokens"] = q.MaxTokens
 	}
@@ -675,7 +686,7 @@ func (e *Easy) lookByChat(ctx context.Context, q Look) (Reply, error) {
 		parts = append(parts, Part{Type: "image_url", ImageURL: &ImageURL{URL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Data)}})
 	}
 	return e.Chat(ctx, Request{Messages: []Message{{Role: "user", Parts: parts}}, JSONSchema: q.JSONSchema,
-		Sampler: "structured", MaxTokens: q.MaxTokens, Slot: q.Slot}, nil)
+		Sampler: "structured", MaxTokens: q.MaxTokens, Slot: q.Slot, PinSlot: q.PinSlot, NoCache: q.NoCache}, nil)
 }
 
 // ErrNothingToWaitOn says the engine offers no event that would say the

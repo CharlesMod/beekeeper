@@ -328,7 +328,7 @@ func (d *Door) open(channel, author, door, speaker string) (*thread, error) {
 	if t, ok := d.threads[name]; ok {
 		return t, nil
 	}
-	c := &keeper.Conversation{Mind: d.Mind, Memory: d.Memory, Acts: d.Acts, Settings: d.Settings, Card: d.Card,
+	c := &keeper.Conversation{Mind: d.Mind, Memory: d.Memory, Acts: d.Acts, Settings: d.Settings, Card: d.Card, Slot: -1,
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name,
 		Door: door, Speaker: speaker}
 	if d.Spine != nil {

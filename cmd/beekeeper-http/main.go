@@ -274,7 +274,7 @@ func (s *server) open(name string) (*thread, error) {
 	if t, ok := s.threads[name]; ok {
 		return t, nil
 	}
-	c := &keeper.Conversation{Mind: s.mind, Memory: s.memory, Acts: s.acts, Settings: s.set, Slot: 0,
+	c := &keeper.Conversation{Mind: s.mind, Memory: s.memory, Acts: s.acts, Settings: s.set, Slot: -1,
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name,
 		// The HTTP door does not know who is at the other end: its words come
 		// through "http", and the card's owner rule says whose they are.

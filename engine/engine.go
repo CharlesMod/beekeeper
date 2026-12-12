@@ -86,8 +86,16 @@ type Request struct {
 	// "official", or one the profile added. The engine replaces the sampler
 	// fields; it never touches grammar, json_schema, max_tokens or the slot.
 	Sampler string
-	// Slot is the client's own slot number, from 0. One slot per role.
-	Slot int
+	// Slot is an optional positive slot number (> 0). Leaving Slot unset (0)
+	// or negative (-1) sends id_slot=-1 so multi-slot backends pick any idle
+	// slot with the best KV prefix match instead of serializing on slot 0.
+	// To explicitly pin slot 0, set PinSlot: SlotRef(0).
+	Slot    int
+	PinSlot *int
+	// NoCache disables prompt KV caching (cache_prompt=false) for ephemeral,
+	// incognito, one-shot vision, or compaction calls so they never pollute
+	// or evict a resident conversation's KV cache.
+	NoCache bool
 	// Think turns the mind's reasoning on or off for this call alone: "off"
 	// for a voice turn, so her first words come first (the chat template's
 	// enable_thinking, which the engine passes through to the model server);
@@ -204,10 +212,29 @@ type Look struct {
 	Question  string
 	MaxTokens int
 	Slot      int
+	PinSlot   *int
+	NoCache   bool
 	Detail    string // "low", "high" (the engine's default) or "max"
 	// JSONSchema, when set, is the shape the answer must fit; the look route
 	// takes none, but the chat fallback does.
 	JSONSchema json.RawMessage
+}
+
+// SlotRef returns a pointer to n for Request.PinSlot / Look.PinSlot when a
+// caller intentionally wants to pin a specific slot (including slot 0).
+func SlotRef(n int) *int { return &n }
+
+// ResolveSlot returns the wire id_slot for a Request or Look. Unset (0) or
+// negative Slot values resolve to -1 (auto-assign) so Go's zero-value int
+// never accidentally serializes concurrent callers onto slot 0.
+func ResolveSlot(slot int, pin *int) int {
+	if pin != nil {
+		return *pin
+	}
+	if slot > 0 {
+		return slot
+	}
+	return -1
 }
 
 // Looker is an engine that can look at pictures. The answer is a Reply: its

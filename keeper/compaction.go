@@ -318,6 +318,8 @@ func (fc *FleetCompactor) callWorker(ctx context.Context, w CompactionWorker, pr
 			{Role: "user", Content: prompt},
 		},
 		MaxTokens: maxTokens,
+		Slot:      -1,
+		NoCache:   true,
 		Think:     "off",
 	}, nil)
 	if err != nil {

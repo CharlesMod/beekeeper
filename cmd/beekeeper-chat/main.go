@@ -166,7 +166,7 @@ func run(url, token string, useStd bool, name, dir string, withHands, withMemory
 		close(lines)
 	}()
 
-	c := &keeper.Conversation{Mind: mind, Memory: nil, Settings: set, Slot: 0,
+	c := &keeper.Conversation{Mind: mind, Memory: nil, Settings: set, Slot: -1,
 		Situation: []keeper.Field{{Name: "world", Value: "chat"}, {Name: "thread", Value: name}}, Name: name}
 
 	var said *spine.Spine // the spine the person's words are said to, when there are hands
