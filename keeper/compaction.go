@@ -317,6 +317,7 @@ func (fc *FleetCompactor) callWorker(ctx context.Context, w CompactionWorker, pr
 			{Role: "system", Content: "You are a precise session compactor. Output plain structured markdown with zero filler."},
 			{Role: "user", Content: prompt},
 		},
+		Sampler:   "structured",
 		MaxTokens: maxTokens,
 		Slot:      -1,
 		NoCache:   true,
