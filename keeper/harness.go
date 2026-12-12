@@ -269,7 +269,7 @@ func (h *Harness) CompactWithContext(ctx context.Context) string {
 	}
 	if h.cfg.Compactor != nil {
 		nodes := h.cfg.Store.Path()
-		if summary, via, err := h.cfg.Compactor.CompactNodes(ctx, nodes); err == nil && summary != "" {
+		if summary, via, err := h.cfg.Compactor.CompactNodesWithDraft(ctx, nodes); err == nil && summary != "" {
 			saved := h.cfg.Store.CompactWithSummary(summary)
 			if via != "" {
 				h.Emit(Event{Kind: "fact", Text: "compacted via " + via + ": " + firstLineClip(saved, 80)})
@@ -494,9 +494,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		h.mu.Unlock()
 		h.Emit(Event{Kind: "numbers", Numbers: &nums})
 
-		// Speculatively pre-warm compaction frames at 65% context utilization.
+		// Anticipate compaction at 65% context utilization: quietly pre-compact
+		// the older prefix on an idle remote GPU frame in the background so
+		// hitting 85% only folds the short delta and keeps recent turns intact.
 		if h.cfg.Compactor != nil && ctxLen > 0 && rep.Numbers.Prompt > (ctxLen*13)/20 {
-			h.cfg.Compactor.MaybePrewarm(ctx)
+			h.cfg.Compactor.StartSpeculative(h.cfg.Store.Path(), func(_ string, via string, covered int) {
+				h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("pre-compacted earlier %d turns in background via %s (ready for context limit)", covered, via)})
+			})
 		}
 
 		// Auto-compact Band 2 if prompt usage crossed 85% of the active context window.

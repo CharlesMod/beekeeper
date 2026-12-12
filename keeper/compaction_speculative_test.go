@@ -1,0 +1,135 @@
+package keeper
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestFleetCompactorAnticipatedDraftAndDeltaMerge(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		prompts []string
+		frames  []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/arbiter":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"frame": "node-exec",
+				"offers": []map[string]any{
+					{
+						"frame": "node-busy",
+						"cards": []map[string]any{{"id": "card0", "mib": 49152, "free_mib": 10000}},
+						"minds": []map[string]any{{"name": "workers", "phase": "ready", "ctx_per_slot": 262144, "slots": 2, "in_flight": 1, "prefill_tok_s": 500, "decode_tok_s": 25}},
+					},
+					{
+						"frame": "node-idle",
+						"cards": []map[string]any{{"id": "card0", "mib": 16384, "free_mib": 4000}},
+						"minds": []map[string]any{{"name": "workers", "phase": "ready", "ctx_per_slot": 131072, "slots": 1, "in_flight": 0, "prefill_tok_s": 220, "decode_tok_s": 18}},
+					},
+				},
+			})
+		case "/v1/chat/completions":
+			var body struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			p := ""
+			if len(body.Messages) > 0 {
+				p = body.Messages[len(body.Messages)-1].Content
+			}
+			mu.Lock()
+			prompts = append(prompts, p)
+			frames = append(frames, r.Header.Get("X-Hive-Frame"))
+			callNo := len(prompts)
+			mu.Unlock()
+			reply := "DRAFT_CHECKPOINT_V1"
+			if callNo > 1 {
+				reply = "MERGED_CHECKPOINT_V2"
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"" + reply + "\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	fc := NewFleetCompactor(srv.URL, []string{"node-busy", "node-idle"})
+	// Idle GPU (node-idle) must be chosen ahead of busy GPU (node-busy).
+	workers, err := fc.DiscoverWorkers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workers) != 2 || workers[0].Frame != "node-idle" {
+		t.Fatalf("expected idle GPU node-idle first, got %+v", workers)
+	}
+
+	// Build 18 nodes and trigger anticipatory background compaction (simulating 65% ctx).
+	var nodes []TreeNode
+	for i := 1; i <= 18; i++ {
+		role := "user"
+		if i%2 == 0 {
+			role = "assistant"
+		}
+		nodes = append(nodes, TreeNode{
+			ID:      "n" + string(rune('a'+i-1)),
+			Role:    role,
+			Content: "turn content " + string(rune('a'+i-1)),
+		})
+	}
+	readyCh := make(chan string, 1)
+	fc.StartSpeculative(nodes, func(_ string, via string, covered int) {
+		readyCh <- via
+	})
+	select {
+	case via := <-readyCh:
+		if !strings.Contains(via, "node-idle") {
+			t.Fatalf("expected anticipatory draft on idle GPU node-idle, got %q", via)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for anticipatory background compaction")
+	}
+
+	// Append 4 more turns before hitting 85% context -> CompactNodesWithDraft must
+	// fold ONLY the short delta with DRAFT_CHECKPOINT_V1 AND preserve the newest tail verbatim.
+	for i := 19; i <= 22; i++ {
+		nodes = append(nodes, TreeNode{
+			ID:      "n" + string(rune('a'+i-1)),
+			Role:    "user",
+			Content: "latest critical turn " + string(rune('a'+i-1)),
+		})
+	}
+	summary, via, err := fc.CompactNodesWithDraft(context.Background(), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(via, "anticipated-delta(") {
+		t.Fatalf("expected anticipated-delta via, got %q", via)
+	}
+	if !strings.Contains(summary, "MERGED_CHECKPOINT_V2") {
+		t.Fatalf("expected merged checkpoint in summary, got:\n%s", summary)
+	}
+	if !strings.Contains(summary, "Most Recent Context (Preserved Verbatim)") || !strings.Contains(summary, "latest critical turn v") {
+		t.Fatalf("expected verbatim recent tail preserved in summary, got:\n%s", summary)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(prompts) != 2 {
+		t.Fatalf("expected exactly 2 worker calls (1 draft + 1 short delta merge), got %d", len(prompts))
+	}
+	if !strings.Contains(prompts[1], "DRAFT_CHECKPOINT_V1") {
+		t.Fatalf("expected delta merge prompt to reuse DRAFT_CHECKPOINT_V1, got:\n%s", prompts[1])
+	}
+}

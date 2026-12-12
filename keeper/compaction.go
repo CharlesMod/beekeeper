@@ -23,21 +23,31 @@ type CompactionWorker struct {
 	PrefillTokS float64
 	DecodeTokS  float64
 	Slots       int
+	InFlight    int
 	GPUBacked   bool
+}
+
+type compactionDraft struct {
+	lastNodeID string
+	nodeCount  int
+	summary    string
+	via        string
+	at         time.Time
 }
 
 // FleetCompactor accelerates context compaction across ready GPU-backed Hive
 // frames via the local Hive LLM gateway (ported from hermes/hive/compaction.py).
 // It skips asleep and CPU-only frames so no slow straggler bottlenecks the map
 // phase, runs map-reduce in parallel across 2+ GPU frames when the window is
-// large, disables thinking, caps compaction max_tokens, and supports speculative
-// pre-warming at 60% context utilization.
+// large, disables thinking, caps compaction max_tokens, and supports two-stage
+// anticipatory background compaction at 65% context utilization so hitting 85%
+// only needs to fold the small latest delta while preserving a verbatim recent tail.
 type FleetCompactor struct {
 	GatewayURL       string   // e.g. http://127.0.0.1:47535
 	Token            string   // optional bearer token
 	PreferredFrames  []string // e.g. ["poe", "epona"]; empty means any remote ready GPU frame
 	Parallel         bool     // enable 2+ GPU frame map-reduce (default true)
-	Prewarm          bool     // enable speculative pre-warm at 60% ctx (default true)
+	Prewarm          bool     // enable anticipatory background compaction at 65% ctx (default true)
 	MinParallelChars int      // default 20000
 	MaxChunks        int      // default 3
 	MaxOutputTokens  int      // default 1024
@@ -45,6 +55,8 @@ type FleetCompactor struct {
 
 	mu            sync.Mutex
 	prewarmLastAt map[string]time.Time
+	draft         *compactionDraft
+	specInFlight  chan struct{}
 }
 
 // NewFleetCompactor creates a FleetCompactor configured for the local Hive gateway.
@@ -80,6 +92,7 @@ type arbiterFrameEntry struct {
 		Wakes       bool    `json:"wakes"`
 		CtxPerSlot  int     `json:"ctx_per_slot"`
 		Slots       int     `json:"slots"`
+		InFlight    int     `json:"in_flight"`
 		PrefillTokS float64 `json:"prefill_tok_s"`
 		DecodeTokS  float64 `json:"decode_tok_s"`
 	} `json:"minds"`
@@ -192,6 +205,7 @@ func selectCompactionWorkers(arb arbiterPayload, preferred []string) []Compactio
 				PrefillTokS: m.PrefillTokS,
 				DecodeTokS:  m.DecodeTokS,
 				Slots:       max(1, m.Slots),
+				InFlight:    m.InFlight,
 				GPUBacked:   true,
 			}
 			if best == nil || w.PrefillTokS > best.PrefillTokS || (w.PrefillTokS == best.PrefillTokS && w.Ctx > best.Ctx) {
@@ -205,6 +219,12 @@ func selectCompactionWorkers(arb arbiterPayload, preferred []string) []Compactio
 	}
 
 	sort.Slice(readyGPU, func(i, j int) bool {
+		// Prefer idle GPUs (InFlight == 0) first so background/anticipatory
+		// compaction never slows an actively serving frame.
+		idleI, idleJ := readyGPU[i].InFlight == 0, readyGPU[j].InFlight == 0
+		if idleI != idleJ {
+			return idleI
+		}
 		pi, oki := prefOrder[strings.ToLower(readyGPU[i].Frame)]
 		pj, okj := prefOrder[strings.ToLower(readyGPU[j].Frame)]
 		if !oki {
@@ -327,6 +347,221 @@ func (fc *FleetCompactor) callWorker(ctx context.Context, w CompactionWorker, pr
 		return "", err
 	}
 	return rep.Content, nil
+}
+
+// StartSpeculative anticipates an upcoming context-limit compaction once
+// prompt utilization crosses ~65% by asynchronously summarizing the older
+// prefix of nodes on an idle GPU frame in the background while the active
+// conversation keeps flowing uninterrupted. When the limit is later reached,
+// CompactNodesWithDraft folds only the short delta since this draft and
+// preserves the newest turns verbatim.
+func (fc *FleetCompactor) StartSpeculative(nodes []TreeNode, onReady func(summary, via string, covered int)) {
+	if fc == nil || !fc.Prewarm {
+		return
+	}
+	const keepTail = 6
+	if len(nodes) < keepTail+8 {
+		return
+	}
+	prefix := append([]TreeNode(nil), nodes[:len(nodes)-keepTail]...)
+	lastID := prefix[len(prefix)-1].ID
+	if lastID == "" {
+		return
+	}
+
+	fc.mu.Lock()
+	if fc.specInFlight != nil {
+		fc.mu.Unlock()
+		return
+	}
+	if fc.draft != nil {
+		if fc.draft.lastNodeID == lastID || (len(prefix)-fc.draft.nodeCount < 8 && time.Since(fc.draft.at) < 3*time.Minute) {
+			fc.mu.Unlock()
+			return
+		}
+	}
+	done := make(chan struct{})
+	fc.specInFlight = done
+	fc.mu.Unlock()
+
+	go func() {
+		defer func() {
+			fc.mu.Lock()
+			if fc.specInFlight == done {
+				fc.specInFlight = nil
+			}
+			fc.mu.Unlock()
+			close(done)
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		summary, via, err := fc.CompactNodes(bgCtx, prefix)
+		if err != nil || strings.TrimSpace(summary) == "" {
+			return
+		}
+		fc.mu.Lock()
+		fc.draft = &compactionDraft{
+			lastNodeID: lastID,
+			nodeCount:  len(prefix),
+			summary:    strings.TrimSpace(summary),
+			via:        via,
+			at:         time.Now(),
+		}
+		fc.mu.Unlock()
+		if onReady != nil {
+			onReady(strings.TrimSpace(summary), via, len(prefix))
+		}
+	}()
+}
+
+// CompactNodesWithDraft finalizes compaction when context reaches the limit:
+//   - If an anticipatory background draft is still running, waits briefly for it.
+//   - If a valid draft covers an earlier prefix of nodes, folds ONLY the short
+//     delta since that draft on an idle GPU (or reuses the draft directly when
+//     no delta exists) instead of re-compacting the whole history from scratch.
+//   - Always appends a concise verbatim tail of the newest turns so recent
+//     working context is never ditched on compaction.
+func (fc *FleetCompactor) CompactNodesWithDraft(ctx context.Context, nodes []TreeNode) (summary string, via string, err error) {
+	if len(nodes) < 6 {
+		return "", "", nil
+	}
+
+	// Wait briefly if an anticipatory background draft is already almost done.
+	fc.mu.Lock()
+	inflight := fc.specInFlight
+	fc.mu.Unlock()
+	if inflight != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		select {
+		case <-inflight:
+		case <-waitCtx.Done():
+		}
+		cancel()
+	}
+
+	fc.mu.Lock()
+	draft := fc.draft
+	fc.mu.Unlock()
+
+	const keepTail = 6
+	tailStart := len(nodes) - keepTail
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	recentTail := formatRecentTailForCompaction(nodes[tailStart:], 2800)
+
+	if draft != nil && draft.lastNodeID != "" && draft.summary != "" {
+		draftIdx := -1
+		for i, n := range nodes {
+			if n.ID == draft.lastNodeID {
+				draftIdx = i
+				break
+			}
+		}
+		if draftIdx >= 0 {
+			// Consume draft once matched.
+			fc.mu.Lock()
+			if fc.draft == draft {
+				fc.draft = nil
+			}
+			fc.mu.Unlock()
+
+			deltaEnd := tailStart
+			if deltaEnd < draftIdx+1 {
+				deltaEnd = draftIdx + 1
+			}
+			delta := nodes[draftIdx+1 : deltaEnd]
+			if len(delta) == 0 {
+				return combineSummaryAndTail(draft.summary, recentTail), "anticipated(" + draft.via + ")", nil
+			}
+			workers, werr := fc.DiscoverWorkers(ctx)
+			if werr == nil && len(workers) > 0 {
+				deltaText := formatNodesForCompaction(delta)
+				maxOut := fc.MaxOutputTokens
+				if maxOut <= 0 {
+					maxOut = 1024
+				}
+				mergePrompt := "Update this existing session checkpoint with ONLY the latest turns below into one cohesive, concise checkpoint (Goal, Files Changed, Verified Results, Open Issues/Next Steps). Preserve exact file paths, symbol names, and outcomes:\n\n" +
+					"### Existing Checkpoint\n" + draft.summary + "\n\n### Latest Turns\n" + clipString(deltaText, 24000)
+				merged, merr := fc.callWorker(ctx, workers[0], mergePrompt, maxOut)
+				if merr == nil && strings.TrimSpace(merged) != "" {
+					return combineSummaryAndTail(strings.TrimSpace(merged), recentTail), "anticipated-delta(" + workers[0].Frame + "/" + workers[0].Mind + ")", nil
+				}
+			}
+			// Even if the fast delta call couldn't reach a worker, preserve the
+			// anticipated draft + compact delta summary + verbatim tail rather than ditching context!
+			fallbackDelta := formatRecentTailForCompaction(delta, 1800)
+			merged := draft.summary
+			if fallbackDelta != "" {
+				merged += "\n\n### Subsequent turns\n" + fallbackDelta
+			}
+			return combineSummaryAndTail(merged, recentTail), "anticipated-local(" + draft.via + ")", nil
+		}
+	}
+
+	// No usable draft: compact older prefix and preserve the newest turns verbatim.
+	older := nodes[:tailStart]
+	if len(older) < 6 {
+		older = nodes
+		recentTail = ""
+	}
+	base, via, cerr := fc.CompactNodes(ctx, older)
+	if cerr != nil || strings.TrimSpace(base) == "" {
+		return "", "", cerr
+	}
+	return combineSummaryAndTail(base, recentTail), via, nil
+}
+
+func combineSummaryAndTail(summary, recentTail string) string {
+	summary = strings.TrimSpace(summary)
+	recentTail = strings.TrimSpace(recentTail)
+	if recentTail == "" {
+		return summary
+	}
+	if summary == "" {
+		return recentTail
+	}
+	return summary + "\n\n### Most Recent Context (Preserved Verbatim)\n" + recentTail
+}
+
+func formatRecentTailForCompaction(nodes []TreeNode, maxChars int) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	var lines []string
+	used := 0
+	for i := len(nodes) - 1; i >= 0; i-- {
+		n := nodes[i]
+		var entry string
+		switch n.Role {
+		case "user":
+			entry = fmt.Sprintf("- User: %s", firstLineClip(n.Content, 360))
+		case "assistant":
+			if strings.TrimSpace(n.Content) != "" {
+				entry = fmt.Sprintf("- Assistant: %s", firstLineClip(n.Content, 360))
+			} else if len(n.ToolCalls) > 0 {
+				names := make([]string, 0, len(n.ToolCalls))
+				for _, tc := range n.ToolCalls {
+					names = append(names, tc.Function.Name)
+				}
+				entry = fmt.Sprintf("- Assistant called: %s", strings.Join(names, ", "))
+			}
+		case "tool":
+			entry = fmt.Sprintf("- Tool %s: %s", n.ToolName, firstLineClip(n.Content, 260))
+		}
+		if entry == "" {
+			continue
+		}
+		if used+len(entry)+1 > maxChars && len(lines) > 0 {
+			break
+		}
+		lines = append(lines, entry)
+		used += len(entry) + 1
+	}
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // MaybePrewarm speculatively pings configured compaction frames in the
