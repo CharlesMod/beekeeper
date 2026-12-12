@@ -54,13 +54,14 @@ type TurnNumbers struct {
 
 // Event is emitted live by a Harness to any TUI, phone, or script listener.
 type Event struct {
-	Kind    string        `json:"kind"` // "delta", "tool_call", "tool_result", "diff", "worker", "numbers", "warning", "fact"
-	Text    string        `json:"text,omitempty"`
-	Tool    string        `json:"tool,omitempty"`
-	Args    string        `json:"args,omitempty"`
-	Diff    string        `json:"diff,omitempty"`
-	Worker  *WorkerStatus `json:"worker,omitempty"`
-	Numbers *TurnNumbers  `json:"numbers,omitempty"`
+	Kind       string        `json:"kind"` // "delta", "tool_call", "tool_result", "diff", "worker", "numbers", "warning", "fact", "sub_fired"
+	Text       string        `json:"text,omitempty"`
+	Tool       string        `json:"tool,omitempty"`
+	Args       string        `json:"args,omitempty"`
+	Diff       string        `json:"diff,omitempty"`
+	Worker     *WorkerStatus `json:"worker,omitempty"`
+	Numbers    *TurnNumbers  `json:"numbers,omitempty"`
+	FiredEvent *FiredEvent   `json:"fired_event,omitempty"`
 }
 
 // ApproveFunc asks the caller/keeper inline whether a mutating action may run.
@@ -196,6 +197,18 @@ func (h *Harness) CompactWithContext(ctx context.Context) string {
 		}
 	}
 	return h.cfg.Store.Compact()
+}
+
+// HandleEvent wakes the Harness on a fired event subscription, presenting
+// verified event facts cleanly in Band 3 without invalidating Band 1 KV cache.
+func (h *Harness) HandleEvent(ctx context.Context, ev FiredEvent) (string, error) {
+	cp := ev
+	h.Emit(Event{
+		Kind:       "sub_fired",
+		Text:       ev.Summary,
+		FiredEvent: &cp,
+	})
+	return h.Turn(ctx, FormatFiredEventPrompt(ev))
 }
 
 // Turn runs one full user turn: preprocess -> append -> multi-step tool loop
