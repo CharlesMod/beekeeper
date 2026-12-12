@@ -1,45 +1,68 @@
 # Agent Harness Benchmarks — December 2026 (Local `Qwen4-35B-A3B` Evaluation)
 
-Head-to-head evaluation of **beeKeeper (`keeper.Harness`)** against four leading open-source agent harnesses — **mini-swe-agent (`2.4.6`)**, **Pi (`1.9.0`)**, **DSH (`0.2.2-rc.5`)**, and **Hermes (`v1.0.0`)** (plus the archived Python `beekeeper.py` reference) — across **both** a **100-question gold-standard `SWE-rebench` real-world GitHub PR benchmark** (700 validated Docker runs) and **23 custom coding tasks** on local `Qwen4-35B-A3B`.
+Head-to-head evaluation of **beeKeeper (`keeper.Harness`)** against four leading open-source agent harnesses — **mini-swe-agent (`2.4.6`)**, **Pi (`1.9.0`)**, **DSH (`0.2.2-rc.5`)**, and **Hermes (`v1.0.0`)** (plus the archived Python `beekeeper.py` reference) — across **both** a **100-question gold-standard `SWE-rebench` real-world GitHub PR benchmark** (800 validated Docker runs across 8 full arms) and **23 custom coding tasks** on local `Qwen4-35B-A3B`.
 
 ---
 
-## 0. Gold-Standard 100-Question `SWE-rebench` Benchmark (700 Verified Docker Runs)
+## 0. Gold-Standard 100-Question `SWE-rebench` Benchmark (800 Verified Docker Runs)
 
 ### Setup
-- **Dataset:** 100 verified real-world GitHub PRs from `nebius/SWE-rebench-leaderboard` (`base=RED -> gold=GREEN` gold-validated, Docker-isolated, `--network none`, pristine test restoration before independent hidden grading, 300s cap per task).
-- **Primary 6-Arm Arena (`poe`):** 2× Tesla P40 (48 GB VRAM, 100% GPU layers), `Qwen4-35B-A3B-Unbound-HQ4_K_XL` + `q8_0` KV + MTP, 2 concurrent slots — **600 runs**.
-- **Secondary Hardware Comparison (`epona`):** Tesla P100 (16 GB VRAM, `--n-cpu-moe 12`), `Qwen4-35B-A3B-Unbound-HQ3_K_XL` + `q4_0` KV, 1 slot — **100 runs**.
-- **Wire-level pinning:** Every harness routed through an OpenAI pinning proxy enforcing `model=bees`, `max_tokens=4096`, `stream_options.include_usage=true`, recording per-turn tokens, KV cache hits, walltime, tool calls, and malformed tool JSON.
+- **Dataset:** 100 verified real-world GitHub PRs from `nebius/SWE-rebench-leaderboard` (`base=RED -> gold=GREEN` gold-validated, Docker-isolated, `--network none`, pristine test restoration before independent hidden grading).
+- **Hive Fleet `v10` Arena (100 runs in 168.8 min wall-clock):** Hardware-invariant compute budget (`--max-steps 65 --gen-cap 12000 --uncached-cap 80000 --cap 1800`) across 4 Hive frames running `Qwen4-35B-A3B`: `sprinter` (RTX 5080 16 GB, `-np 2 --n-cpu-moe 5`, `HQ3_K_XL`), `poe` (2× P40 48 GB, `HQ4_K_XL-p4`, 2 slots), `epona` (P100 16 GB, `HQ3_K_XL`), and `cube` (RTX 3070 8 GB, `HQ4_K_XL-p4`, stopped cleanly after 3/3).
+- **Fixed-300s Baseline Arenas (700 runs):**
+  - **`poe`** (2× Tesla P40 48 GB, `HQ4_K_XL` + `q8_0` KV + MTP, 2 concurrent slots) — 6 arms × 100 tasks = **600 runs**.
+  - **`epona`** (Tesla P100 16 GB, `--n-cpu-moe 12`, `HQ3_K_XL` + `q4_0` KV, 1 slot) — 1 arm × 100 tasks = **100 runs**.
+- **Wire-level pinning:** Every harness routed through an OpenAI pinning proxy enforcing `max_tokens=4096`, `stream_options.include_usage=true`, recording per-turn tokens, KV cache hits, walltime, tool calls, and malformed tool JSON.
 
 ### Final S–F Tier Leaderboard (`n = 100` Identical PRs per Arm)
-*Tier scale (100-PR `SWE-rebench`): **S** `≥65%` (standalone #1) · **A** `58–64.9%` · **B** `50–57.9%` · **C** `40–49.9%` · **D** `30–39.9%` · **F** `<30%`*
+*Tier scale (100-PR `SWE-rebench`): **S** `≥65%` · **A** `58–64.9%` · **B** `50–57.9%` · **C** `40–49.9%` · **D** `30–39.9%` · **F** `<30%`. Note: `v10` used the hardware-invariant compute budget (`cap 1800s`); the 7 prior arms ran under the fixed `300s` wall-clock cap.*
 
-| Tier | Harness | Frame / Quant | Solved | Rate | Wilson 95% CI | Vis Pass (Overfit) | Avg Wall | Pass Wall | Turns | KV Hit | Timeouts | Bad JSON | Gen Tok |
-| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **S** | **beeKeeper `v8`** (`917233f`) | `poe` · `HQ4_K_XL` | **66/100** | **66.0%** | 56.3–74.5% | **75** (9) | **258.9s** | 240.0s | 22.5 | 94.4% | **6** | 13 | 318.8k |
-| **A** | **mini-swe-agent `2.4.6`** | `poe` · `HQ4_K_XL` | **63/100** | **63.0%** | 53.2–71.8% | 67 (4) | 267.2s | 245.1s | 25.4 | 95.4% | 56 | **0** | 377.7k |
-| **A** | **Pi `1.9.0`** | `poe` · `HQ4_K_XL` | **59/100** | **59.0%** | 49.2–68.1% | 62 (3) | 261.0s | **227.6s** | 13.9 | 92.4% | 62 | 17 | 350.4k |
-| **A** | **beeKeeper `v6`** (`8adc40c`) | `poe` · `HQ4_K_XL` | **58/100** | **58.0%** | 48.2–67.2% | 62 (4) | 273.6s | 260.2s | 24.5 | 94.7% | 10 | 31 | 313.0k |
-| **B** | **beeKeeper `v6`** (`8adc40c`) | `epona` · `HQ3_K_XL` | **50/100** | **50.0%** | 40.4–59.6% | 58 (8) | 283.0s | 266.7s | 21.5 | 93.6% | 6 | 28 | 245.8k |
-| **D** | **DSH `0.2.2-rc.5`** | `poe` · `HQ4_K_XL` | **34/100** | **34.0%** | 25.5–43.7% | 38 (4) | 306.3s | 294.8s | 29.6 | **96.5%** | 91 | 43 | 388.3k |
-| **F** | **Hermes `v1.0.0`** | `poe` · `HQ4_K_XL` | **29/100** | **29.0%** | 21.0–38.5% | 29 (0) | 304.7s | 286.8s | 9.6 | 85.6% | 93 | 6 | 354.1k |
+| Tier | Harness | Frame / Quant | Solved | Rate | Wilson 95% CI | Vis Pass (Overfit) | Avg Wall | Turns | KV Hit | Timeouts | Bad JSON | Gen Tok |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **S** | **beeKeeper `v10`** (`302b5b5`) | **Fleet** (`HQ3`+`HQ4`) | **83/100** | **83.0%** | **74.5–89.1%** | **89** (6) | 492.4s | 40.5 | **96.5%** | **0** | **1** | 722.3k |
+| **S** | **beeKeeper `v8`** (`917233f`) | `poe` · `HQ4_K_XL` | **66/100** | **66.0%** | 56.3–74.5% | 75 (9) | **258.9s** | 22.5 | 94.4% | 6 | 13 | 318.8k |
+| **A** | **mini-swe-agent `2.4.6`** | `poe` · `HQ4_K_XL` | **63/100** | **63.0%** | 53.2–71.8% | 67 (4) | 267.2s | 25.4 | 95.4% | 56 | **0** | 377.7k |
+| **A** | **Pi `1.9.0`** | `poe` · `HQ4_K_XL` | **59/100** | **59.0%** | 49.2–68.1% | 62 (3) | 261.0s | 13.9 | 92.4% | 62 | 17 | 350.4k |
+| **A** | **beeKeeper `v6`** (`8adc40c`) | `poe` · `HQ4_K_XL` | **58/100** | **58.0%** | 48.2–67.2% | 62 (4) | 273.6s | 24.5 | 94.7% | 10 | 31 | 313.0k |
+| **B** | **beeKeeper `v6`** (`8adc40c`) | `epona` · `HQ3_K_XL` | **50/100** | **50.0%** | 40.4–59.6% | 58 (8) | 283.0s | 21.5 | 93.6% | 6 | 28 | 245.8k |
+| **D** | **DSH `0.2.2-rc.5`** | `poe` · `HQ4_K_XL` | **34/100** | **34.0%** | 25.5–43.7% | 38 (4) | 306.3s | 29.6 | 96.5% | 91 | 43 | 388.3k |
+| **F** | **Hermes `v1.0.0`** | `poe` · `HQ4_K_XL` | **29/100** | **29.0%** | 21.0–38.5% | 29 (0) | 304.7s | 9.6 | 85.6% | 93 | 6 | 354.1k |
 
 ### Exact Two-Sided Paired McNemar Tests (`n = 100`)
 
 | Matchup | Both Pass | A Only | B Only | Net Delta | Exact McNemar `p` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **beeKeeper `v8`** vs `mini-swe-agent` | 57 | 9 | 6 | **+3 pp** | `0.607` |
-| **beeKeeper `v8`** vs `Pi` | 55 | 11 | 4 | **+7 pp** | `0.118` |
-| **beeKeeper `v8`** vs `beeKeeper v6` | 54 | 12 | 4 | **+8 pp** | `0.0768` |
-| **beeKeeper `v8`** vs `beeKeeper v6@epona` | 49 | 17 | 1 | **+16 pp** | **`0.000145`** |
-| **beeKeeper `v8`** vs `DSH` | 33 | 33 | 1 | **+32 pp** | **`4.07×10⁻⁹`** |
-| **beeKeeper `v8`** vs `Hermes` | 29 | 37 | 0 | **+37 pp** | **`1.46×10⁻¹¹` (shutout)** |
+| **beeKeeper `v10`** vs `beeKeeper v8` (`poe`) | 63 | **20** | 3 | **+17 pp** | **`0.000488`** |
+| **beeKeeper `v10`** vs `mini-swe-agent` (`poe`) | 60 | **23** | 3 | **+20 pp** | **`8.80×10⁻⁵`** |
+| **beeKeeper `v10`** vs `Pi` (`poe`) | 58 | **25** | 1 | **+24 pp** | **`8.05×10⁻⁷`** |
+| **beeKeeper `v10`** vs `beeKeeper v6` (`poe`) | 56 | **27** | 2 | **+25 pp** | **`1.62×10⁻⁶`** |
+| **beeKeeper `v10`** vs `beeKeeper v6@epona` | 49 | **34** | 1 | **+33 pp** | **`2.10×10⁻⁹`** |
+| **beeKeeper `v10`** vs `DSH` (`poe`) | 34 | **49** | **0** | **+49 pp** | **`3.55×10⁻¹⁵` (shutout)** |
+| **beeKeeper `v10`** vs `Hermes` (`poe`) | 29 | **54** | **0** | **+54 pp** | **`1.11×10⁻¹⁶` (shutout)** |
+| **beeKeeper `v8`** vs `mini-swe-agent` (both 300s `poe`) | 57 | 9 | 6 | +3 pp | `0.607` |
+| **beeKeeper `v8`** vs `Pi` (both 300s `poe`) | 55 | 11 | 4 | +7 pp | `0.118` |
+| **beeKeeper `v8`** vs `beeKeeper v6` (both 300s `poe`) | 54 | 12 | 4 | +8 pp | `0.0768` |
+
+### Fleet Per-Frame & Quant Parity (`v10` Hardware-Invariant Budget)
+
+| Frame | Quant / GPU | `v10` Solved | Same-Slice `v8` | Paired Lift vs `v8` | Avg Wall | Avg Turns | KV Hit |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`epona`** | `HQ3_K_XL` · P100 16 GB | **7/7 (100.0%)** | 3/7 (42.9%) | **+57.1 pp** | 1431s | 51.3 | 97.6% |
+| **`cube`** *(stopped)* | `HQ4_K_XL-p4` · RTX 3070 8 GB | **3/3 (100.0%)** | 2/3 (66.7%) | **+33.3 pp** | 1514s | 59.0 | 97.3% |
+| **`poe`** (2 slots) | `HQ4_K_XL-p4` · 2× P40 48 GB | **28/34 (82.4%)** | 25/34 (73.5%) | **+8.8 pp** | 539s | 38.4 | 97.0% |
+| **`sprinter`** (2 slots) | `HQ3_K_XL` · RTX 5080 16 GB | **45/56 (80.4%)** | 36/56 (64.3%) | **+16.1 pp** | 292s | 39.4 | 95.8% |
+| **All `HQ3_K_XL`** | `sprinter` + `epona` | **52/63 (82.5%)** | 39/63 (61.9%) | **+20.6 pp** | — | — | — |
+| **All `HQ4_K_XL-p4`** | `poe` + `cube` | **31/37 (83.8%)** | 27/37 (73.0%) | **+10.8 pp** | — | — | — |
 
 ### Key `SWE-rebench` Findings
-- **Outright #1, fastest avg wall, 10× fewer hard timeouts:** `beeKeeper v8` (`917233f`) solved **66/100** (**88.0%** of the `75/100` 6-arm oracle union), logged **2 unique solves** no other harness solved (`meltano__meltano-9950`, `psd-tools__psd-tools-593`), ran fastest on average (`258.9s`), generated **16% fewer tokens** than `mini-swe-agent` (`318.8k` vs `377.7k`), and hit only **6 hard timeouts** vs `mini-swe-agent` (`56`), `Pi` (`62`), `DSH` (`91`), and `Hermes` (`93`).
-- **What drove `v6 → v8` (+8.0 pp, 12 gains vs 4 regressions):** Raising `read_file`'s symbol-map trigger (`>600` lines / 28 KB, 400-line default, 800-line max), fixing `grep` path-glob matching, upgrading `repoMap` to a 2-level directory summary on `>80`-file repos, and adding four mechanical circuit breakers in `keeper/harness.go` (pure-read paralysis breaker, post-failure debug-spin breaker, `ctx.Deadline()`-aware budget warning, and eager single-check boundary verification gate). This cut `bad_json` **58%** (`31 → 13`) and sped up solved PRs by **20.2s/task** (`260.2s → 240.0s`).
-- **Hardware / quant comparison (`epona` P100 `HQ3_K_XL` vs `poe` 2× P40 `HQ4_K_XL` on `v6`):** `+8.0 pp` solve rate on `poe` (`58%` vs `50%`, `13–5`, `p = 0.096`) and **`1.181×` per-turn walltime ratio** (`13.17` vs `11.16 s/turn`; **`1.247×` mean / `1.163×` median** on uncapped `<295s` paired solves) due to `epona`'s 12 CPU-offloaded MoE layers.
+- **`v10` (`83/100`) surpasses the entire 6-harness prior oracle (`75/100`) by +8 tasks:** Across `4,049` turns and `4,337` tool calls (`96.47%` KV hit rate, `0` timeouts, `0` HTTP errors, `1` recovered bad JSON), `v10` solved **13 PRs that zero prior harnesses solved** (`virtual_ecosystem-1232`, `smolvm-172`, `universal_pathlib-495`, `universal_pathlib-529`, `pygraphistry-1277`, `montepy-882`, `docsight-437`, `keras-22316`, `datamodel-code-generator-2993`, `hermes-webui-2056`, `jsonargparse-827`, `pyjanitor-1593`, `spack-52244`).
+- **What drove `v8 → v10` (+17.0 pp, 20 gains vs 3 regressions, `p = 0.000488`):**
+  1. **Zero-KV-bust loop guard:** Kept Band-1 `Tools` schema 100% immutable across every step and refused repeats after 2 identical calls inside tool dispatch (`5` triggers, eliminating mid-run 57k-token KV busts).
+  2. **Anti-peep-hole 120-line micro-read expansion + unchanged read-span dedup (`readSpans`):** Prevented tiny `<40`-line slices and redundant re-reads (`122` prevented re-reads).
+  3. **3-probe `python -c` scratchpad spin cap (`scratchpadStreak`):** Stopped 10–15× inline script loops from exhausting generation budgets before editing (`16` interventions).
+  4. **Edited-module sibling-test anti-overfit gate (`FindSiblingTests`) + narrow-pytest escalation + `Setpgid` 90s shell timeout + `MaxSteps: 65` + hardware-invariant compute budget (`12k` gen / `80k` uncached prefill).**
+- **Hardware-invariant compute budgets decouple accuracy from GPU speed:** Once the arbitrary 300s wall-clock cutoff was replaced with token budgets, `HQ3_K_XL` (`82.5%`) matched `HQ4_K_XL-p4` (`83.8%`) within `1.3 pp` and slower frames (`epona` 7/7, `cube` 3/3) achieved full parity with `sprinter` (`292s` avg) and `poe` (`539s` avg), completing all 100 PRs across the fleet in `2h 48m`.
+- **Fixed-300s `v6 → v8` (+8.0 pp on `poe`, `66/100` vs `58/100`):** Raising `read_file`'s symbol-map trigger (`>600` lines / 28 KB, 400-line default, 800-line max), fixing `grep` path-glob matching, upgrading `repoMap`, and adding four mechanical circuit breakers cut `bad_json` **58%** (`31 → 13`) and sped up solved PRs by **20.2s/task** (`260.2s → 240.0s`), placing #1 under the strict 300s cap as well (`6` TO vs `mini-swe-agent` `56`, `Pi` `62`, `DSH` `91`, `Hermes` `93`).
 
 ---
 
@@ -104,6 +127,6 @@ Key holdout observations:
 ### Core Design Laws Confirmed
 
 1. **Structural beats instructional on local models.** Symbol maps (`keeper.FormatSymbolMap`), deterministic edit repair + syntax validation (`keeper.ApplyEdit`, `keeper.CheckSyntax`), head+tail failure lifting (`keeper.ClipOutputHeadTail`), and code-enforced receipts reliably improve outcomes and cut wall time 2×. Prose self-audit nudges (`v4`) cost +37% latency and hurt accuracy.
-2. **Protect Band-1 KV cache at all costs.** Tool definitions sit inside Band 1. Never mutate `q.Tools` until a verified consecutive identical-output spiral (`>= 4` identical `(tool, args, outputHash)` calls with no intervening edits or mutating shell commands).
+2. **Protect Band-1 KV cache at all costs.** Tool definitions sit inside Band 1. Never mutate `q.Tools` during a turn (`v10` enforces loop guards inside tool execution rather than withholding tool declarations, achieving **96.47% KV hit rate** across 4,049 `SWE-rebench` turns).
 3. **Recover from truncated tool-call JSON HTTP 500s.** When local `llama-server` hits `max_tokens` mid-argument JSON, catching the `server_error` and prompting an incremental retry avoids aborting otherwise-healthy turns.
 4. **Cross-frame GPU compaction (`keeper.FleetCompactor`).** Verified live against HiveOS `/v1/arbiter` (`poe/bees`, `Qwen4-35B-A3B-Unbound HQ4_K_XL`, 262k ctx, 763.6 tok/s prefill): automatically skipped asleep and CPU-only frames and produced a 1,072-char structured checkpoint in **11.86s** with zero load on the active frame's GPU.
