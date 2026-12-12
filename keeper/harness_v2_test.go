@@ -181,27 +181,103 @@ func TestArmDWithholdingAndVerifyNudge(t *testing.T) {
 	if len(eng.seenToolSets) < 6 {
 		t.Fatalf("expected >=6 steps, got %d", len(eng.seenToolSets))
 	}
-	// Steps 0..3 MUST preserve full tool schema (Band-1 KV cache stability!)
-	for s := 0; s <= 3; s++ {
+	// v10 zero-KV-bust invariant: EVERY step MUST preserve the full tool schema byte-identically
+	// (loop breaking happens via Denied refusal inside tool dispatch, never schema mutation!).
+	for s := 0; s < len(eng.seenToolSets); s++ {
 		if len(eng.seenToolSets[s]) != 3 {
-			t.Fatalf("KV cache busted early on step %d: %v", s, eng.seenToolSets[s])
+			t.Fatalf("v10 KV cache busted on step %d: tool set mutated to %v", s, eng.seenToolSets[s])
 		}
 	}
-	// Step 4 MUST withhold read_file
-	for _, n := range eng.seenToolSets[4] {
-		if n == "read_file" {
-			t.Fatalf("Arm D failed: read_file was NOT withheld on step 4: %v", eng.seenToolSets[4])
-		}
+}
+
+func TestV10MechanicalGuards(t *testing.T) {
+	store, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Step 5 MUST restore read_file (1-turn withhold only!)
-	found := false
-	for _, n := range eng.seenToolSets[5] {
-		if n == "read_file" {
-			found = true
-		}
+	var results []string
+	eng := &mockEng{replies: []engine.Reply{
+		// Step 0: read lines 100-220 of setup.py
+		{ToolCalls: []engine.ToolCall{mkCall("r1", "read_file", `{"path":"src/setup.py","start_line":100,"end_line":220}`)}},
+		// Step 1: attempt redundant subset re-read 120-160 -> must be refused without executing!
+		{ToolCalls: []engine.ToolCall{mkCall("r2", "read_file", `{"path":"src/setup.py","start_line":120,"end_line":160}`)}},
+		// Steps 2..5: 4 consecutive python -c scratchpad probes -> 4th must hit scratchpad cap!
+		{ToolCalls: []engine.ToolCall{mkCall("p1", "run_shell", `{"command":"python -c 'print(1)'"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("p2", "run_shell", `{"command":"python -c 'print(2)'"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("p3", "run_shell", `{"command":"python -c 'print(3)'"}`)}},
+		{ToolCalls: []engine.ToolCall{mkCall("p4", "run_shell", `{"command":"python -c 'print(4)'"}`)}},
+		// Step 6: edit src/setup.py -> clears scratchpad streak & readSpans
+		{ToolCalls: []engine.ToolCall{mkCall("e1", "edit_file", `{"path":"src/setup.py"}`)}},
+		// Step 7: run only tests/test_cli.py (does NOT cover sibling tests/test_setup.py!)
+		{ToolCalls: []engine.ToolCall{mkCall("c1", "run_check", `{"command":"pytest-verify tests/test_cli.py"}`)}},
+		// Step 8: model tries to finish -> sibling-test gate must fire requesting tests/test_setup.py!
+		{Content: "Done fixing setup."},
+		// Step 9: model runs sibling test file tests/test_setup.py -> passes
+		{ToolCalls: []engine.ToolCall{mkCall("c2", "run_check", `{"command":"pytest-verify tests/test_setup.py"}`)}},
+		// Step 10: clean final answer
+		{Content: "All tests pass including tests/test_setup.py."},
+	}}
+
+	execCount := map[string]int{}
+	h := NewHarness(HarnessConfig{
+		Store: store,
+		Band1: "sys",
+		Tools: []engine.Tool{mkTool("read_file"), mkTool("edit_file"), mkTool("run_shell"), mkTool("run_check")},
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "qwen4", 32768
+		},
+		FindSiblingTests: func(edited []string) []string {
+			for _, f := range edited {
+				if strings.HasSuffix(f, "setup.py") {
+					return []string{"tests/test_setup.py"}
+				}
+			}
+			return nil
+		},
+		ExecTool: func(_ context.Context, name, rawArgs string, _ bool) ToolResult {
+			execCount[name]++
+			switch name {
+			case "read_file":
+				return ToolResult{Output: "src/setup.py (lines 100-220 of 400):\n  100 | def foo(): pass\n"}
+			case "run_shell":
+				return ToolResult{Output: "exit_code=0\n" + rawArgs}
+			case "edit_file":
+				return ToolResult{Output: "edited", Diff: "-a\n+b\n"}
+			case "run_check":
+				var m map[string]string
+				_ = json.Unmarshal([]byte(rawArgs), &m)
+				return ToolResult{Output: "1 passed", Check: &CheckReceipt{Command: m["command"], Passed: true, At: time.Now()}}
+			}
+			return ToolResult{}
+		},
+		OnEvent: func(ev Event) {
+			if ev.Kind == "tool_result" {
+				results = append(results, ev.Text)
+			}
+		},
+	})
+
+	ans, err := h.Turn(context.Background(), "fix setup.py")
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
 	}
-	if !found {
-		t.Fatalf("Arm D failed: read_file was not restored on step 5: %v", eng.seenToolSets[5])
+	if !strings.Contains(ans, "tests/test_setup.py") {
+		t.Fatalf("expected sibling-test gate to hold completion until test_setup.py ran, got: %q", ans)
+	}
+	if execCount["read_file"] != 1 {
+		t.Fatalf("read-span dedup failed: expected read_file ExecTool count=1, got %d", execCount["read_file"])
+	}
+	if execCount["run_shell"] != 3 {
+		t.Fatalf("scratchpad cap failed: expected run_shell ExecTool count=3, got %d", execCount["run_shell"])
+	}
+	if execCount["run_check"] != 2 {
+		t.Fatalf("sibling test gate failed: expected 2 run_check calls, got %d", execCount["run_check"])
+	}
+	// Verify zero KV-cache tool schema mutations across all steps!
+	for s, ts := range eng.seenToolSets {
+		if len(ts) != 4 {
+			t.Fatalf("step %d mutated tool schema: %v", s, ts)
+		}
 	}
 }
 

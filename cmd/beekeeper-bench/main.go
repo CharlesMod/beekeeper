@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/CharlesMod/beekeeper/engine"
@@ -32,7 +33,7 @@ func main() {
 		promptFlag = flag.String("prompt", "", "prompt text")
 		promptFile = flag.String("prompt-file", "", "file containing prompt text")
 		sessionDir        = flag.String("session-dir", "", "session dir (defaults to temp dir)")
-		maxSteps          = flag.Int("max-steps", 45, "max tool steps per turn")
+		maxSteps          = flag.Int("max-steps", 65, "max tool steps per turn")
 		maxGenTokens      = flag.Int("max-gen-tokens", 0, "hardware-invariant completion token budget (0 = unlimited)")
 		maxUncachedTokens = flag.Int("max-uncached-tokens", 0, "hardware-invariant uncached prompt token budget (0 = unlimited)")
 		timeoutSec        = flag.Int("timeout", 240, "overall wall timeout seconds (hang safety fuse)")
@@ -104,7 +105,8 @@ func main() {
 		Engine: func() (engine.Engine, string, int) {
 			return eng, *model, activeCtx
 		},
-		ExecTool: runner.execTool,
+		ExecTool:         runner.execTool,
+		FindSiblingTests: runner.findSiblingTests,
 		OnEvent: func(ev keeper.Event) {
 			switch ev.Kind {
 			case "tool_call":
@@ -390,6 +392,22 @@ func (r *toolRunner) readFile(args map[string]any) keeper.ToolResult {
 	if end < start {
 		end = start
 	}
+	// Anti-peep-hole expansion (v10): if the model asks for a tiny slice (<100
+	// lines) with explicit start_line & end_line, widen to at least 120 lines
+	// centered on the request so it doesn't burn 5-10 turns reading 5 lines/turn.
+	const minExplicitWindow = 120
+	if hasStart && hasEnd && len(lines) > minExplicitWindow && (end-start+1) < minExplicitWindow {
+		mid := (start + end) / 2
+		start = mid - minExplicitWindow/2
+		if start < 1 {
+			start = 1
+		}
+		end = start + minExplicitWindow - 1
+		if end > len(lines) {
+			end = len(lines)
+			start = max(1, end-minExplicitWindow+1)
+		}
+	}
 	if end-start > 799 {
 		end = start + 799
 	}
@@ -633,17 +651,28 @@ func (r *toolRunner) runShell(ctx context.Context, args map[string]any, isCheck 
 	if cmdStr == "" {
 		return keeper.ToolResult{Output: "error: command required"}
 	}
-	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "bash", "-c", cmdStr)
 	cmd.Dir = r.root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	err := cmd.Run()
 	exitCode := 0
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
+		if cctx.Err() == context.DeadlineExceeded {
+			exitCode = 124
+			buf.WriteString("\n[command timed out after 90s — target specific test file(s), never an entire top-level repo directory]")
+		} else if ee, ok := err.(*exec.ExitError); ok {
 			exitCode = ee.ExitCode()
 		} else {
 			exitCode = 1
@@ -665,6 +694,60 @@ func (r *toolRunner) runShell(ctx context.Context, args map[string]any, isCheck 
 		}
 	}
 	return res
+}
+
+// findSiblingTests maps edited non-test source files (e.g. src/smolvm/host/setup.py)
+// to exact matching sibling test files in the repo (e.g. tests/test_setup.py) so the
+// v10 anti-overfit gate verifies every edited module's own test file before exit.
+func (r *toolRunner) findSiblingTests(editedFiles []string) []string {
+	wantNames := map[string]bool{}
+	for _, f := range editedFiles {
+		norm := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(f), "./"))
+		base := filepath.Base(norm)
+		low := strings.ToLower(base)
+		if strings.HasPrefix(low, "test_") || strings.HasSuffix(low, "_test.py") || strings.HasSuffix(low, "_test.go") {
+			continue
+		}
+		ext := filepath.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		if stem == "" || stem == "__init__" || stem == "main" || stem == "utils" || stem == "common" {
+			continue
+		}
+		switch ext {
+		case ".py":
+			wantNames["test_"+stem+".py"] = true
+			wantNames[stem+"_test.py"] = true
+		case ".go":
+			wantNames[stem+"_test.go"] = true
+		}
+	}
+	if len(wantNames) == 0 {
+		return nil
+	}
+	var found []string
+	_ = filepath.WalkDir(r.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			n := d.Name()
+			if n == ".git" || n == "__pycache__" || n == "node_modules" || n == ".pytest_cache" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if wantNames[d.Name()] {
+			if rel, rerr := filepath.Rel(r.root, p); rerr == nil {
+				found = append(found, filepath.ToSlash(rel))
+			}
+		}
+		return nil
+	})
+	sort.Strings(found)
+	if len(found) > 3 {
+		found = found[:3]
+	}
+	return found
 }
 
 func matchGlob(glob, relSlash, baseName string) bool {

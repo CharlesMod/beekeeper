@@ -99,6 +99,10 @@ type HarnessConfig struct {
 	// MaxUncachedPromptTokens caps cumulative uncached prompt tokens across a Turn (0 = unlimited).
 	// Charges KV-cache-busting harnesses for real prefill compute while rewarding cached prefixes.
 	MaxUncachedPromptTokens int
+	// FindSiblingTests optionally maps edited source file paths (e.g. src/host/setup.py)
+	// to matching sibling test files in the repo (e.g. tests/test_setup.py) so the
+	// anti-overfit gate can catch unverified sibling test modules before completion.
+	FindSiblingTests func(editedFiles []string) []string
 	// DisableVerifyNudge disables the post-edit verification continuation nudge.
 	DisableVerifyNudge bool
 }
@@ -207,11 +211,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		return "", err
 	}
 
-	seenIdentical := map[string]int{} // keyed by tool:args -> consecutive identical-output count
-	lastOutputHash := map[string]string{}
-	withheldNext := map[string]bool{} // Arm D: tools withheld for ONLY the single next turn on true death spirals (>=4 identical)
+	seenIdentical := map[string]int{}     // keyed by tool:args -> consecutive identical-output count
+	lastOutputHash := map[string]string{} // keyed by tool:args -> hash of last output
 	recentSigs := make([]string, 0, 8)
-	recentTools := make([]string, 0, 8)
+	readSpans := map[string][][2]int{} // file path -> line spans already read since last edit
+	editedFiles := map[string]bool{}   // files modified via edit_file/write_file this turn
+	checkedCmds := make([]string, 0, 8)
+	scratchpadStreak := 0 // consecutive python -c probes without an edit/check
 
 	hadGreenCheck := false
 	dirtySinceCheck := false
@@ -265,15 +271,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		msgs := h.buildWindow()
 		eng, model, ctxLen := h.cfg.Engine()
 
-		// Arm D: offer full tool schema minus any tool withheld for this single turn.
-		offeredTools := filterTools(h.cfg.Tools, withheldNext)
-		// Clear 1-turn withhold immediately after building this turn's schema (Arm D, not Arm E).
-		withheldNext = map[string]bool{}
-
+		// Keep the Band-1 tool schema 100% byte-identical across every step so we
+		// NEVER invalidate the KV prefix cache (v10: loop guards refuse inside
+		// tool execution rather than mutating Tools).
 		var streamed strings.Builder
 		rep, err := eng.Chat(ctx, engine.Request{
 			Messages: msgs,
-			Tools:    offeredTools,
+			Tools:    h.cfg.Tools,
 			Slot:     -1,
 		}, func(delta string) {
 			streamed.WriteString(delta)
@@ -435,12 +439,27 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					remOK = time.Until(dl) > 50*time.Second
 				}
 				narrowFile := extractNarrowPytestFile(lastCheckCmd)
-				if editsMade > 0 && (checksRun == 1 || narrowFile != "") && !dirtySinceCheck && !lastCheckFailed &&
+				var missingSiblings []string
+				if h.cfg.FindSiblingTests != nil && len(editedFiles) > 0 {
+					editedList := make([]string, 0, len(editedFiles))
+					for f := range editedFiles {
+						editedList = append(editedList, f)
+					}
+					for _, sib := range h.cfg.FindSiblingTests(editedList) {
+						if !commandMentionsTestFile(checkedCmds, sib) {
+							missingSiblings = append(missingSiblings, sib)
+						}
+					}
+				}
+				if editsMade > 0 && (checksRun == 1 || narrowFile != "" || len(missingSiblings) > 0) && !dirtySinceCheck && !lastCheckFailed &&
 					verifyNudges == 0 && edgeVerifyNudges == 0 && hasShellTool && remOK && step+3 < h.cfg.MaxSteps {
 					edgeVerifyNudges++
-					h.Emit(Event{Kind: "fact", Text: "requesting enclosing-module / boundary check before exit"})
+					h.Emit(Event{Kind: "fact", Text: "requesting enclosing-module / sibling-test / boundary check before exit"})
 					nudge := fmt.Sprintf("[%s: before finishing, run ONE concise run_shell check (e.g. a short inline test script, not a giant file) testing tricky boundary/edge cases from every requirement in the prompt (negative/backwards inputs, empty/zero values, exact boundaries, invalid inputs). Only edit code if a case fails.]", h.label)
-					if narrowFile != "" {
+					if len(missingSiblings) > 0 {
+						sibList := strings.Join(missingSiblings, " ")
+						nudge = fmt.Sprintf("[%s: you edited source modules with unverified sibling test files (%s). Run `pytest-verify %s` (or pytest) before finishing to verify there are no regressions or missed requirements. Only edit code if a test fails.]", h.label, sibList, sibList)
+					} else if narrowFile != "" {
 						nudge = fmt.Sprintf("[%s: you only verified a single narrow test node. Before finishing, run the enclosing test module (%s) via pytest-verify (or pytest) AND check tricky boundary/edge cases for regressions. Only edit code if a test fails.]", h.label, narrowFile)
 					}
 					if _, err := h.cfg.Store.Append(TreeNode{
@@ -467,72 +486,96 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 
 			var res ToolResult
 			var mutatingShell bool
-			if seenIdentical[sig] >= 3 {
-				// Arm D: only refuse & withhold after 3 prior IDENTICAL-OUTPUT runs of the
-				// exact same call with no intervening edits or mutations (preserves Band-1 KV cache!).
-				withheldNext[tc.Function.Name] = true
+			isScratchpad := tc.Function.Name == "run_shell" && looksLikePythonScratchpad(tc.Function.Arguments)
+			readPath, reqStart, reqEnd, hasReadRange := parseReadFileSpan(tc.Function.Name, tc.Function.Arguments)
+
+			if seenIdentical[sig] >= 2 {
+				// v10 zero-KV-bust loop guard: refuse after 2 identical-output runs
+				// without ever mutating Band-1 tool declarations.
+				seenIdentical[sig]++
 				res = ToolResult{
-					Output: fmt.Sprintf("loop guard: identical call %s returned the exact same output %d times; %s is withheld for the next turn — pick a different action.", tc.Function.Name, seenIdentical[sig]+1, tc.Function.Name),
+					Output: fmt.Sprintf("loop guard: identical call %s already returned the exact same output %d times with no intervening edits — pick a different action or edit the code now.", tc.Function.Name, seenIdentical[sig]-1),
+					Denied: true,
+				}
+			} else if isScratchpad && scratchpadStreak >= 3 {
+				// v10 scratchpad spin cap: prevent 10-15x consecutive python -c loops
+				// from burning the entire completion token budget before editing.
+				h.Emit(Event{Kind: "fact", Text: "blocking python -c scratchpad spin loop"})
+				res = ToolResult{
+					Output: "scratchpad cap: 3 consecutive python -c probes without an edit or test run — apply your best fix with edit_file/write_file and run pytest-verify instead.",
+					Denied: true,
+				}
+			} else if hasReadRange && spanAlreadyCovered(readSpans[readPath], reqStart, reqEnd) {
+				// v10 read-span dedup: prevent re-reading identical or subset line spans
+				// of an unchanged file (preserves step budget and KV context).
+				seenIdentical[sig]++
+				res = ToolResult{
+					Output: fmt.Sprintf("[already read %s lines %d-%d earlier (unchanged since last edit) — do not re-read; edit the file or inspect a different section]", readPath, reqStart, reqEnd),
 					Denied: true,
 				}
 			} else if isPureReadTool(tc.Function.Name) && seenIdentical[sig] >= 1 {
-				// Mechanical no-op deduplication: repeating an identical pure read/search
-				// call with no intervening edits/writes returns a compact 1-line stub
-				// immediately without re-executing or bloating context.
+				// Mechanical no-op deduplication for repeated identical pure read/search calls.
 				seenIdentical[sig]++
 				res = ToolResult{
 					Output: fmt.Sprintf("[identical to earlier %s result (%dx) — no edits since; omitted — inspect a different range/file or make an edit]", tc.Function.Name, seenIdentical[sig]),
-				}
-				recentSigs = append(recentSigs, sig+"#"+lastOutputHash[sig])
-				recentTools = append(recentTools, tc.Function.Name)
-				if len(recentSigs) >= 6 {
-					k := len(recentSigs)
-					if recentSigs[k-1] == recentSigs[k-3] && recentSigs[k-3] == recentSigs[k-5] &&
-						recentSigs[k-2] == recentSigs[k-4] && recentSigs[k-4] == recentSigs[k-6] &&
-						recentSigs[k-1] != recentSigs[k-2] {
-						withheldNext[recentTools[k-1]] = true
-						withheldNext[recentTools[k-2]] = true
-						h.Emit(Event{Kind: "fact", Text: "breaking period-2 tool alternation"})
-					}
+					Denied: true,
 				}
 			} else {
 				res = h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, false)
 				outHash := shortHash(res.Output)
 
+				// Record actual returned line span for read_file (including auto-expanded spans).
+				if tc.Function.Name == "read_file" && !res.Denied {
+					if rp, s, e, ok := parseReturnedReadSpan(readPath, res.Output); ok {
+						readSpans[rp] = append(readSpans[rp], [2]int{s, e})
+					}
+				}
+
 				// Progress-exempt rule: any successful file edit/write or mutating shell command
-				// clears repeat exhaustion so subsequent checks/reads run freely.
+				// clears repeat exhaustion, scratchpad streak, and invalidated read spans.
 				mutatingShell = tc.Function.Name == "run_shell" && looksLikeMutatingShell(tc.Function.Arguments)
 				if res.Diff != "" || mutatingShell {
 					if res.Diff != "" {
 						dirtySinceCheck = true
+						checkedCmds = checkedCmds[:0]
+						if ep := extractPathArg(tc.Function.Arguments); ep != "" {
+							editedFiles[ep] = true
+							delete(readSpans, ep)
+						}
+					} else {
+						readSpans = map[string][][2]int{}
+						checkedCmds = checkedCmds[:0]
 					}
 					seenIdentical = map[string]int{}
 					lastOutputHash = map[string]string{}
 					recentSigs = recentSigs[:0]
-					recentTools = recentTools[:0]
+					scratchpadStreak = 0
 				} else {
+					if isScratchpad {
+						scratchpadStreak++
+					} else if res.Check != nil {
+						scratchpadStreak = 0
+					}
 					if prev, ok := lastOutputHash[sig]; ok && prev == outHash {
 						seenIdentical[sig]++
 						if seenIdentical[sig] >= 2 {
-							// Collapse verbose duplicate output starting on 3rd identical result
-							// without busting the Band-1 KV cache yet; withhold on the 4th.
-							res.Output = fmt.Sprintf("[identical to earlier %s result (%dx) — omitted; try a different action]", tc.Function.Name, seenIdentical[sig]+1)
+							res.Output = fmt.Sprintf("[identical to earlier %s result (%dx) — omitted; try a different action]", tc.Function.Name, seenIdentical[sig])
 						}
 					} else {
 						lastOutputHash[sig] = outHash
 						seenIdentical[sig] = 1
 					}
-					// Period-2 alternation detector (H-33): 3 full cycles (A, B, A, B, A, B) with no edits.
+					// Period-2 alternation detector (A, B, A, B, A, B with no edits):
+					// inject hard refusal notice without mutating Band-1 tool schema.
 					recentSigs = append(recentSigs, sig+"#"+outHash)
-					recentTools = append(recentTools, tc.Function.Name)
 					if len(recentSigs) >= 6 {
 						k := len(recentSigs)
 						if recentSigs[k-1] == recentSigs[k-3] && recentSigs[k-3] == recentSigs[k-5] &&
 							recentSigs[k-2] == recentSigs[k-4] && recentSigs[k-4] == recentSigs[k-6] &&
 							recentSigs[k-1] != recentSigs[k-2] {
-							withheldNext[recentTools[k-1]] = true
-							withheldNext[recentTools[k-2]] = true
 							h.Emit(Event{Kind: "fact", Text: "breaking period-2 tool alternation"})
+							res.Output += "\n[loop guard: period-2 tool alternation detected (3 identical A/B cycles with no edits) — break the loop and make a concrete edit or inspect a new file]"
+							recentSigs = recentSigs[:0]
 						}
 					}
 				}
@@ -543,6 +586,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				checksRun++
 				lastCheckCmd = res.Check.Command
 				if res.Check.Passed {
+					checkedCmds = append(checkedCmds, res.Check.Command)
 					hadGreenCheck = true
 					dirtySinceCheck = false
 					lastCheckFailed = false
@@ -889,6 +933,103 @@ func extractNarrowPytestFile(cmd string) string {
 		return ""
 	}
 	return m[1]
+}
+
+var pythonScratchpadRe = regexp.MustCompile(`(?i)\bpython3?\s+-c\b`)
+var readHeaderSpanRe = regexp.MustCompile(`^([^\n(]+?)\s+\(lines\s+(\d+)-(\d+)\s+of\s+\d+\):`)
+
+func looksLikePythonScratchpad(rawArgs string) bool {
+	if !pythonScratchpadRe.MatchString(rawArgs) {
+		return false
+	}
+	low := strings.ToLower(rawArgs)
+	if strings.Contains(low, "pytest") || strings.Contains(low, "unittest") || looksLikeMutatingShell(rawArgs) {
+		return false
+	}
+	return true
+}
+
+func extractPathArg(rawArgs string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(rawArgs), &m) != nil {
+		return ""
+	}
+	p, _ := m["path"].(string)
+	return strings.TrimPrefix(strings.TrimSpace(p), "./")
+}
+
+func parseReadFileSpan(toolName, rawArgs string) (path string, start, end int, ok bool) {
+	if toolName != "read_file" {
+		return "", 0, 0, false
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(rawArgs), &m) != nil {
+		return "", 0, 0, false
+	}
+	p, _ := m["path"].(string)
+	p = strings.TrimPrefix(strings.TrimSpace(p), "./")
+	if p == "" {
+		return "", 0, 0, false
+	}
+	sVal, hasS := m["start_line"].(float64)
+	eVal, hasE := m["end_line"].(float64)
+	if !hasS || !hasE {
+		return p, 0, 0, false
+	}
+	s, e := int(sVal), int(eVal)
+	if s < 1 {
+		s = 1
+	}
+	if e < s {
+		e = s
+	}
+	return p, s, e, true
+}
+
+func parseReturnedReadSpan(fallbackPath, output string) (path string, start, end int, ok bool) {
+	m := readHeaderSpanRe.FindStringSubmatch(output)
+	if len(m) != 4 {
+		return "", 0, 0, false
+	}
+	p := strings.TrimPrefix(strings.TrimSpace(m[1]), "./")
+	if p == "" {
+		p = fallbackPath
+	}
+	var s, e int
+	if _, err := fmt.Sscanf(m[2]+" "+m[3], "%d %d", &s, &e); err != nil || s < 1 || e < s {
+		return "", 0, 0, false
+	}
+	return p, s, e, true
+}
+
+func spanAlreadyCovered(spans [][2]int, start, end int) bool {
+	for _, sp := range spans {
+		if sp[0] <= start && sp[1] >= end {
+			return true
+		}
+	}
+	return false
+}
+
+func commandMentionsTestFile(cmds []string, testPath string) bool {
+	if len(cmds) == 0 || testPath == "" {
+		return false
+	}
+	norm := strings.TrimPrefix(strings.TrimSpace(testPath), "./")
+	base := norm
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	for _, c := range cmds {
+		if strings.Contains(c, norm) || (base != "" && strings.Contains(c, base)) {
+			// A narrow node run (`test_setup.py::test_one`) does not count as covering the whole sibling file.
+			if strings.Contains(c, base+"::") {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 var testClaimRe = regexp.MustCompile(`(?i)\b(all tests pass(?:ed|ing)?|tests? (?:now )?pass(?:ed|ing)?|build succeeded|compiled cleanly|go test .* passed)\b`)
