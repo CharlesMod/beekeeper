@@ -318,6 +318,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	seenIdentical := map[string]int{}     // keyed by tool:args -> consecutive identical-output count
 	lastOutputHash := map[string]string{} // keyed by tool:args -> hash of last output
 	recentSigs := make([]string, 0, 8)
+	lastCallSig := ""
+	consecutiveSameCall := 0
+	consecutiveLoopDenials := 0
 	readSpans := map[string][][2]int{} // file path -> line spans already read since last edit
 	editedFiles := map[string]bool{}   // files modified via edit_file/write_file this turn
 	checkedCmds := make([]string, 0, 8)
@@ -680,12 +683,30 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
 			h.Emit(Event{Kind: "tool_call", Tool: tc.Function.Name, Args: clipString(tc.Function.Arguments, 240)})
 
+			if sig == lastCallSig {
+				consecutiveSameCall++
+			} else {
+				lastCallSig = sig
+				consecutiveSameCall = 1
+				consecutiveLoopDenials = 0
+			}
+
 			var res ToolResult
 			var mutatingShell bool
 			isScratchpad := tc.Function.Name == "run_shell" && looksLikePythonScratchpad(tc.Function.Arguments)
 			readPath, reqStart, reqEnd, hasReadRange := parseReadFileSpan(tc.Function.Name, tc.Function.Arguments)
 
-			if seenIdentical[sig] >= 2 {
+			if consecutiveSameCall >= 2 {
+				// Catch immediate verbatim repeats even for mutating shell commands
+				// (which otherwise clear seenIdentical) so neural repetition loops
+				// break on step 2 instead of cloning the same shell call forever.
+				consecutiveLoopDenials++
+				seenIdentical[sig]++
+				res = ToolResult{
+					Output: fmt.Sprintf("loop guard: you JUST ran this exact %s call on the previous step — it already ran; do NOT repeat it. Move to a different step, change your command, or summarize your result now.", tc.Function.Name),
+					Denied: true,
+				}
+			} else if seenIdentical[sig] >= 2 {
 				// v10 zero-KV-bust loop guard: refuse after 2 identical-output runs
 				// without ever mutating Band-1 tool declarations.
 				seenIdentical[sig]++
@@ -915,6 +936,11 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				ToolName:   tc.Function.Name,
 			}); err != nil {
 				return lastText, err
+			}
+			if consecutiveLoopDenials >= 4 {
+				warn := fmt.Sprintf("[%s: paused — model repeated the exact same %s call %dx in a row; steer or continue when ready]", h.label, tc.Function.Name, consecutiveSameCall)
+				h.Emit(Event{Kind: "warning", Text: warn})
+				return strings.TrimSpace(lastText + "\n\n" + warn), nil
 			}
 			if stalledOut {
 				warn := fmt.Sprintf("[%s: STALLED — zero test-failure progress after hypothesis reset; stopping cleanly]", h.label)

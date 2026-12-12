@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/CharlesMod/beekeeper/engine"
 )
 
 func TestFleetCompactorAnticipatedDraftAndDeltaMerge(t *testing.T) {
@@ -131,5 +133,61 @@ func TestFleetCompactorAnticipatedDraftAndDeltaMerge(t *testing.T) {
 	}
 	if !strings.Contains(prompts[1], "DRAFT_CHECKPOINT_V1") {
 		t.Fatalf("expected delta merge prompt to reuse DRAFT_CHECKPOINT_V1, got:\n%s", prompts[1])
+	}
+}
+
+type repeatingMutatingShellEng struct {
+	calls int
+}
+
+func (e *repeatingMutatingShellEng) Share() engine.Share { return engine.Share{Context: 65536} }
+func (e *repeatingMutatingShellEng) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return e.Share(), nil
+}
+func (e *repeatingMutatingShellEng) Chat(_ context.Context, _ engine.Request, _ func(string)) (engine.Reply, error) {
+	e.calls++
+	var tc engine.ToolCall
+	tc.ID = "tc-rep"
+	tc.Type = "function"
+	tc.Function.Name = "run_shell"
+	tc.Function.Arguments = `{"command":"rm -f out.log && echo hi > test_launch.sh"}`
+	return engine.Reply{
+		Content:   "Let me write test_launch.sh",
+		ToolCalls: []engine.ToolCall{tc},
+	}, nil
+}
+
+func TestLoopGuardStopsRepeatingMutatingShellCalls(t *testing.T) {
+	st, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &repeatingMutatingShellEng{}
+	execCount := 0
+	h := NewHarness(HarnessConfig{
+		Store:    st,
+		Band1:    "sys",
+		Tools:    []engine.Tool{mkTool("run_shell")},
+		MaxSteps: 32,
+		Engine: func() (engine.Engine, string, int) {
+			return eng, "primary", 65536
+		},
+		ExecTool: func(context.Context, string, string, bool) ToolResult {
+			execCount++
+			return ToolResult{Output: "exit 0\n"}
+		},
+	})
+	ans, err := h.Turn(context.Background(), "set up script")
+	if err != nil {
+		t.Fatalf("Turn err: %v", err)
+	}
+	if execCount != 1 {
+		t.Fatalf("expected identical mutating run_shell to execute only once before loop guard refused repeats, executed %d times", execCount)
+	}
+	if !strings.Contains(ans, "repeated the exact same run_shell call") {
+		t.Fatalf("expected clean pause warning when model refuses to break loop, got: %q", ans)
+	}
+	if eng.calls > 6 {
+		t.Fatalf("expected fast loop break (<=6 calls), took %d calls", eng.calls)
 	}
 }
