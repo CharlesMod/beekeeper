@@ -1,8 +1,53 @@
-# Agent Harness Benchmarks — December 2026 (`qwen4` Local Evaluation)
+# Agent Harness Benchmarks — December 2026 (Local `Qwen4-35B-A3B` Evaluation)
 
-Head-to-head evaluation of **beeKeeper (`keeper.Harness`)** against four leading agent harnesses — **Pi (`1.9.0`)**, **mini-swe-agent (`2.4.6`)**, **DSH (`0.2.2-rc.5`)**, and **Hermes (`v1.0.0`)** (plus the archived Python `beekeeper.py` reference) — on one pinned local model (`Qwen4-35B-A3B-Abliterated-HQ3_K_XL`, 262k context on RTX 5080 `sprinter`).
+Head-to-head evaluation of **beeKeeper (`keeper.Harness`)** against four leading open-source agent harnesses — **mini-swe-agent (`2.4.6`)**, **Pi (`1.9.0`)**, **DSH (`0.2.2-rc.5`)**, and **Hermes (`v1.0.0`)** (plus the archived Python `beekeeper.py` reference) — across **both** a **100-question gold-standard `SWE-rebench` real-world GitHub PR benchmark** (700 validated Docker runs) and **23 custom coding tasks** on local `Qwen4-35B-A3B`.
 
-## Methodology
+---
+
+## 0. Gold-Standard 100-Question `SWE-rebench` Benchmark (700 Verified Docker Runs)
+
+### Setup
+- **Dataset:** 100 verified real-world GitHub PRs from `nebius/SWE-rebench-leaderboard` (`base=RED -> gold=GREEN` gold-validated, Docker-isolated, `--network none`, pristine test restoration before independent hidden grading, 300s cap per task).
+- **Primary 6-Arm Arena (`poe`):** 2× Tesla P40 (48 GB VRAM, 100% GPU layers), `Qwen4-35B-A3B-Unbound-HQ4_K_XL` + `q8_0` KV + MTP, 2 concurrent slots — **600 runs**.
+- **Secondary Hardware Comparison (`epona`):** Tesla P100 (16 GB VRAM, `--n-cpu-moe 12`), `Qwen4-35B-A3B-Unbound-HQ3_K_XL` + `q4_0` KV, 1 slot — **100 runs**.
+- **Wire-level pinning:** Every harness routed through an OpenAI pinning proxy enforcing `model=bees`, `max_tokens=4096`, `stream_options.include_usage=true`, recording per-turn tokens, KV cache hits, walltime, tool calls, and malformed tool JSON.
+
+### Final S–F Tier Leaderboard (`n = 100` Identical PRs per Arm)
+*Tier scale (100-PR `SWE-rebench`): **S** `≥65%` (standalone #1) · **A** `58–64.9%` · **B** `50–57.9%` · **C** `40–49.9%` · **D** `30–39.9%` · **F** `<30%`*
+
+| Tier | Harness | Frame / Quant | Solved | Rate | Wilson 95% CI | Vis Pass (Overfit) | Avg Wall | Pass Wall | Turns | KV Hit | Timeouts | Bad JSON | Gen Tok |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **S** | **beeKeeper `v8`** (`917233f`) | `poe` · `HQ4_K_XL` | **66/100** | **66.0%** | 56.3–74.5% | **75** (9) | **258.9s** | 240.0s | 22.5 | 94.4% | **6** | 13 | 318.8k |
+| **A** | **mini-swe-agent `2.4.6`** | `poe` · `HQ4_K_XL` | **63/100** | **63.0%** | 53.2–71.8% | 67 (4) | 267.2s | 245.1s | 25.4 | 95.4% | 56 | **0** | 377.7k |
+| **A** | **Pi `1.9.0`** | `poe` · `HQ4_K_XL` | **59/100** | **59.0%** | 49.2–68.1% | 62 (3) | 261.0s | **227.6s** | 13.9 | 92.4% | 62 | 17 | 350.4k |
+| **A** | **beeKeeper `v6`** (`8adc40c`) | `poe` · `HQ4_K_XL` | **58/100** | **58.0%** | 48.2–67.2% | 62 (4) | 273.6s | 260.2s | 24.5 | 94.7% | 10 | 31 | 313.0k |
+| **B** | **beeKeeper `v6`** (`8adc40c`) | `epona` · `HQ3_K_XL` | **50/100** | **50.0%** | 40.4–59.6% | 58 (8) | 283.0s | 266.7s | 21.5 | 93.6% | 6 | 28 | 245.8k |
+| **D** | **DSH `0.2.2-rc.5`** | `poe` · `HQ4_K_XL` | **34/100** | **34.0%** | 25.5–43.7% | 38 (4) | 306.3s | 294.8s | 29.6 | **96.5%** | 91 | 43 | 388.3k |
+| **F** | **Hermes `v1.0.0`** | `poe` · `HQ4_K_XL` | **29/100** | **29.0%** | 21.0–38.5% | 29 (0) | 304.7s | 286.8s | 9.6 | 85.6% | 93 | 6 | 354.1k |
+
+### Exact Two-Sided Paired McNemar Tests (`n = 100`)
+
+| Matchup | Both Pass | A Only | B Only | Net Delta | Exact McNemar `p` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **beeKeeper `v8`** vs `mini-swe-agent` | 57 | 9 | 6 | **+3 pp** | `0.607` |
+| **beeKeeper `v8`** vs `Pi` | 55 | 11 | 4 | **+7 pp** | `0.118` |
+| **beeKeeper `v8`** vs `beeKeeper v6` | 54 | 12 | 4 | **+8 pp** | `0.0768` |
+| **beeKeeper `v8`** vs `beeKeeper v6@epona` | 49 | 17 | 1 | **+16 pp** | **`0.000145`** |
+| **beeKeeper `v8`** vs `DSH` | 33 | 33 | 1 | **+32 pp** | **`4.07×10⁻⁹`** |
+| **beeKeeper `v8`** vs `Hermes` | 29 | 37 | 0 | **+37 pp** | **`1.46×10⁻¹¹` (shutout)** |
+
+### Key `SWE-rebench` Findings
+- **Outright #1, fastest avg wall, 10× fewer hard timeouts:** `beeKeeper v8` (`917233f`) solved **66/100** (**88.0%** of the `75/100` 6-arm oracle union), logged **2 unique solves** no other harness solved (`meltano__meltano-9950`, `psd-tools__psd-tools-593`), ran fastest on average (`258.9s`), generated **16% fewer tokens** than `mini-swe-agent` (`318.8k` vs `377.7k`), and hit only **6 hard timeouts** vs `mini-swe-agent` (`56`), `Pi` (`62`), `DSH` (`91`), and `Hermes` (`93`).
+- **What drove `v6 → v8` (+8.0 pp, 12 gains vs 4 regressions):** Raising `read_file`'s symbol-map trigger (`>600` lines / 28 KB, 400-line default, 800-line max), fixing `grep` path-glob matching, upgrading `repoMap` to a 2-level directory summary on `>80`-file repos, and adding four mechanical circuit breakers in `keeper/harness.go` (pure-read paralysis breaker, post-failure debug-spin breaker, `ctx.Deadline()`-aware budget warning, and eager single-check boundary verification gate). This cut `bad_json` **58%** (`31 → 13`) and sped up solved PRs by **20.2s/task** (`260.2s → 240.0s`).
+- **Hardware / quant comparison (`epona` P100 `HQ3_K_XL` vs `poe` 2× P40 `HQ4_K_XL` on `v6`):** `+8.0 pp` solve rate on `poe` (`58%` vs `50%`, `13–5`, `p = 0.096`) and **`1.181×` per-turn walltime ratio** (`13.17` vs `11.16 s/turn`; **`1.247×` mean / `1.163×` median** on uncapped `<295s` paired solves) due to `epona`'s 12 CPU-offloaded MoE layers.
+
+---
+
+## 1. Custom Suites on `sprinter` (RTX 5080, `Qwen4-35B-A3B-Abliterated-HQ3_K_XL`)
+
+> **Update (`v8`, `917233f`):** On the combined 18-task `hard-8 + holdout-10` suite on `sprinter`, **`beeKeeper v8`** scored **16 / 18 (88.9%)** — **7/8** on `hard` and **9/10** on `holdout` — **15 / 17 (88.2%, standalone S+ tier)** apples-to-apples, with **0 timeouts, 0 errors, 0 bad JSON**, becoming the **first and only harness** to solve `n7_py_semver_resolver` (previously 0/7 across all harnesses).
+
+### Methodology
 
 - **Wire-level pinning:** Every harness routed through an OpenAI pinning proxy enforcing `model=qwen4`, `max_tokens=4096`, `stream_options.include_usage=true`, and logging per-turn `prompt_tokens`, `cached_tokens`, `completion_tokens`, `wall_ms`, tool calls, and malformed tool JSON.
 - **23 valid tasks across 3 suites:**
