@@ -274,7 +274,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		rep, err := eng.Chat(ctx, engine.Request{
 			Messages: msgs,
 			Tools:    offeredTools,
-			Slot:     0,
+			Slot:     -1,
 		}, func(delta string) {
 			streamed.WriteString(delta)
 			h.Emit(Event{Kind: "delta", Text: delta})
@@ -705,7 +705,7 @@ func (h *Harness) RunReadOnlyWorker(ctx context.Context, eng engine.Engine, syst
 		rep, err := eng.Chat(ctx, engine.Request{
 			Messages: msgs,
 			Tools:    h.cfg.ReadOnlyTools,
-			Slot:     0,
+			Slot:     -1,
 		}, nil)
 		if err != nil {
 			return "", err
