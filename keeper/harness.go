@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CharlesMod/beekeeper/engine"
@@ -120,6 +121,10 @@ type Harness struct {
 
 	mu       sync.Mutex
 	lastNums TurnNumbers
+
+	nudgeMu sync.Mutex
+	nudges  []string
+	nudgeCh chan struct{}
 }
 
 // NewHarness initializes a Harness with an immutable Band-1 prefix.
@@ -134,7 +139,76 @@ func NewHarness(cfg HarnessConfig) *Harness {
 	if label == "" {
 		label = "beeKeeper"
 	}
-	return &Harness{cfg: cfg, label: label}
+	return &Harness{
+		cfg:     cfg,
+		label:   label,
+		nudgeCh: make(chan struct{}, 1),
+	}
+}
+
+// Nudge queues a live user steering message into an active (or upcoming) turn.
+// If the model is currently thinking or streaming a step, that step is
+// interrupted cleanly and re-prompted with the nudge without cancelling the turn.
+// If a tool is executing, the nudge is injected right after the tool results.
+func (h *Harness) Nudge(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	h.nudgeMu.Lock()
+	h.nudges = append(h.nudges, text)
+	h.nudgeMu.Unlock()
+	if h.nudgeCh != nil {
+		select {
+		case h.nudgeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// PendingNudges reports how many live user nudges are currently queued.
+func (h *Harness) PendingNudges() int {
+	h.nudgeMu.Lock()
+	defer h.nudgeMu.Unlock()
+	return len(h.nudges)
+}
+
+func (h *Harness) drainNudges() []string {
+	h.nudgeMu.Lock()
+	if len(h.nudges) == 0 {
+		h.nudgeMu.Unlock()
+		return nil
+	}
+	out := append([]string(nil), h.nudges...)
+	h.nudges = nil
+	h.nudgeMu.Unlock()
+	if h.nudgeCh != nil {
+		select {
+		case <-h.nudgeCh:
+		default:
+		}
+	}
+	return out
+}
+
+func (h *Harness) injectNudges(nudges []string) error {
+	if len(nudges) == 0 {
+		return nil
+	}
+	joined := strings.Join(nudges, "\n")
+	expanded := joined
+	if h.cfg.PreprocessPrompt != nil {
+		expanded = h.cfg.PreprocessPrompt(joined)
+	}
+	h.Emit(Event{Kind: "nudge", Text: joined})
+	if st := h.Store(); st != nil {
+		_, err := st.Append(TreeNode{
+			Role:    "user",
+			Content: expanded,
+		})
+		return err
+	}
+	return nil
 }
 
 // Band1 returns the immutable Band-1 system prompt.
@@ -268,10 +342,17 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	}
 	hasComputeBudget := h.cfg.MaxGenTokens > 0 || h.cfg.MaxUncachedPromptTokens > 0
 	var lastText string
+	maxSteps := h.cfg.MaxSteps
 
-	for step := 0; step < h.cfg.MaxSteps; step++ {
+	for step := 0; step < maxSteps; step++ {
 		if ctx.Err() != nil {
 			return lastText, ctx.Err()
+		}
+		if pending := h.drainNudges(); len(pending) > 0 {
+			if err := h.injectNudges(pending); err != nil {
+				return lastText, err
+			}
+			maxSteps++
 		}
 		if h.cfg.MaxGenTokens > 0 && totalGenTokens >= h.cfg.MaxGenTokens {
 			if dirtySinceCheck && budgetGraceSteps < 2 {
@@ -299,8 +380,24 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		// Keep the Band-1 tool schema 100% byte-identical across every step so we
 		// NEVER invalidate the KV prefix cache (v10: loop guards refuse inside
 		// tool execution rather than mutating Tools).
+		// Wrap eng.Chat in a per-step context so a live user nudge mid-thought
+		// or mid-stream interrupts ONLY this step and immediately steers the next.
+		stepCtx, cancelStep := context.WithCancel(ctx)
+		stepDone := make(chan struct{})
+		var stepNudged atomic.Bool
+		if h.nudgeCh != nil {
+			go func() {
+				select {
+				case <-h.nudgeCh:
+					stepNudged.Store(true)
+					cancelStep()
+				case <-stepDone:
+				case <-ctx.Done():
+				}
+			}()
+		}
 		var streamed strings.Builder
-		rep, err := eng.Chat(ctx, engine.Request{
+		rep, err := eng.Chat(stepCtx, engine.Request{
 			Messages: msgs,
 			Tools:    h.cfg.Tools,
 			Slot:     -1,
@@ -308,6 +405,29 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			streamed.WriteString(delta)
 			h.Emit(Event{Kind: "delta", Text: delta})
 		})
+		close(stepDone)
+		cancelStep()
+
+		// Live mid-thought / mid-stream nudge: preserve any partial visible reply,
+		// append the user's steering message cleanly, and pivot immediately!
+		if stepNudged.Load() && ctx.Err() == nil {
+			if partial := strings.TrimSpace(streamed.String()); partial != "" {
+				if st := h.Store(); st != nil {
+					_, _ = st.Append(TreeNode{
+						Role:    "assistant",
+						Content: partial + "\n[interrupted by user]",
+						Model:   model,
+					})
+				}
+			}
+			if pending := h.drainNudges(); len(pending) > 0 {
+				if aerr := h.injectNudges(pending); aerr != nil {
+					return lastText, aerr
+				}
+				maxSteps++
+			}
+			continue
+		}
 		if err != nil {
 			// Recover from llama.cpp/OpenAI HTTP 500 caused by a tool call truncated
 			// at max_tokens (malformed JSON arguments) instead of aborting the turn.
@@ -516,6 +636,14 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					}
 					continue
 				}
+			}
+
+			if pending := h.drainNudges(); len(pending) > 0 {
+				if err := h.injectNudges(pending); err != nil {
+					return lastText, err
+				}
+				maxSteps++
+				continue
 			}
 
 			if !hadGreenCheck && h.cfg.ClaimsCheck != nil && h.cfg.ClaimsCheck(text) {
@@ -772,8 +900,14 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				return lastText + "\n" + warn, nil
 			}
 		}
+		if pending := h.drainNudges(); len(pending) > 0 {
+			if err := h.injectNudges(pending); err != nil {
+				return lastText, err
+			}
+			maxSteps++
+		}
 	}
-	warn := fmt.Sprintf("[%s: reached max %d tool steps for this turn]", h.label, h.cfg.MaxSteps)
+	warn := fmt.Sprintf("[%s: reached max %d tool steps for this turn]", h.label, maxSteps)
 	h.Emit(Event{Kind: "warning", Text: warn})
 	return lastText + "\n" + warn, nil
 }
