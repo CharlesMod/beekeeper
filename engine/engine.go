@@ -96,6 +96,10 @@ type Request struct {
 	// incognito, one-shot vision, or compaction calls so they never pollute
 	// or evict a resident conversation's KV cache.
 	NoCache bool
+	// ContextKey names a logical working context (e.g. a bee's executive thread
+	// or a Calyx focus trace) for sticky KV-cache affinity and RAM KV parking
+	// (sent as X-Context-Key and X-Hive-Session).
+	ContextKey string
 	// Think turns the mind's reasoning on or off for this call alone: "off"
 	// for a voice turn, so her first words come first (the chat template's
 	// enable_thinking, which the engine passes through to the model server);
@@ -117,7 +121,9 @@ type Numbers struct {
 	Completion int           // tokens made
 	Took       time.Duration // wall time of the call
 	First      time.Duration // from the call to its first word (0: no word came)
-	Reading    time.Duration // the model server's time reading the uncached prompt (0: not said)
+	Reading      time.Duration // the model server's time reading the uncached prompt (0: not said)
+	ContextState string        // optional X-Easy-Context-State ("vram_hit", "ram_restored", "park_swapped", "cold")
+	Frame        string        // optional X-Hive-Frame that served this call
 }
 
 func (n Numbers) String() string {

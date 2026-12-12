@@ -401,6 +401,10 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if q.Sampler != "" {
 		r.Header.Set("X-Easy-Sampler", q.Sampler)
 	}
+	if q.ContextKey != "" {
+		r.Header.Set("X-Context-Key", q.ContextKey)
+		r.Header.Set("X-Hive-Session", q.ContextKey)
+	}
 	start := time.Now()
 	var resp *http.Response
 	for attempt := 0; attempt < 3; attempt++ {
@@ -411,6 +415,10 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 			}
 			if q.Sampler != "" {
 				r.Header.Set("X-Easy-Sampler", q.Sampler)
+			}
+			if q.ContextKey != "" {
+				r.Header.Set("X-Context-Key", q.ContextKey)
+				r.Header.Set("X-Hive-Session", q.ContextKey)
 			}
 		}
 		resp, err = e.Client.Do(r)
@@ -483,7 +491,11 @@ func isTransientTransportErr(err error) bool {
 // error, so a caller (or the fabric's door, carrying it to another machine)
 // has the value and the words received, and decides.
 func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onTool func(int, string, string)) (Reply, error) {
-	rep := Reply{Numbers: Numbers{Cached: -1}}
+	rep := Reply{Numbers: Numbers{
+		Cached:       -1,
+		ContextState: strings.TrimSpace(resp.Header.Get("X-Easy-Context-State")),
+		Frame:        strings.TrimSpace(resp.Header.Get("X-Hive-Frame")),
+	}}
 	done := false
 	calls := map[int]*ToolCall{}
 	var content, reasoning strings.Builder

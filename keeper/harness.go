@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CharlesMod/beekeeper/engine"
+	"github.com/CharlesMod/bees/anatomy/calyx"
 )
 
 // CheckReceipt records a ground-truth verification run (exit code from code,
@@ -107,6 +108,12 @@ type HarnessConfig struct {
 	FindSiblingTests func(editedFiles []string) []string
 	// DisableVerifyNudge disables the post-edit verification continuation nudge.
 	DisableVerifyNudge bool
+	// ContextKey optionally tags all LLM calls from this Harness with a stable
+	// KV-cache affinity and parking key (X-Context-Key / X-Hive-Session).
+	ContextKey string
+	// Calyx optionally attaches the bee's parallel focus traces so active/unseen
+	// MBON bubbles are automatically surfaced in Band 3 without altering Band 1.
+	Calyx *calyx.Calyx
 }
 
 // Harness is beeKeeper's unified 3-band KV-cache-preserving interactive agent
@@ -294,6 +301,16 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	if h.cfg.PreprocessPrompt != nil {
 		expanded = h.cfg.PreprocessPrompt(userPrompt)
 	}
+	if h.cfg.Calyx != nil {
+		if digest := h.cfg.Calyx.DigestForExecutive(2800); digest != "" {
+			expanded = digest + "\n\n" + expanded
+			for _, f := range h.cfg.Calyx.List(false) {
+				if (f.State == calyx.StateDone || f.State == calyx.StateFailed) && f.Bubble.Unseen {
+					_ = h.cfg.Calyx.MarkAbsorbed(f.ID)
+				}
+			}
+		}
+	}
 	if _, err := h.cfg.Store.Append(TreeNode{Role: "user", Content: expanded}); err != nil {
 		return "", err
 	}
@@ -398,9 +415,10 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 		var streamed strings.Builder
 		rep, err := eng.Chat(stepCtx, engine.Request{
-			Messages: msgs,
-			Tools:    h.cfg.Tools,
-			Slot:     -1,
+			Messages:   msgs,
+			Tools:      h.cfg.Tools,
+			Slot:       -1,
+			ContextKey: h.cfg.ContextKey,
 		}, func(delta string) {
 			streamed.WriteString(delta)
 			h.Emit(Event{Kind: "delta", Text: delta})
