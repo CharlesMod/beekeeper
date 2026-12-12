@@ -114,6 +114,10 @@ type HarnessConfig struct {
 	// Calyx optionally attaches the bee's parallel focus traces so active/unseen
 	// MBON bubbles are automatically surfaced in Band 3 without altering Band 1.
 	Calyx *calyx.Calyx
+	// GoalAnchor optionally returns an excerpt of the workspace's active long-term
+	// goal/state document (e.g. STATE.md, PLAN.md, GOAL.md) used to re-anchor the
+	// model automatically if it falls into a local repetition loop.
+	GoalAnchor func() string
 }
 
 // Harness is beeKeeper's unified 3-band KV-cache-preserving interactive agent
@@ -321,6 +325,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	lastCallSig := ""
 	consecutiveSameCall := 0
 	consecutiveLoopDenials := 0
+	loopReanchors := 0
+	healthyPathLen := len(h.cfg.Store.Path())
+	openingGoal := extractLongTermGoal(h.cfg.Store.Path(), userPrompt)
 	readSpans := map[string][][2]int{} // file path -> line spans already read since last edit
 	editedFiles := map[string]bool{}   // files modified via edit_file/write_file this turn
 	checkedCmds := make([]string, 0, 8)
@@ -679,6 +686,10 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			return lastText, nil
 		}
 
+		if consecutiveLoopDenials == 0 {
+			healthyPathLen = len(h.cfg.Store.Path())
+		}
+		reanchoredThisStep := false
 		for tcIdx, tc := range rep.ToolCalls {
 			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
 			h.Emit(Event{Kind: "tool_call", Tool: tc.Function.Name, Args: clipString(tc.Function.Arguments, 240)})
@@ -937,8 +948,35 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			}); err != nil {
 				return lastText, err
 			}
+			if consecutiveLoopDenials >= 3 && loopReanchors < 2 {
+				loopReanchors++
+				// Rewind the toxic cloned repetition turns right back to the last
+				// healthy node so the clean pre-loop KV prefix is restored and the
+				// repetition gravity well disappears, then re-anchor on the
+				// overarching long-term goal + Calyx long-term bubbles + STATE/PLAN doc.
+				curLen := len(h.cfg.Store.Path())
+				if curLen > healthyPathLen && healthyPathLen > 0 {
+					_, _, _ = h.cfg.Store.Rewind(curLen - healthyPathLen)
+				}
+				anchorMsg := h.buildLongTermReanchorPrompt(openingGoal, tc.Function.Name, tc.Function.Arguments, consecutiveSameCall)
+				if _, aerr := h.cfg.Store.Append(TreeNode{
+					Role:    "user",
+					Content: anchorMsg,
+				}); aerr != nil {
+					return lastText, aerr
+				}
+				h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("re-anchored on long-term goal after local %s loop (rewound toxic repeats)", tc.Function.Name)})
+				consecutiveLoopDenials = 0
+				consecutiveSameCall = 0
+				lastCallSig = ""
+				seenIdentical = map[string]int{}
+				recentSigs = recentSigs[:0]
+				reanchoredThisStep = true
+				maxSteps++
+				break
+			}
 			if consecutiveLoopDenials >= 4 {
-				warn := fmt.Sprintf("[%s: paused — model repeated the exact same %s call %dx in a row; steer or continue when ready]", h.label, tc.Function.Name, consecutiveSameCall)
+				warn := fmt.Sprintf("[%s: paused — model remained stuck repeating %s after %d long-term goal re-anchors; steer when ready]", h.label, tc.Function.Name, loopReanchors)
 				h.Emit(Event{Kind: "warning", Text: warn})
 				return strings.TrimSpace(lastText + "\n\n" + warn), nil
 			}
@@ -947,6 +985,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				h.Emit(Event{Kind: "warning", Text: warn})
 				return lastText + "\n" + warn, nil
 			}
+		}
+		if reanchoredThisStep {
+			continue
 		}
 		if pending := h.drainNudges(); len(pending) > 0 {
 			if err := h.injectNudges(pending); err != nil {
@@ -958,6 +999,39 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	warn := fmt.Sprintf("[%s: reached max %d tool steps for this turn]", h.label, maxSteps)
 	h.Emit(Event{Kind: "warning", Text: warn})
 	return lastText + "\n" + warn, nil
+}
+
+func extractLongTermGoal(path []TreeNode, fallbackPrompt string) string {
+	for _, n := range path {
+		if n.Role == "user" && strings.TrimSpace(n.Content) != "" && !strings.HasPrefix(strings.TrimSpace(n.Content), "[") {
+			return clipString(strings.TrimSpace(n.Content), 1200)
+		}
+		if n.Role == "compact" && strings.TrimSpace(n.Content) != "" {
+			return clipString(strings.TrimSpace(n.Content), 1200)
+		}
+	}
+	return clipString(strings.TrimSpace(fallbackPrompt), 1200)
+}
+
+func (h *Harness) buildLongTermReanchorPrompt(openingGoal, loopedTool, loopedArgs string, repeats int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%s: Long-Term Goal Re-Anchor — broke local repetition loop (%s repeated %dx; redundant repeat turns rewound to restore clean context)]\n", h.label, loopedTool, repeats)
+	b.WriteString("Step back from the immediate local rut and reconnect with the overarching long-term objective:\n")
+	if strings.TrimSpace(openingGoal) != "" {
+		fmt.Fprintf(&b, "\n### Overarching Goal\n%s\n", strings.TrimSpace(openingGoal))
+	}
+	if h.cfg.Calyx != nil {
+		if digest := strings.TrimSpace(h.cfg.Calyx.DigestForExecutive(1800)); digest != "" {
+			fmt.Fprintf(&b, "\n### Verified Long-Term Findings (Calyx)\n%s\n", digest)
+		}
+	}
+	if h.cfg.GoalAnchor != nil {
+		if doc := strings.TrimSpace(h.cfg.GoalAnchor()); doc != "" {
+			fmt.Fprintf(&b, "\n### Active Workspace Goal Document\n%s\n", clipString(doc, 2200))
+		}
+	}
+	fmt.Fprintf(&b, "\nDo NOT repeat %s(%s). Choose a genuinely different next step that advances the overarching goal above, or report cleanly if blocked on external user action.", loopedTool, firstLineClip(loopedArgs, 100))
+	return strings.TrimSpace(b.String())
 }
 
 // RunReadOnlyWorker executes a bounded read-only sub-agent turn loop on eng

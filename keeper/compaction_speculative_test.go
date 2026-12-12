@@ -137,15 +137,23 @@ func TestFleetCompactorAnticipatedDraftAndDeltaMerge(t *testing.T) {
 }
 
 type repeatingMutatingShellEng struct {
-	calls int
+	calls        int
+	sawReanchor  bool
+	pivotOnReset bool
 }
 
 func (e *repeatingMutatingShellEng) Share() engine.Share { return engine.Share{Context: 65536} }
 func (e *repeatingMutatingShellEng) Attach(context.Context, engine.Profile) (engine.Share, error) {
 	return e.Share(), nil
 }
-func (e *repeatingMutatingShellEng) Chat(_ context.Context, _ engine.Request, _ func(string)) (engine.Reply, error) {
+func (e *repeatingMutatingShellEng) Chat(_ context.Context, q engine.Request, _ func(string)) (engine.Reply, error) {
 	e.calls++
+	if len(q.Messages) > 0 && strings.Contains(q.Messages[len(q.Messages)-1].Content, "Long-Term Goal Re-Anchor") {
+		e.sawReanchor = true
+		if e.pivotOnReset {
+			return engine.Reply{Content: "Re-anchored on STATE.md goal and moved forward cleanly."}, nil
+		}
+	}
 	var tc engine.ToolCall
 	tc.ID = "tc-rep"
 	tc.Type = "function"
@@ -157,18 +165,21 @@ func (e *repeatingMutatingShellEng) Chat(_ context.Context, _ engine.Request, _ 
 	}, nil
 }
 
-func TestLoopGuardStopsRepeatingMutatingShellCalls(t *testing.T) {
+func TestLoopGuardReanchorsToLongTermGoalAndBreaksLoop(t *testing.T) {
 	st, err := OpenSessionStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := &repeatingMutatingShellEng{}
+	eng := &repeatingMutatingShellEng{pivotOnReset: true}
 	execCount := 0
 	h := NewHarness(HarnessConfig{
 		Store:    st,
 		Band1:    "sys",
 		Tools:    []engine.Tool{mkTool("run_shell")},
 		MaxSteps: 32,
+		GoalAnchor: func() string {
+			return "STATE.md: Ship playable 60fps build on handheld."
+		},
 		Engine: func() (engine.Engine, string, int) {
 			return eng, "primary", 65536
 		},
@@ -177,17 +188,17 @@ func TestLoopGuardStopsRepeatingMutatingShellCalls(t *testing.T) {
 			return ToolResult{Output: "exit 0\n"}
 		},
 	})
-	ans, err := h.Turn(context.Background(), "set up script")
+	ans, err := h.Turn(context.Background(), "Optimize rendering pipeline for handheld")
 	if err != nil {
 		t.Fatalf("Turn err: %v", err)
 	}
 	if execCount != 1 {
-		t.Fatalf("expected identical mutating run_shell to execute only once before loop guard refused repeats, executed %d times", execCount)
+		t.Fatalf("expected identical mutating run_shell to execute only once, executed %d times", execCount)
 	}
-	if !strings.Contains(ans, "repeated the exact same run_shell call") {
-		t.Fatalf("expected clean pause warning when model refuses to break loop, got: %q", ans)
+	if !eng.sawReanchor {
+		t.Fatal("expected harness to inject Long-Term Goal Re-Anchor message")
 	}
-	if eng.calls > 6 {
-		t.Fatalf("expected fast loop break (<=6 calls), took %d calls", eng.calls)
+	if !strings.Contains(ans, "Re-anchored on STATE.md goal") {
+		t.Fatalf("expected autonomous continuation after re-anchor, got: %q", ans)
 	}
 }
