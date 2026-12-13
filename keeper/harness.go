@@ -51,6 +51,8 @@ type TurnNumbers struct {
 	CachedTokens  int           `json:"cached_tokens"`
 	GenTokens     int           `json:"gen_tokens"`
 	ContextLength int           `json:"context_length"`
+	ContextState  string        `json:"context_state,omitempty"`
+	Frame         string        `json:"frame,omitempty"`
 	Took          time.Duration `json:"took"`
 }
 
@@ -232,6 +234,21 @@ func (h *Harness) SetStore(s *SessionStore) {
 	h.mu.Unlock()
 }
 
+// SetContextKey updates the KV-cache affinity and parking key used on LLM calls
+// (must be updated when resuming or switching sessions).
+func (h *Harness) SetContextKey(key string) {
+	h.mu.Lock()
+	h.cfg.ContextKey = strings.TrimSpace(key)
+	h.mu.Unlock()
+}
+
+// SetCalyx swaps the active Calyx parallel focus trace store.
+func (h *Harness) SetCalyx(cx *calyx.Calyx) {
+	h.mu.Lock()
+	h.cfg.Calyx = cx
+	h.mu.Unlock()
+}
+
 // Store returns the active SessionStore.
 func (h *Harness) Store() *SessionStore {
 	h.mu.Lock()
@@ -273,7 +290,10 @@ func (h *Harness) CompactWithContext(ctx context.Context) string {
 	}
 	if h.cfg.Compactor != nil {
 		nodes := h.cfg.Store.Path()
-		if summary, via, err := h.cfg.Compactor.CompactNodesWithDraft(ctx, nodes); err == nil && summary != "" {
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		summary, via, err := h.cfg.Compactor.CompactNodesWithDraft(cctx, nodes)
+		cancel()
+		if err == nil && summary != "" {
 			saved := h.cfg.Store.CompactWithSummary(summary)
 			if via != "" {
 				h.Emit(Event{Kind: "fact", Text: "compacted via " + via + ": " + firstLineClip(saved, 80)})
@@ -305,12 +325,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	if h.cfg.PreprocessPrompt != nil {
 		expanded = h.cfg.PreprocessPrompt(userPrompt)
 	}
+	var absorbedCalyxIDs []string
 	if h.cfg.Calyx != nil {
 		if digest := h.cfg.Calyx.DigestForExecutive(2800); digest != "" {
 			expanded = digest + "\n\n" + expanded
 			for _, f := range h.cfg.Calyx.List(false) {
 				if (f.State == calyx.StateDone || f.State == calyx.StateFailed) && f.Bubble.Unseen {
-					_ = h.cfg.Calyx.MarkAbsorbed(f.ID)
+					absorbedCalyxIDs = append(absorbedCalyxIDs, f.ID)
 				}
 			}
 		}
@@ -326,7 +347,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	consecutiveSameCall := 0
 	consecutiveLoopDenials := 0
 	loopReanchors := 0
-	healthyPathLen := len(h.cfg.Store.Path())
+	_, healthyHeadID := h.cfg.Store.Branch()
 	openingGoal := extractLongTermGoal(h.cfg.Store.Path(), userPrompt)
 	readSpans := map[string][][2]int{} // file path -> line spans already read since last edit
 	editedFiles := map[string]bool{}   // files modified via edit_file/write_file this turn
@@ -462,7 +483,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		if err != nil {
 			// Recover from llama.cpp/OpenAI HTTP 500 caused by a tool call truncated
 			// at max_tokens (malformed JSON arguments) instead of aborting the turn.
-			if toolJSONRetries < 2 && isTruncatedToolCallErr(err) && step+2 < h.cfg.MaxSteps {
+			if toolJSONRetries < 2 && isTruncatedToolCallErr(err) && step+2 < maxSteps {
 				toolJSONRetries++
 				h.Emit(Event{Kind: "warning", Text: "recovered from truncated tool-call JSON; retrying with smaller step"})
 				if _, aerr := h.Store().Append(TreeNode{
@@ -475,13 +496,33 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			}
 			return lastText, err
 		}
+		// Some Engine implementations (e.g. engine.Easy) convert context
+		// cancellation into Reply{Finish: "stopped"}, nil. Propagate parent ctx
+		// cancellation explicitly so callers like FocusManager never mistake a
+		// cancelled turn for a successful completion.
+		if ctx.Err() != nil && (rep.Finish == "stopped" || (strings.TrimSpace(rep.Content) == "" && len(rep.ToolCalls) == 0)) {
+			return lastText, ctx.Err()
+		}
+		if len(absorbedCalyxIDs) > 0 && h.cfg.Calyx != nil {
+			for _, cid := range absorbedCalyxIDs {
+				_ = h.cfg.Calyx.MarkAbsorbed(cid)
+			}
+			absorbedCalyxIDs = nil
+		}
 
+		// Re-query ctxLen after eng.Chat so failover or first-turn X-Hive-Context-Length
+		// headers take effect immediately on this step's compaction checks.
+		if _, _, latestCtx := h.cfg.Engine(); latestCtx > 0 {
+			ctxLen = latestCtx
+		}
 		nums := TurnNumbers{
 			Model:         model,
 			PromptTokens:  rep.Numbers.Prompt,
 			CachedTokens:  rep.Numbers.Cached,
 			GenTokens:     rep.Numbers.Completion,
 			ContextLength: ctxLen,
+			ContextState:  rep.Numbers.ContextState,
+			Frame:         rep.Numbers.Frame,
 			Took:          rep.Numbers.Took,
 		}
 		if rep.Numbers.Completion > 0 {
@@ -541,7 +582,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		// assistant tool_call poisons every subsequent turn with HTTP 500 in
 		// llama.cpp's chat template parser.
 		if badTools := invalidToolCallNames(rep.ToolCalls); len(badTools) > 0 {
-			if toolJSONRetries < 3 && step+2 < h.cfg.MaxSteps {
+			if toolJSONRetries < 3 && step+2 < maxSteps {
 				toolJSONRetries++
 				reason := rep.Finish
 				if reason == "" {
@@ -566,6 +607,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			return lastText, fmt.Errorf("truncated/invalid tool-call JSON (%s) persisted after %d retries", strings.Join(badTools, ", "), toolJSONRetries)
 		}
 
+		if consecutiveLoopDenials == 0 {
+			_, healthyHeadID = h.cfg.Store.Branch()
+		}
 		if _, err := h.cfg.Store.Append(TreeNode{
 			Role:      "assistant",
 			Content:   text,
@@ -579,7 +623,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			// Guard 1: Premature zero-tool narration / mid-sentence cutoff (v11: generalized
 			// beyond step 0 whenever no edits have been applied yet, catching truncated
 			// mid-thought stops such as special-token cutoffs on tool-parser source files).
-			if emptyStartNudges < 2 && len(h.cfg.Tools) > 0 && step+2 < h.cfg.MaxSteps &&
+			if emptyStartNudges < 2 && len(h.cfg.Tools) > 0 && step+2 < maxSteps &&
 				((step == 0 && looksLikeUnactedPlan(text)) ||
 					(editsMade == 0 && hasEditTool && looksLikeTruncatedOrUnactedStop(text))) {
 				emptyStartNudges++
@@ -600,7 +644,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			// Guard 2: Post-edit verification guard — if files were modified since the
 			// last passing verification check (or the latest check failed), nudge to
 			// actually run verification before concluding.
-			if !h.cfg.DisableVerifyNudge && verifyNudges < 2 && step+2 < h.cfg.MaxSteps {
+			if !h.cfg.DisableVerifyNudge && verifyNudges < 2 && step+2 < maxSteps {
 				if dirtySinceCheck {
 					verifyNudges++
 					h.Emit(Event{Kind: "fact", Text: "requesting post-edit verification receipt"})
@@ -653,15 +697,15 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					}
 				}
 				if editsMade > 0 && (checksRun == 1 || narrowFile != "" || len(missingSiblings) > 0) && !dirtySinceCheck && !lastCheckFailed &&
-					verifyNudges == 0 && edgeVerifyNudges == 0 && hasShellTool && remOK && step+3 < h.cfg.MaxSteps {
+					verifyNudges == 0 && edgeVerifyNudges == 0 && hasShellTool && remOK && step+3 < maxSteps {
 					edgeVerifyNudges++
 					h.Emit(Event{Kind: "fact", Text: "requesting enclosing-module / sibling-test / boundary check before exit"})
 					nudge := fmt.Sprintf("[%s: before finishing, run ONE concise run_shell check (e.g. a short inline test script, not a giant file) testing tricky boundary/edge cases from every requirement in the prompt (negative/backwards inputs, empty/zero values, exact boundaries, invalid inputs). Only edit code if a case fails.]", h.label)
 					if len(missingSiblings) > 0 {
 						sibList := strings.Join(missingSiblings, " ")
-						nudge = fmt.Sprintf("[%s: you edited source modules with unverified sibling test files (%s). Run `pytest-verify %s` (or pytest) before finishing to verify there are no regressions or missed requirements. Only edit code if a test fails.]", h.label, sibList, sibList)
+						nudge = fmt.Sprintf("[%s: you edited source modules with unverified sibling test files (%s). Run the relevant test suite for %s before finishing to verify there are no regressions or missed requirements. Only edit code if a test fails.]", h.label, sibList, sibList)
 					} else if narrowFile != "" {
-						nudge = fmt.Sprintf("[%s: you only verified a single narrow test node. Before finishing, run the enclosing test module (%s) via pytest-verify (or pytest) AND check tricky boundary/edge cases for regressions. Only edit code if a test fails.]", h.label, narrowFile)
+						nudge = fmt.Sprintf("[%s: you only verified a single narrow test node. Before finishing, run the enclosing test module (%s) AND check tricky boundary/edge cases for regressions. Only edit code if a test fails.]", h.label, narrowFile)
 					}
 					if _, err := h.cfg.Store.Append(TreeNode{
 						Role:    "user",
@@ -689,9 +733,6 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			return lastText, nil
 		}
 
-		if consecutiveLoopDenials == 0 {
-			healthyPathLen = len(h.cfg.Store.Path())
-		}
 		reanchoredThisStep := false
 		for tcIdx, tc := range rep.ToolCalls {
 			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
@@ -733,7 +774,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// from burning the entire completion token budget before editing.
 				h.Emit(Event{Kind: "fact", Text: "blocking python -c scratchpad spin loop"})
 				res = ToolResult{
-					Output: "scratchpad cap: 3 consecutive python -c probes without an edit or test run — apply your best fix with edit_file/write_file and run pytest-verify instead.",
+					Output: "scratchpad cap: 3 consecutive python -c probes without an edit or test run — apply your best fix with edit_file/write_file and run the project's verification tests instead.",
 					Denied: true,
 				}
 			} else if hasReadRange && spanAlreadyCovered(readSpans[readPath], reqStart, reqEnd) {
@@ -915,8 +956,8 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					if hasComputeBudget {
 						genLow := h.cfg.MaxGenTokens > 0 && (h.cfg.MaxGenTokens-totalGenTokens)*100 <= h.cfg.MaxGenTokens*22
 						preLow := h.cfg.MaxUncachedPromptTokens > 0 && (h.cfg.MaxUncachedPromptTokens-totalUncachedPromptTokens)*100 <= h.cfg.MaxUncachedPromptTokens*22
-						stepsRem := h.cfg.MaxSteps - (step + 1)
-						stepLow := h.cfg.MaxSteps >= 15 && stepsRem*100 <= h.cfg.MaxSteps*22
+						stepsRem := maxSteps - (step + 1)
+						stepLow := maxSteps >= 15 && stepsRem*100 <= maxSteps*22
 						if genLow || preLow || stepLow {
 							deadlineNudged = true
 							h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("compute budget warning (gen=%d/%d steps_left=%d)", totalGenTokens, h.cfg.MaxGenTokens, stepsRem)})
@@ -978,9 +1019,8 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// healthy node so the clean pre-loop KV prefix is restored and the
 				// repetition gravity well disappears, then re-anchor on the
 				// overarching long-term goal + Calyx long-term bubbles + STATE/PLAN doc.
-				curLen := len(h.cfg.Store.Path())
-				if curLen > healthyPathLen && healthyPathLen > 0 {
-					_, _, _ = h.cfg.Store.Rewind(curLen - healthyPathLen)
+				if healthyHeadID != "" {
+					_, _ = h.cfg.Store.RewindTo(healthyHeadID)
 				}
 				anchorMsg := h.buildLongTermReanchorPrompt(openingGoal, tc.Function.Name, tc.Function.Arguments, consecutiveSameCall)
 				if _, aerr := h.cfg.Store.Append(TreeNode{
@@ -1059,7 +1099,8 @@ func (h *Harness) buildLongTermReanchorPrompt(openingGoal, loopedTool, loopedArg
 }
 
 // RunReadOnlyWorker executes a bounded read-only sub-agent turn loop on eng
-// using the harness's ReadOnlyTools and ExecTool(..., true).
+// using the harness's ReadOnlyTools and ExecTool(..., true), with truncated
+// tool-call JSON recovery, repeat-call loop guarding, and read-span dedup.
 func (h *Harness) RunReadOnlyWorker(ctx context.Context, eng engine.Engine, systemPrompt, prompt string, maxSteps int) (string, error) {
 	if maxSteps <= 0 {
 		maxSteps = 8
@@ -1068,24 +1109,88 @@ func (h *Harness) RunReadOnlyWorker(ctx context.Context, eng engine.Engine, syst
 		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: prompt},
 	}
+	seenIdentical := map[string]int{}
+	readSpans := map[string][][2]int{}
+	lastCallSig := ""
+	consecutiveSame := 0
+	jsonRetries := 0
+	var lastText string
+
 	for step := 0; step < maxSteps; step++ {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return lastText, ctx.Err()
 		}
 		rep, err := eng.Chat(ctx, engine.Request{
-			Messages: msgs,
-			Tools:    h.cfg.ReadOnlyTools,
-			Slot:     -1,
+			Messages:   msgs,
+			Tools:      h.cfg.ReadOnlyTools,
+			Slot:       -1,
+			ContextKey: h.cfg.ContextKey,
 		}, nil)
 		if err != nil {
-			return "", err
+			if jsonRetries < 2 && isTruncatedToolCallErr(err) && step+1 < maxSteps {
+				jsonRetries++
+				msgs = append(msgs, engine.Message{
+					Role:    "user",
+					Content: "[worker: previous tool call JSON was truncated; retry with a smaller tool call.]",
+				})
+				continue
+			}
+			return lastText, err
+		}
+		if ctx.Err() != nil && (rep.Finish == "stopped" || (strings.TrimSpace(rep.Content) == "" && len(rep.ToolCalls) == 0)) {
+			return lastText, ctx.Err()
+		}
+		if rep.Content != "" {
+			lastText = rep.Content
+		}
+		if bad := invalidToolCallNames(rep.ToolCalls); len(bad) > 0 {
+			if jsonRetries < 2 && step+1 < maxSteps {
+				jsonRetries++
+				msgs = append(msgs, engine.Message{
+					Role:    "user",
+					Content: fmt.Sprintf("[worker: invalid/truncated JSON in %s; retry with valid JSON arguments.]", strings.Join(bad, ", ")),
+				})
+				continue
+			}
+			return lastText, fmt.Errorf("truncated tool-call JSON (%s)", strings.Join(bad, ", "))
 		}
 		msgs = append(msgs, engine.Message{Role: "assistant", Content: rep.Content, ToolCalls: rep.ToolCalls})
 		if len(rep.ToolCalls) == 0 {
 			return rep.Content, nil
 		}
 		for _, tc := range rep.ToolCalls {
-			res := h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, true)
+			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
+			if sig == lastCallSig {
+				consecutiveSame++
+			} else {
+				lastCallSig = sig
+				consecutiveSame = 1
+			}
+			readPath, reqStart, reqEnd, hasRange := parseReadFileSpan(tc.Function.Name, tc.Function.Arguments)
+
+			var res ToolResult
+			switch {
+			case consecutiveSame >= 2 || seenIdentical[sig] >= 2:
+				seenIdentical[sig]++
+				res = ToolResult{
+					Output: fmt.Sprintf("loop guard: repeated %s call already ran — inspect a different file/range or summarize your findings now.", tc.Function.Name),
+					Denied: true,
+				}
+			case hasRange && spanAlreadyCovered(readSpans[readPath], reqStart, reqEnd):
+				seenIdentical[sig]++
+				res = ToolResult{
+					Output: fmt.Sprintf("[already read %s lines %d-%d earlier — inspect a different section or summarize now]", readPath, reqStart, reqEnd),
+					Denied: true,
+				}
+			default:
+				res = h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, true)
+				seenIdentical[sig]++
+				if tc.Function.Name == "read_file" && !res.Denied {
+					if rp, s, e, ok := parseReturnedReadSpan(readPath, res.Output); ok {
+						readSpans[rp] = append(readSpans[rp], [2]int{s, e})
+					}
+				}
+			}
 			callID := tc.ID
 			if callID == "" {
 				callID = fmt.Sprintf("wcall_%d_%s", step, tc.Function.Name)
@@ -1093,7 +1198,7 @@ func (h *Harness) RunReadOnlyWorker(ctx context.Context, eng engine.Engine, syst
 			msgs = append(msgs, engine.Message{Role: "tool", Content: res.Output, ToolCallID: callID, Name: tc.Function.Name})
 		}
 	}
-	return msgs[len(msgs)-1].Content, nil
+	return lastText, nil
 }
 
 func (h *Harness) buildWindow() []engine.Message {

@@ -419,6 +419,39 @@ func (s *SessionStore) Rewind(userTurns int) (newHead string, dropped int, err e
 	return cur, dropped, nil
 }
 
+// RewindTo moves the current branch's head back to exact ancestor nodeID
+// (or "" to rewind to the empty root), returning the number of nodes dropped.
+// Unlike Rewind(userTurns), this operates at node granularity so internal
+// harness recovery never erases unrelated prior user turns.
+func (s *SessionStore) RewindTo(nodeID string) (dropped int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.heads[s.branch]
+	if cur == nodeID {
+		return 0, nil
+	}
+	steps := 0
+	walk := cur
+	found := nodeID == ""
+	for walk != "" {
+		if walk == nodeID {
+			found = true
+			break
+		}
+		n := s.nodes[walk]
+		if n == nil {
+			break
+		}
+		steps++
+		walk = n.ParentID
+	}
+	if !found {
+		return 0, fmt.Errorf("node %q is not an ancestor of branch %q head %q", nodeID, s.branch, cur)
+	}
+	s.heads[s.branch] = nodeID
+	return steps, nil
+}
+
 // Path returns the linear node sequence from root (or last compact node) to HEAD.
 func (s *SessionStore) Path() []TreeNode {
 	s.mu.Lock()
@@ -477,16 +510,22 @@ func (s *SessionStore) CompactWithSummary(summary string) string {
 }
 
 // Compact summarizes older nodes on the active branch into a single compact
-// node, leaving Band-1 prefixes untouched. Returns "" when fewer than 6 nodes
-// exist since the last compaction.
+// node, leaving Band-1 prefixes untouched while preserving both the earliest
+// goal context and the newest turns verbatim. Returns "" when fewer than 6
+// nodes exist since the last compaction.
 func (s *SessionStore) Compact() string {
 	path := s.Path()
 	if len(path) < 6 {
 		return ""
 	}
+	const keepTail = 6
+	tailStart := len(path) - keepTail
+	if tailStart < 1 {
+		tailStart = len(path)
+	}
 	var b strings.Builder
 	b.WriteString("Earlier turns in this session:\n")
-	for _, n := range path {
+	for _, n := range path[:tailStart] {
 		switch n.Role {
 		case "user":
 			fmt.Fprintf(&b, "- User: %s\n", firstLineClip(n.Content, 160))
@@ -504,7 +543,13 @@ func (s *SessionStore) Compact() string {
 			b.WriteByte('\n')
 		}
 	}
-	summary := clipString(b.String(), 6000)
+	head := clipString(b.String(), 3200)
+	tail := ""
+	if tailStart < len(path) {
+		tail = formatRecentTailForCompaction(path[tailStart:], 2800)
+	}
+	summary := combineSummaryAndTail(head, tail)
+	summary = clipString(summary, 6400)
 	_, _ = s.Append(TreeNode{Role: "compact", Content: summary})
 	return summary
 }

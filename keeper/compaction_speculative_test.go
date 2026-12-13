@@ -170,6 +170,10 @@ func TestLoopGuardReanchorsToLongTermGoalAndBreaksLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Seed prior multi-turn conversation history so we prove toxic-loop rewind
+	// drops ONLY the cloned loop steps and never erases earlier user turns.
+	_, _ = st.Append(TreeNode{Role: "user", Content: "Earlier critical requirement: preserve 60fps shader cache"})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Understood, preserving shader cache."})
 	eng := &repeatingMutatingShellEng{pivotOnReset: true}
 	execCount := 0
 	h := NewHarness(HarnessConfig{
@@ -200,6 +204,19 @@ func TestLoopGuardReanchorsToLongTermGoalAndBreaksLoop(t *testing.T) {
 	}
 	if !strings.Contains(ans, "Re-anchored on STATE.md goal") {
 		t.Fatalf("expected autonomous continuation after re-anchor, got: %q", ans)
+	}
+	// Verify prior user turn AND current turn's user prompt survived rewind intact!
+	var sawPrior, sawCurrent bool
+	for _, n := range st.Path() {
+		if n.Role == "user" && strings.Contains(n.Content, "preserve 60fps shader cache") {
+			sawPrior = true
+		}
+		if n.Role == "user" && strings.Contains(n.Content, "Optimize rendering pipeline for handheld") {
+			sawCurrent = true
+		}
+	}
+	if !sawPrior || !sawCurrent {
+		t.Fatalf("loop rewind erased session history! sawPrior=%v sawCurrent=%v path=%+v", sawPrior, sawCurrent, st.Path())
 	}
 }
 

@@ -28,11 +28,32 @@ type CompactionWorker struct {
 }
 
 type compactionDraft struct {
-	lastNodeID string
-	nodeCount  int
-	summary    string
-	via        string
-	at         time.Time
+	lastNodeID  string
+	fingerprint string // binds draft to the originating session/branch history
+	nodeCount   int
+	summary     string
+	via         string
+	at          time.Time
+}
+
+// ResetDraft discards any cached speculative compaction draft (e.g. when
+// switching sessions, branching, or rewinding).
+func (fc *FleetCompactor) ResetDraft() {
+	if fc == nil {
+		return
+	}
+	fc.mu.Lock()
+	fc.draft = nil
+	fc.mu.Unlock()
+}
+
+func draftFingerprint(nodes []TreeNode) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	first := nodes[0]
+	last := nodes[len(nodes)-1]
+	return shortHash(first.ID + ":" + first.Role + ":" + clipString(first.Content, 128) + "|" + last.ID + ":" + last.Role + ":" + clipString(last.Content, 128))
 }
 
 // FleetCompactor accelerates context compaction across ready GPU-backed Hive
@@ -87,14 +108,15 @@ type arbiterFrameEntry struct {
 		FreeMiB int    `json:"free_mib"`
 	} `json:"cards"`
 	Minds []struct {
-		Name        string  `json:"name"`
-		Phase       string  `json:"phase"`
-		Wakes       bool    `json:"wakes"`
-		CtxPerSlot  int     `json:"ctx_per_slot"`
-		Slots       int     `json:"slots"`
-		InFlight    int     `json:"in_flight"`
-		PrefillTokS float64 `json:"prefill_tok_s"`
-		DecodeTokS  float64 `json:"decode_tok_s"`
+		Name        string   `json:"name"`
+		Phase       string   `json:"phase"`
+		Wakes       bool     `json:"wakes"`
+		Cards       []string `json:"cards"`
+		CtxPerSlot  int      `json:"ctx_per_slot"`
+		Slots       int      `json:"slots"`
+		InFlight    int      `json:"in_flight"`
+		PrefillTokS float64  `json:"prefill_tok_s"`
+		DecodeTokS  float64  `json:"decode_tok_s"`
 	} `json:"minds"`
 }
 
@@ -168,16 +190,11 @@ func selectCompactionWorkers(arb arbiterPayload, preferred []string) []Compactio
 	if len(entries) == 0 {
 		entries = arb.Frames
 	}
-	var readyGPU []CompactionWorker
+	var remoteGPU []CompactionWorker
+	var localGPU []CompactionWorker
 	for _, f := range entries {
 		low := strings.ToLower(strings.TrimSpace(f.Frame))
-		if len(prefOrder) > 0 {
-			if _, ok := prefOrder[low]; !ok {
-				continue
-			}
-		} else if localLow != "" && low == localLow {
-			continue
-		}
+		isLocal := localLow != "" && low == localLow
 		vramTotal, vramUsed := f.vramGiB()
 		var best *CompactionWorker
 		for _, m := range f.Minds {
@@ -192,6 +209,8 @@ func selectCompactionWorkers(arb arbiterPayload, preferred []string) []Compactio
 			if m.PrefillTokS > 0 {
 				gpuBacked = m.PrefillTokS >= 80.0
 			} else if vramTotal >= 8.0 && vramUsed < 2.0 {
+				gpuBacked = false
+			} else if vramTotal == 0 && len(m.Cards) == 0 {
 				gpuBacked = false
 			}
 			if !gpuBacked {
@@ -214,7 +233,22 @@ func selectCompactionWorkers(arb arbiterPayload, preferred []string) []Compactio
 			}
 		}
 		if best != nil {
-			readyGPU = append(readyGPU, *best)
+			if isLocal {
+				localGPU = append(localGPU, *best)
+			} else {
+				remoteGPU = append(remoteGPU, *best)
+			}
+		}
+	}
+	// Prefer remote ready GPU frames so background compaction never contends with
+	// the local frame's active chat GPU; only use local if explicitly preferred
+	// and no remote ready GPU frames exist.
+	readyGPU := remoteGPU
+	if len(readyGPU) == 0 && len(localGPU) > 0 && len(prefOrder) > 0 {
+		for _, lw := range localGPU {
+			if _, ok := prefOrder[strings.ToLower(lw.Frame)]; ok {
+				readyGPU = append(readyGPU, lw)
+			}
 		}
 	}
 
@@ -401,11 +435,12 @@ func (fc *FleetCompactor) StartSpeculative(nodes []TreeNode, onReady func(summar
 		}
 		fc.mu.Lock()
 		fc.draft = &compactionDraft{
-			lastNodeID: lastID,
-			nodeCount:  len(prefix),
-			summary:    strings.TrimSpace(summary),
-			via:        via,
-			at:         time.Now(),
+			lastNodeID:  lastID,
+			fingerprint: draftFingerprint(prefix),
+			nodeCount:   len(prefix),
+			summary:     strings.TrimSpace(summary),
+			via:         via,
+			at:          time.Now(),
 		}
 		fc.mu.Unlock()
 		if onReady != nil {
@@ -458,7 +493,7 @@ func (fc *FleetCompactor) CompactNodesWithDraft(ctx context.Context, nodes []Tre
 				break
 			}
 		}
-		if draftIdx >= 0 {
+		if draftIdx >= 0 && (draft.fingerprint == "" || draft.fingerprint == draftFingerprint(nodes[:draftIdx+1])) {
 			// Consume draft once matched.
 			fc.mu.Lock()
 			if fc.draft == draft {

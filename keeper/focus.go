@@ -167,6 +167,12 @@ func (m *FocusManager) Ask(ctx context.Context, id, prompt string) (string, erro
 	if !ok {
 		return "", fmt.Errorf("unknown focus %q", id)
 	}
+	m.mu.Lock()
+	if r := m.runs[f.ID]; r != nil && r.running {
+		m.mu.Unlock()
+		return "", fmt.Errorf("focus %s (%s) is currently running; steer it or wait for it to pause/finish before asking directly", f.Name, f.ID)
+	}
+	m.mu.Unlock()
 	st, err := m.openFocusStore(f.ID)
 	if err != nil {
 		return "", err
@@ -175,7 +181,7 @@ func (m *FocusManager) Ask(ctx context.Context, id, prompt string) (string, erro
 	reply, err := h.Turn(ctx, prompt)
 	nums := h.LastNumbers()
 	if nums.PromptTokens > 0 {
-		_ = m.calyx.NoteKV(f.ID, calyx.KVVRAM, firstNonEmpty(f.KVFrame, f.Frame), nums.PromptTokens)
+		_ = m.calyx.NoteKV(f.ID, kvLocFromState(nums.ContextState), firstNonEmpty(nums.Frame, firstNonEmpty(f.KVFrame, f.Frame)), nums.PromptTokens)
 	}
 	if err != nil {
 		return reply, err
@@ -303,8 +309,8 @@ func (m *FocusManager) newFocusHarness(f *calyx.Focus, st *SessionStore) *Harnes
 		ContextKey:         f.ContextKey,
 		OnEvent: func(ev Event) {
 			if ev.Kind == "numbers" && ev.Numbers != nil {
-				loc := calyx.KVVRAM
-				_ = m.calyx.NoteKV(f.ID, loc, firstNonEmpty(f.KVFrame, f.Frame), ev.Numbers.PromptTokens)
+				loc := kvLocFromState(ev.Numbers.ContextState)
+				_ = m.calyx.NoteKV(f.ID, loc, firstNonEmpty(ev.Numbers.Frame, firstNonEmpty(f.KVFrame, f.Frame)), ev.Numbers.PromptTokens)
 			}
 		},
 	})
@@ -363,7 +369,7 @@ func (m *FocusManager) launchTurn(f *calyx.Focus, prompt string) error {
 		reply, rerr := h.Turn(ctx, prompt)
 		nums := h.LastNumbers()
 		if nums.PromptTokens > 0 {
-			_ = m.calyx.NoteKV(f.ID, calyx.KVVRAM, firstNonEmpty(f.KVFrame, f.Frame), nums.PromptTokens)
+			_ = m.calyx.NoteKV(f.ID, kvLocFromState(nums.ContextState), firstNonEmpty(nums.Frame, firstNonEmpty(f.KVFrame, f.Frame)), nums.PromptTokens)
 		}
 
 		cur, _ := m.calyx.Get(f.ID)
@@ -410,6 +416,16 @@ func (m *FocusManager) emitWorker(ws WorkerStatus) {
 	if m.cfg.OnEvent != nil {
 		cp := ws
 		m.cfg.OnEvent(Event{Kind: "worker", Worker: &cp})
+	}
+}
+
+func kvLocFromState(state string) calyx.KVLocation {
+	low := strings.ToLower(strings.TrimSpace(state))
+	switch {
+	case strings.Contains(low, "ram"), strings.Contains(low, "park"), strings.Contains(low, "swap"):
+		return calyx.KVRAM
+	default:
+		return calyx.KVVRAM
 	}
 }
 
