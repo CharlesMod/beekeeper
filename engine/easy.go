@@ -577,10 +577,14 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
 		line := sc.Text()
-		if !strings.HasPrefix(line, "data:") {
+		data := ""
+		if strings.HasPrefix(line, "data:") {
+			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		} else if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, `{"error"`) {
+			data = trimmed
+		} else {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			done = true
 			break
@@ -590,7 +594,7 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 			continue
 		}
 		if ch.Error != nil { // the engine's terminal event: the answer ends here, cut
-			rep.Finish, rep.Cut = "cut", strings.TrimSpace(ch.Error.Code+": "+ch.Error.Message)
+			rep.Finish, rep.Cut = "cut", ch.Error.summary()
 			break
 		}
 		if ch.Object == "look.result" {
@@ -666,12 +670,42 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 	return rep, nil
 }
 
+type chunkError struct {
+	Code    any    `json:"code"`
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+func (e *chunkError) summary() string {
+	var code string
+	switch v := e.Code.(type) {
+	case string:
+		code = strings.TrimSpace(v)
+	case float64:
+		if v != 0 {
+			code = strconv.FormatInt(int64(v), 10)
+		}
+	default:
+		if v != nil {
+			code = strings.TrimSpace(fmt.Sprint(v))
+		}
+	}
+	msg := strings.TrimSpace(e.Message)
+	if code != "" && msg != "" {
+		return code + ": " + msg
+	}
+	if msg != "" {
+		return msg
+	}
+	if code != "" {
+		return code
+	}
+	return strings.TrimSpace(e.Type)
+}
+
 type chunk struct {
-	Object string `json:"object"`
-	Error  *struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Object string      `json:"object"`
+	Error  *chunkError `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content   string `json:"content"`

@@ -126,3 +126,20 @@ func TestEasySessionAffinityAndGatewayContextTracking(t *testing.T) {
 		t.Fatalf("Share after X-Hive-Context-Length = %+v, want Context=110592 Usable=true Model=qwen4", sh)
 	}
 }
+
+func TestEasyReadsNumericSSEComputeError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"error\":{\"code\":500,\"message\":\"Compute error.\",\"type\":\"server_error\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	e := NewEasy(srv.URL, "")
+	rep, err := e.Chat(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
+	if err != nil {
+		t.Fatalf("Chat err: %v", err)
+	}
+	if rep.Finish != "cut" || rep.Cut != "500: Compute error." {
+		t.Fatalf("rep = (Finish=%q, Cut=%q), want (cut, 500: Compute error.)", rep.Finish, rep.Cut)
+	}
+}
