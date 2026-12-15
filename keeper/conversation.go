@@ -213,11 +213,18 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 	}
 	if way.first == nil {
 		// (an answer begun ahead was laid on a window it found under the mark)
-		budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
-		probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
-		if c.Mind.Meter.Tokens(probe, c.tools) > budget.High {
-			if err := c.compact(ctx, budget, out); err != nil {
-				return "", err
+		if given := c.effectiveContext(ctx); given > 0 {
+			budget := BudgetFor(given, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+			probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
+			// Only block BEFORE answering if the prompt would genuinely exceed
+			// the window's hard safety ceiling. When we merely passed the soft
+			// High mark (e.g. 75%) but still have room to answer, reply first
+			// so the keeper never waits on compaction, then run CompactIfNeeded
+			// after the reply is delivered.
+			if c.Mind.Meter.Tokens(probe, c.tools) > hardCompactLimit(budget) {
+				if err := c.compact(ctx, budget, out); err != nil {
+					return "", err
+				}
 			}
 		}
 	}
@@ -257,9 +264,11 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			// the window is compacted now, every result to its stub, and
 			// every act is offered again.
 			c.loop = false
-			b := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
-			if err := c.compactAll(ctx, b, out); err != nil {
-				return sent.String(), err
+			if given := c.effectiveContext(ctx); given > 0 {
+				b := BudgetFor(given, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+				if err := c.compactAll(ctx, b, out); err != nil {
+					return sent.String(), err
+				}
 			}
 			c.guard.Reset()
 		}
@@ -663,6 +672,87 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 	return t, &r
 }
 
+type shareRefresher interface {
+	RefreshShare(context.Context) (engine.Share, error)
+}
+
+// effectiveContext returns the engine's current per-slot context size,
+// re-attaching if a previous attachment ended (e.g. after an engine restart
+// reset Share().Context to 0). Returns 0 if no live context size is known.
+func (c *Conversation) effectiveContext(ctx context.Context) int {
+	if c.Mind == nil || c.Mind.Engine == nil {
+		return 0
+	}
+	if n := c.Mind.Engine.Share().Context; n > 0 {
+		return n
+	}
+	if r, ok := c.Mind.Engine.(shareRefresher); ok {
+		if sh, err := r.RefreshShare(ctx); err == nil && sh.Context > 0 {
+			return sh.Context
+		}
+	}
+	return c.Mind.Engine.Share().Context
+}
+
+// hardCompactLimit is the prompt-token ceiling above which Conversation.say
+// must compact synchronously before answering to avoid overflowing n_ctx.
+// Below this ceiling (including between budget.High and hardCompactLimit),
+// there is room to answer the keeper immediately and compact post-turn.
+func hardCompactLimit(b Budget) int {
+	room := b.Context - b.Reply - b.Fixed
+	if room <= 0 {
+		return b.High
+	}
+	margin := room / 20 // 5% buffer for meter drift + bottom band
+	if margin < 256 {
+		margin = 256
+	}
+	if margin > 2048 {
+		margin = 2048
+	}
+	limit := b.Context - b.Reply - margin
+	if limit < b.High {
+		return b.High
+	}
+	return limit
+}
+
+// NeedsCompact reports whether the window is past its soft High mark and
+// should be compacted between turns (without blocking the keeper's reply).
+// Returns false when the engine's context size is unknown (<= 0).
+func (c *Conversation) NeedsCompact() bool {
+	if c.Mind == nil || c.Mind.Engine == nil {
+		return false
+	}
+	given := c.Mind.Engine.Share().Context
+	if given <= 0 {
+		return false
+	}
+	b := BudgetFor(given, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+	return c.Mind.Meter.Tokens(c.w.Messages(), c.tools) > b.High
+}
+
+// CompactIfNeeded compacts the window when it is past its soft High mark.
+// Intended to run post-turn while idle (and cancelled immediately via ctx if
+// the keeper speaks again, leaving the thread untouched when cancelled).
+func (c *Conversation) CompactIfNeeded(ctx context.Context, out Out) (bool, error) {
+	if out == nil {
+		out = func(string, string) {}
+	}
+	given := c.effectiveContext(ctx)
+	if given <= 0 {
+		return false, nil
+	}
+	b := BudgetFor(given, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+	if c.Mind.Meter.Tokens(c.w.Messages(), c.tools) <= b.High {
+		return false, nil
+	}
+	if err := c.compact(ctx, b, out); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // compact moves the start of the window, in one step, in layers, cheapest
 // first: clear old results to their stubs; then, if that is not enough,
 // summarise only the span that is leaving, on the same cached prefix, into
@@ -713,6 +803,11 @@ func (c *Conversation) compacting(ctx context.Context, b Budget, out Out, all bo
 	leaving := c.w.Turns[:cut]
 	first := firstLine(c.w.Turns[cut].Text)
 	sum, asked := c.summarise(ctx, leaving, first)
+	if ctx.Err() != nil {
+		// Interrupted (e.g. keeper spoke during post-turn idle compaction):
+		// abort cleanly without mutating the thread or discarding turns.
+		return ctx.Err()
+	}
 	rec := append([]string{}, c.th.Record...)
 	for _, t := range leaving {
 		if t.Role == "tool" {
@@ -1128,7 +1223,11 @@ func (c *Conversation) selfName() string {
 // left of the context after the window, if that is less (the old Hive's
 // room-aware cap), never under 64.
 func (c *Conversation) room(msgs []engine.Message) int {
-	left := c.Mind.Engine.Share().Context - c.Mind.Meter.Tokens(msgs, c.tools) - 16
+	given := c.Mind.Engine.Share().Context
+	if given <= 0 {
+		return c.Settings.ReplyTokens
+	}
+	left := given - c.Mind.Meter.Tokens(msgs, c.tools) - 16
 	n := c.Settings.ReplyTokens
 	if left < n {
 		n = left

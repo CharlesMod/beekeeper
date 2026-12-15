@@ -138,11 +138,13 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 		a0.out("replaced", a0.words)
 		a.extra, a.pending, a.standing = a0.extra, a0.pending, a0.standing
 	} else {
-		budget := BudgetFor(c.Mind.Engine.Share().Context, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
-		probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
-		if c.Mind.Meter.Tokens(probe, c.tools) > budget.High {
-			c.ahead = nil
-			return
+		if given := c.effectiveContext(ctx); given > 0 {
+			budget := BudgetFor(given, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
+			probe := append(c.w.Messages(), engine.Message{Role: "user", Content: words})
+			if c.Mind.Meter.Tokens(probe, c.tools) > hardCompactLimit(budget) {
+				c.ahead = nil
+				return
+			}
 		}
 		a.pending, a.standing = c.pending, c.standing
 		// The band is laid once for the turn, on the first words heard:

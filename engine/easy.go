@@ -85,8 +85,11 @@ func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Re
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Easy-Engine", "1")
-	if e.name != "" {
-		r.Header.Set("X-Easy-Client", e.name)
+	e.mu.Lock()
+	attName := e.name
+	e.mu.Unlock()
+	if attName != "" {
+		r.Header.Set("X-Easy-Client", attName)
 	}
 	if e.Token != "" {
 		r.Header.Set("Authorization", "Bearer "+e.Token)
@@ -134,11 +137,37 @@ func (v attachView) share() Share {
 		Usable: v.Model.Usable, Pending: v.Slots.Pending, Why: why}
 }
 
+// RefreshShare returns the current share when usable, or re-attaches using the
+// held lifetime context and profile when the previous attachment ended (e.g.
+// after an easy-engine restart wiped Share.Context to 0).
+func (e *Easy) RefreshShare(ctx context.Context) (Share, error) {
+	e.mu.Lock()
+	cur := e.share
+	held := e.held
+	prof := e.prof
+	e.mu.Unlock()
+	if cur.Context > 0 && cur.Usable {
+		return cur, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return cur, ctx.Err()
+	}
+	if held != nil && held.Err() == nil {
+		return e.Attach(held, prof)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return e.props(ctx)
+}
+
 // Attach asks for a share with hold: true and keeps reading the held answer,
 // so Share always says the newest share. The hold lasts as long as ctx.
 func (e *Easy) Attach(ctx context.Context, p Profile) (Share, error) {
+	e.mu.Lock()
 	e.name = "" // the attach itself names no attachment
 	e.prof, e.held = p, ctx
+	e.mu.Unlock()
 	prof := map[string]any{"slots": p.Slots, "min_slots": p.MinSlots,
 		"ctx_per_slot": map[string]int{"max": p.CtxMax, "floor": p.CtxFloor}}
 	if p.Reasoning != "" {
@@ -174,7 +203,10 @@ func (e *Easy) Attach(ctx context.Context, p Profile) (Share, error) {
 		resp.Body.Close()
 		return Share{}, fmt.Errorf("attach: %w", err)
 	}
-	e.name = v.Attachment // every later call names the attachment the engine gave
+	att := v.Attachment
+	e.mu.Lock()
+	e.name = att // every later call names the attachment the engine gave
+	e.mu.Unlock()
 	e.setShare(v.share())
 	go func() {
 		defer resp.Body.Close()
@@ -182,6 +214,12 @@ func (e *Easy) Attach(ctx context.Context, p Profile) (Share, error) {
 			var n attachView
 			if json.Unmarshal(sc.Bytes(), &n) != nil {
 				continue
+			}
+			e.mu.Lock()
+			stillMine := e.name == att
+			e.mu.Unlock()
+			if !stillMine {
+				return
 			}
 			if n.End != "" {
 				e.setShare(Share{Why: "attachment ended: " + n.End})
@@ -451,12 +489,15 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		break
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound && e.held != nil && !q.again {
+	e.mu.Lock()
+	held, prof := e.held, e.prof
+	e.mu.Unlock()
+	if resp.StatusCode == http.StatusNotFound && held != nil && !q.again {
 		// The engine no longer knows her attachment (it restarted): that
 		// answer is the event to attach again, at once, and ask once more.
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if strings.Contains(string(b), "attachment_unknown") {
-			if _, err := e.Attach(e.held, e.prof); err != nil {
+			if _, err := e.Attach(held, prof); err != nil {
 				return Reply{}, fmt.Errorf("attach again after attachment_unknown: %w", err)
 			}
 			q.again = true
