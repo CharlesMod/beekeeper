@@ -88,6 +88,7 @@ type Conversation struct {
 	loop     bool              // loop control's last step came: compact now
 	src      *Sources          // where the text this thread has laid came from, kept for the thread's life
 	standing string            // the standing lines as last laid
+	lastLate string            // the card's Late text as last laid, to avoid repeating unchanged registers
 	stands   map[string]string // the latest receipt's words of each real act (and bee): the states the session holds
 	voice    string            // the card as laid in the top band, fixed at Open
 	cut      []string          // what of the card was cut to fit
@@ -144,7 +145,8 @@ func (c *Conversation) relay() {
 	if c.voice != "" {
 		top += "\n\n" + c.voice
 	}
-	c.w = Window{Top: top, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results, CallsAsText: c.Settings.CallsAsText}
+	c.lastLate = ""
+	c.w = Window{Top: top, Middle: c.middle(), Turns: c.th.Window(), Results: c.Settings.Results, CallsAsText: c.Settings.CallsAsText, Kept: true}
 }
 
 func (c *Conversation) middle() string {
@@ -563,7 +565,10 @@ func (c *Conversation) bottom(words string) string {
 	parts = append(parts, c.guard.TakeNotes()...)
 	if c.Card != nil {
 		if l := c.Card.Late(words); l != "" {
-			parts = append(parts, l)
+			if l != c.lastLate || !c.inWindow(l) {
+				parts = append(parts, l)
+				c.lastLate = l
+			}
 		}
 	}
 	// The clock, to the minute, unless the window's newest turn already

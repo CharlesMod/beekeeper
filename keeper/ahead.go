@@ -56,6 +56,7 @@ type ahead struct {
 	words, extra string
 	pending      []string // what the turn's band took from the conversation, given back on Drop
 	standing     string
+	lastLate     string
 	out          Out
 	cancel       context.CancelFunc
 	done         chan struct{}
@@ -136,7 +137,7 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 	if a0 != nil {
 		a0.stop()
 		a0.out("replaced", a0.words)
-		a.extra, a.pending, a.standing = a0.extra, a0.pending, a0.standing
+		a.extra, a.pending, a.standing, a.lastLate = a0.extra, a0.pending, a0.standing, a0.lastLate
 	} else {
 		if given := c.effectiveContext(ctx); given > 0 {
 			budget := BudgetFor(given, c.w.Fixed(&c.Mind.Meter, c.tools), c.Settings)
@@ -146,7 +147,7 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 				return
 			}
 		}
-		a.pending, a.standing = c.pending, c.standing
+		a.pending, a.standing, a.lastLate = c.pending, c.standing, c.lastLate
 		// The band is laid once for the turn, on the first words heard:
 		// every answer begun again, and the final one, lay the same band,
 		// so the cache holds it. (Its recall is by what memory last heard:
@@ -258,6 +259,7 @@ func (c *Conversation) Drop() {
 	a.out("dropped", a.words)
 	c.pending = append(append([]string(nil), a.pending...), c.pending...)
 	c.standing = a.standing
+	c.lastLate = a.lastLate
 }
 
 // Within says whether the words so far, a, are b's words or the start of

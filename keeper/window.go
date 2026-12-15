@@ -215,7 +215,7 @@ func (w *Window) tailStart(m *Meter, tail int) int {
 		if w.Turns[i].Role != "user" {
 			continue
 		}
-		part := Window{Turns: w.Turns[i:]}
+		part := Window{Turns: w.Turns[i:], Results: w.Results, CallsAsText: w.CallsAsText, Kept: w.Kept}
 		if m.Tokens(part.Messages()[1:], nil) > tail && start < len(w.Turns) {
 			break
 		}

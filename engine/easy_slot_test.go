@@ -72,3 +72,57 @@ func TestEasySlotAndNoCacheDefaults(t *testing.T) {
 		t.Fatalf("Look NoCache cache_prompt = %v, want false", got)
 	}
 }
+
+func TestEasySessionAffinityAndGatewayContextTracking(t *testing.T) {
+	var gotSessHdr string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[]}`)
+		case "/v1/chat/completions":
+			gotSessHdr = r.Header.Get("X-Hive-Session")
+			gotBody = nil
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Hive-Frame", "sprinter")
+			w.Header().Set("X-Hive-Mind", "qwen4")
+			w.Header().Set("X-Hive-Context-Length", "110592")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	e := NewEasy(srv.URL, "")
+	e.Model = "keeper"
+	e.Session = "hive-messenger:keeper"
+	ctx := context.Background()
+
+	// Empty /v1/models returns *Away instead of a hard fatal error.
+	if _, err := e.Attach(ctx, Profile{Name: "hive-term", Slots: 1, MinSlots: 1, CtxMax: 262144, CtxFloor: 8192}); err == nil {
+		t.Fatalf("expected *Away when /v1/models is empty")
+	} else if _, ok := err.(*Away); !ok {
+		t.Fatalf("expected *Away, got %T (%v)", err, err)
+	}
+
+	// Chat sends X-Hive-Session and prompt_cache_key, and tracks X-Hive-Context-Length.
+	rep, err := e.Chat(ctx, Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if rep.Numbers.Frame != "sprinter" {
+		t.Fatalf("rep.Numbers.Frame = %q, want sprinter", rep.Numbers.Frame)
+	}
+	if gotSessHdr != "hive-messenger:keeper" {
+		t.Fatalf("X-Hive-Session = %q, want hive-messenger:keeper", gotSessHdr)
+	}
+	if gotBody["prompt_cache_key"] != "hive-messenger:keeper" {
+		t.Fatalf("prompt_cache_key = %v, want hive-messenger:keeper", gotBody["prompt_cache_key"])
+	}
+	if sh := e.Share(); sh.Context != 110592 || !sh.Usable || sh.Model != "qwen4" {
+		t.Fatalf("Share after X-Hive-Context-Length = %+v, want Context=110592 Usable=true Model=qwen4", sh)
+	}
+}

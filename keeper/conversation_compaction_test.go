@@ -300,3 +300,116 @@ func TestConversationHardCeilingStillCompactsBeforeOverflow(t *testing.T) {
 		t.Fatalf("expected [compact, reply] when past hard ceiling, got %v", eng.calls)
 	}
 }
+
+type captureMessagesEngine struct {
+	mu      sync.Mutex
+	history [][]engine.Message
+}
+
+func (e *captureMessagesEngine) Attach(ctx context.Context, p engine.Profile) (engine.Share, error) {
+	return e.Share(), nil
+}
+func (e *captureMessagesEngine) Share() engine.Share {
+	return engine.Share{Slots: 1, Context: 110592, Usable: true, Model: "qwen4"}
+}
+func (e *captureMessagesEngine) Chat(ctx context.Context, q engine.Request, onDelta func(string)) (engine.Reply, error) {
+	cp := append([]engine.Message(nil), q.Messages...)
+	e.mu.Lock()
+	e.history = append(e.history, cp)
+	e.mu.Unlock()
+	if onDelta != nil {
+		onDelta("Got it.")
+	}
+	return engine.Reply{Content: "Got it.", Finish: "stop", Numbers: engine.Numbers{Prompt: 200, Completion: 2}}, nil
+}
+func (e *captureMessagesEngine) Look(ctx context.Context, q engine.Look) (engine.Reply, error) {
+	return engine.Reply{}, errors.New("unsupported")
+}
+
+func TestConversationKeepsKVCachePrefixAndDeduplicatesCardLate(t *testing.T) {
+	eng := &captureMessagesEngine{}
+	card := &Card{
+		Name:   "Rocky",
+		Anchor: "warm and direct",
+		Registers: []Register{
+			{
+				Name:     "urgent",
+				Exemplar: "On it right now.",
+				Words:    15,
+				Cue: struct {
+					Contains   []string `json:"contains"`
+					StartsWith []string `json:"starts_with"`
+					Default    bool     `json:"default"`
+				}{Contains: []string{"urgent"}},
+			},
+			{
+				Name:     "casual",
+				Exemplar: "Hey there, what's up?",
+				Words:    40,
+				Cue: struct {
+					Contains   []string `json:"contains"`
+					StartsWith []string `json:"starts_with"`
+					Default    bool     `json:"default"`
+				}{Default: true},
+			},
+		},
+	}
+	conv := &Conversation{
+		Mind:     &Mind{Engine: eng},
+		Settings: Defaults(),
+		Slot:     -1,
+		Name:     "keeper",
+		Card:     card,
+	}
+	if err := conv.Open(t.TempDir()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer conv.Close()
+
+	// Turn 1 (casual): emits casual register.
+	if _, err := conv.Say(context.Background(), "Morning", nil); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	// Turn 2 (casual again): MUST keep Turn 1's message byte-for-byte (Window.Kept == true)
+	// AND omit the unchanged casual register exemplar.
+	if _, err := conv.Say(context.Background(), "How are you?", nil); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	// Turn 3 (urgent): register changes, so urgent exemplar IS emitted.
+	if _, err := conv.Say(context.Background(), "This is urgent", nil); err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	// Turn 4 (casual again): switched back from urgent -> casual exemplar IS re-emitted.
+	if _, err := conv.Say(context.Background(), "All good now", nil); err != nil {
+		t.Fatalf("turn 4: %v", err)
+	}
+
+	if len(eng.history) != 4 {
+		t.Fatalf("expected 4 calls, got %d", len(eng.history))
+	}
+	// Prefix immutability: turn 1's user message (index 1) must be identical in turns 2, 3, and 4!
+	turn1User := eng.history[0][1].Content
+	if !strings.Contains(turn1User, "Rocky's register for this answer: casual") {
+		t.Fatalf("turn 1 missing casual register: %q", turn1User)
+	}
+	for i := 1; i < 4; i++ {
+		if eng.history[i][1].Content != turn1User {
+			t.Fatalf("KV prefix mutated on turn %d:\nwant: %q\ngot:  %q", i+1, turn1User, eng.history[i][1].Content)
+		}
+	}
+	// Turn 2 user message (index 3) must NOT repeat casual register.
+	turn2User := eng.history[1][3].Content
+	if strings.Contains(turn2User, "Rocky's register for this answer:") {
+		t.Fatalf("turn 2 unexpectedly repeated unchanged register: %q", turn2User)
+	}
+	// Turn 3 user message (index 5) MUST emit urgent register.
+	turn3User := eng.history[2][5].Content
+	if !strings.Contains(turn3User, "Rocky's register for this answer: urgent") {
+		t.Fatalf("turn 3 missing urgent register: %q", turn3User)
+	}
+	// Turn 4 user message (index 7) MUST re-emit casual register after switch back.
+	turn4User := eng.history[3][7].Content
+	if !strings.Contains(turn4User, "Rocky's register for this answer: casual") {
+		t.Fatalf("turn 4 missing casual register after switching back: %q", turn4User)
+	}
+}

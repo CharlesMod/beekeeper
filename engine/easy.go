@@ -27,6 +27,7 @@ type Easy struct {
 	Priority string // optional X-Easy-Priority value (e.g. "keeper", "interactive", "worker", "background")
 	Frame    string // optional X-Hive-Frame pin (e.g. "sprinter", "poe", "epona"; empty or "fastest" lets arbiter choose)
 	Fallback string // optional X-Hive-Fallback role/mind for automatic failover when primary frame yields
+	Session  string // optional X-Hive-Session / prompt_cache_key for KV-cache stickiness across routed frames
 	Client   *http.Client
 
 	mu      sync.Mutex
@@ -102,6 +103,9 @@ func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Re
 	}
 	if fb := strings.TrimSpace(e.Fallback); fb != "" && !strings.EqualFold(fb, "none") {
 		r.Header.Set("X-Hive-Fallback", fb)
+	}
+	if sess := strings.TrimSpace(e.Session); sess != "" {
+		r.Header.Set("X-Hive-Session", sess)
 	}
 	return r, nil
 }
@@ -326,7 +330,7 @@ func (e *Easy) fromOpenAIModel(ctx context.Context) (Share, error) {
 		Data []modelRow `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil || len(list.Data) == 0 {
-		return Share{}, fmt.Errorf("no models served at %s/v1/models", root)
+		return Share{}, &Away{Code: "no_model", Why: fmt.Sprintf("no models served at %s/v1/models", root), Lifts: "a model is up and can answer"}
 	}
 	row = list.Data[0]
 	for _, m := range list.Data {
@@ -413,6 +417,11 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	}
 	if e.Model != "" {
 		body["model"] = e.Model
+	}
+	if cacheKey := strings.TrimSpace(q.ContextKey); cacheKey != "" {
+		body["prompt_cache_key"] = cacheKey
+	} else if cacheKey := strings.TrimSpace(e.Session); cacheKey != "" {
+		body["prompt_cache_key"] = cacheKey
 	}
 	if len(q.Tools) > 0 {
 		body["tools"] = q.Tools
@@ -532,6 +541,30 @@ func isTransientTransportErr(err error) bool {
 // error, so a caller (or the fabric's door, carrying it to another machine)
 // has the value and the words received, and decides.
 func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onTool func(int, string, string)) (Reply, error) {
+	if rawCtx := strings.TrimSpace(resp.Header.Get("X-Hive-Context-Length")); rawCtx != "" {
+		if ctxLen, err := strconv.Atoi(rawCtx); err == nil && ctxLen > 0 {
+			e.mu.Lock()
+			attached := e.name != ""
+			cur := e.share
+			e.mu.Unlock()
+			if !attached && (cur.Context != ctxLen || !cur.Usable) {
+				model := strings.TrimSpace(resp.Header.Get("X-Hive-Mind"))
+				if model == "" {
+					model = cur.Model
+				}
+				if model == "" {
+					model = e.Model
+				}
+				e.setShare(Share{
+					Slots:   max(1, cur.Slots),
+					Context: ctxLen,
+					Model:   model,
+					Usable:  true,
+					Why:     "X-Hive-Context-Length",
+				})
+			}
+		}
+	}
 	rep := Reply{Numbers: Numbers{
 		Cached:       -1,
 		ContextState: strings.TrimSpace(resp.Header.Get("X-Easy-Context-State")),
