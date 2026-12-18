@@ -70,6 +70,17 @@ type Steward struct {
 	// call's Sources is worked out from it. A host making its own calls on
 	// the item may ask it too.
 	Sources Sources
+	// ContextKey optionally sets X-Context-Key / X-Hive-Session on fast-tier
+	// calls so KV prefix affinity stays pinned across steps and deep escalations.
+	ContextKey string
+	// Escalate configures code-gated System 1 -> System 2 surprisal escalation.
+	Escalate EscalateConfig
+	// DeepEngine, when set, handles System 2 ("deep") deliberation calls.
+	// When nil and Escalate.Enabled is true, escalation routes through Mind.Engine
+	// with Model=Escalate.DeepModel and an isolated ContextKey.
+	DeepEngine engine.Engine
+	// OnEscalate, if set, is notified after each System 2 deliberation call.
+	OnEscalate func(EscalationEvent)
 
 	acts     []Act
 	tools    []engine.Tool
@@ -230,6 +241,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 	s.say("item %s taken (%s): %s; a clean window", it.ID, it.Tier, it.Says)
 	steps := 0
 	var feedback []string
+	obs := &stewardSurprisal{}
 	for ctx.Err() == nil {
 		steps++
 		end.Steps = steps
@@ -243,7 +255,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		// call, read whole once made, and no person reads it as it is made
 		// (the call to the mind still streams).
 		rep, err := s.Mind.ask(ctx, "steward", it.ID, steps, engine.Request{Messages: w.Messages(), Tools: s.toolsFor(it),
-			ToolChoice: "required", Sampler: "structured", MaxTokens: s.Settings.ReplyTokens, Slot: s.Slot}, nil)
+			ToolChoice: "required", Sampler: "structured", MaxTokens: s.Settings.ReplyTokens, Slot: s.Slot, ContextKey: s.ContextKey}, nil)
 		if err != nil {
 			if a, ok := err.(*engine.Away); ok {
 				end.Away = a
@@ -266,7 +278,7 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 			s.say("model answered in words: refused, owed %v", r.Owed)
 		}
 		for _, p := range ans.Proposals {
-			res, stop, again := s.one(ctx, it, p)
+			res, stop, again := s.one(ctx, it, p, obs)
 			s.results = append(s.results, fmt.Sprintf("[beeKeeper] %s:\n%s", p.Signature(), res.Text))
 			s.from = append(s.from, readFrom(Call{Act: p.Act, Args: p.Args}))
 			s.read = append(s.read, [2]string{readFrom(Call{Act: p.Act, Args: p.Args}), resultText(Call{Act: p.Act, Args: p.Args}, s.heard)})
@@ -279,6 +291,49 @@ func (s *Steward) WorkItem(ctx context.Context, it Item) (ItemEnd, error) {
 		}
 		if s.over(it, &end) {
 			return end, nil
+		}
+		// Code-gated surprisal escalation: recruit deep deliberation for ONE
+		// bounded step on code-observed verification failure or stall, keeping
+		// fast's KV prefix and ContextKey untouched.
+		if ok, reason := ShouldEscalate(s.Escalate, EscalationSignals{
+			StallCount:        obs.stallCount,
+			VerifyFailedCount: obs.verifyFailed,
+			PriorEscalations:  obs.priorEscalations,
+		}); ok {
+			deepEng := s.DeepEngine
+			if deepEng == nil && s.Mind != nil {
+				deepEng = s.Mind.Engine
+			}
+			deepKey := DeepContextKey(s.ContextKey, it.ID, obs.priorEscalations+1)
+			pktIn := PacketInput{
+				Bee:            s.beeName(),
+				Reason:         reason,
+				Goal:           it.Says,
+				WorldPicture:   board.Text,
+				FailedAttempts: obs.failedAttempts,
+				Constraints:    s.owed(it),
+			}
+			delib, pkt, derr := Deliberate(ctx, deepEng, s.Escalate, deepKey, pktIn)
+			if s.OnEscalate != nil {
+				s.OnEscalate(EscalationEvent{
+					Reason:       reason,
+					Model:        s.Escalate.Normalized().DeepModel,
+					ContextKey:   deepKey,
+					Packet:       pkt,
+					Deliberation: delib,
+					Err:          derr,
+				})
+			}
+			if derr == nil {
+				obs.priorEscalations++
+				obs.verifyFailed = 0
+				obs.stallCount = 0
+				s.guard.Reset()
+				feedback = append(feedback, delib.FormatGuidance())
+				s.say("surprisal escalation (%s) -> deep guidance from %s", reason, delib.Model)
+			} else {
+				s.say("surprisal escalation (%s) skipped: %v", reason, derr)
+			}
 		}
 		// Events come first, taken at a step boundary: an event that came
 		// while this item was worked ends the step here, and the item comes
@@ -613,14 +668,39 @@ func callsOf(a Answer) []engine.ToolCall {
 	return out
 }
 
+type stewardSurprisal struct {
+	verifyFailed     int
+	stallCount       int
+	priorEscalations int
+	failedAttempts   []FailedAttempt
+}
+
+func (s *Steward) beeName() string {
+	for _, f := range s.Situation {
+		if f.Name == "bee" && strings.TrimSpace(f.Value) != "" {
+			return f.Value
+		}
+	}
+	return "steward"
+}
+
 // one handles one proposal: it is checked, guarded, and done through the
 // gate or by keeper's own act. It returns the tool turn, whether to stop
 // this answer's acts, and whether the window must start afresh.
-func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, bool) {
+func (s *Steward) one(ctx context.Context, it Item, p Proposed, obs *stewardSurprisal) (Turn, bool, bool) {
 	t := Turn{Seq: s.next(), Role: "tool", CallID: p.CallID, Act: p.Act}
 	s.heard = "" // what a hand gives from the world, if this is a hand's act
 	refuse := func(what string, r *Refusal) (Turn, bool, bool) {
 		s.guard.Refused(p, r)
+		if obs != nil && r.Count >= 2 {
+			obs.stallCount++
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: "refused:" + r.Rule,
+				Receipt: r.Why,
+			})
+		}
 		t.Text = RefusalText(what, r)
 		t.Stub = fmt.Sprintf("[beeKeeper] earlier: %s -> refused (%s)", p.Signature(), r.Rule)
 		s.record = append(s.record, fmt.Sprintf("%s -> refused by rule %s", p.Signature(), r.Rule))
@@ -635,16 +715,43 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	}
 	switch s.guard.See(p) {
 	case Afresh:
+		if obs != nil {
+			obs.stallCount++
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: "stall/afresh",
+				Receipt: p.Act + " was proposed repeatedly while withdrawn",
+			})
+		}
 		t.Text = "[beeKeeper] " + p.Act + " is withdrawn; the window starts afresh."
 		t.Stub = t.Text
 		s.say("proposed %s again while withdrawn: the window starts afresh", p.Signature())
 		return t, true, true
 	case Withhold:
+		if obs != nil {
+			obs.stallCount++
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: "stall/withdrawn",
+				Receipt: p.Act + " was withdrawn after repeated identical proposals",
+			})
+		}
 		r := &Refusal{Rule: "withdrawn", Why: p.Act + " is withdrawn from this window after repeats",
 			Lifts: "do something else; it comes back in a clean window", Count: 1}
 		s.say("proposed %s a third time: the act is withdrawn", p.Signature())
 		return refuse(p.Act, r)
 	case Nudged:
+		if obs != nil {
+			obs.stallCount++
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: "stall/repeat",
+				Receipt: "repeated identical proposal " + p.Signature(),
+			})
+		}
 		s.say("proposed %s again: nudged", p.Signature())
 	}
 	switch p.Act {
@@ -789,6 +896,43 @@ func (s *Steward) one(ctx context.Context, it Item, p Proposed) (Turn, bool, boo
 	}
 	if r.Refusal != nil {
 		s.guard.Refused(p, r.Refusal)
+	}
+	if obs != nil {
+		verify := isVerifyAct(p.Act) || call.Expect != nil
+		failed := r.Outcome == "failed" || r.Exit != 0
+		switch {
+		case verify && failed:
+			obs.verifyFailed++
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: r.Outcome,
+				Receipt: receiptSummary(r),
+			})
+		case verify && r.Worked() && r.Exit == 0:
+			obs.verifyFailed = 0
+			obs.stallCount = 0
+		case failed:
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: r.Outcome,
+				Receipt: receiptSummary(r),
+			})
+			obs.stallCount++
+		case r.Refusal != nil:
+			obs.failedAttempts = append(obs.failedAttempts, FailedAttempt{
+				Act:     p.Act,
+				Args:    p.Signature(),
+				Outcome: "refused:" + r.Refusal.Rule,
+				Receipt: receiptSummary(r),
+			})
+			if r.Refusal.Count >= 2 {
+				obs.stallCount++
+			}
+		case r.Worked() && !act.Reads:
+			obs.stallCount = 0
+		}
 	}
 	body := receiptText(r)
 	s.heard = worldText(r)

@@ -164,7 +164,7 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 	cctx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
 	c.ahead = a
-	q := engine.Request{Messages: msgs, Tools: c.tools, ToolChoice: "auto", Sampler: "rp", MaxTokens: c.room(msgs), Slot: c.Slot, Think: "off"}
+	q := engine.Request{Messages: msgs, Tools: c.tools, ToolChoice: "auto", Sampler: "rp", MaxTokens: c.room(msgs), Slot: c.Slot, Think: "off", ContextKey: c.ContextKey}
 	feed := a.rel.feed
 	if tok := c.OnToken; tok != nil {
 		feed = func(s string) { tok(s); a.rel.feed(s) }

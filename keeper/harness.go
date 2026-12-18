@@ -120,6 +120,15 @@ type HarnessConfig struct {
 	// goal/state document (e.g. STATE.md, PLAN.md, GOAL.md) used to re-anchor the
 	// model automatically if it falls into a local repetition loop.
 	GoalAnchor func() string
+	// Escalate configures code-gated System 1 -> System 2 surprisal escalation.
+	Escalate EscalateConfig
+	// DeepEngine optionally returns the System 2 ("deep") engine and model name
+	// for bounded deliberation steps. When nil and Escalate.Enabled is true,
+	// escalation routes through Engine() with Model=Escalate.DeepModel and an
+	// isolated ContextKey.
+	DeepEngine func() (eng engine.Engine, model string)
+	// OnEscalate, if set, is notified after each System 2 deliberation call.
+	OnEscalate func(EscalationEvent)
 }
 
 // Harness is beeKeeper's unified 3-band KV-cache-preserving interactive agent
@@ -386,6 +395,10 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	prevFailSig := ""
 	zeroProgStreak := 0
 	hypothesisResetDone := false
+	verifyFailedCount := 0
+	stallCount := 0
+	priorEscalations := 0
+	var failedAttempts []FailedAttempt
 	turnStart := time.Now()
 	var totalBudget time.Duration
 	if dl, ok := ctx.Deadline(); ok {
@@ -756,6 +769,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// (which otherwise clear seenIdentical) so neural repetition loops
 				// break on step 2 instead of cloning the same shell call forever.
 				consecutiveLoopDenials++
+				stallCount++
+				failedAttempts = append(failedAttempts, FailedAttempt{
+					Act:     tc.Function.Name,
+					Args:    tc.Function.Arguments,
+					Outcome: "stall/repeat",
+					Receipt: "repeated identical tool call",
+				})
 				seenIdentical[sig]++
 				res = ToolResult{
 					Output: fmt.Sprintf("loop guard: you JUST ran this exact %s call on the previous step — it already ran; do NOT repeat it. Move to a different step, change your command, or summarize your result now.", tc.Function.Name),
@@ -890,9 +910,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					lastFailSig = ""
 					prevFailSig = ""
 					newReadsSinceFail = 0
+					verifyFailedCount = 0
+					stallCount = 0
 				} else {
 					lastCheckFailed = true
 					lastCheckSummary = fmt.Sprintf("cmd=%q exit=%d", res.Check.Command, res.Check.ExitCode)
+					verifyFailedCount++
+					failedAttempts = append(failedAttempts, FailedAttempt{
+						Act:     tc.Function.Name,
+						Args:    res.Check.Command,
+						Outcome: fmt.Sprintf("exit=%d", res.Check.ExitCode),
+						Receipt: res.Check.Output,
+					})
 					failSpinCount = 0
 					failSpinNudged = false
 					// Mechanical zero-progress detector (v9): hash normalized failure lines.
@@ -1052,6 +1081,58 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 		if reanchoredThisStep {
 			continue
+		}
+		if ok, reason := ShouldEscalate(h.cfg.Escalate, EscalationSignals{
+			StallCount:        stallCount,
+			VerifyFailedCount: verifyFailedCount,
+			PriorEscalations:  priorEscalations,
+		}); ok {
+			deepCfg := h.cfg.Escalate
+			deepEng := eng
+			if h.cfg.DeepEngine != nil {
+				if de, dm := h.cfg.DeepEngine(); de != nil {
+					deepEng = de
+					if strings.TrimSpace(deepCfg.DeepModel) == "" && strings.TrimSpace(dm) != "" {
+						deepCfg.DeepModel = dm
+					}
+				}
+			}
+			deepKey := DeepContextKey(h.cfg.ContextKey, "turn", priorEscalations+1)
+			var constraints []string
+			if h.cfg.GoalAnchor != nil {
+				if ga := strings.TrimSpace(h.cfg.GoalAnchor()); ga != "" {
+					constraints = append(constraints, ga)
+				}
+			}
+			delib, pkt, derr := Deliberate(ctx, deepEng, deepCfg, deepKey, PacketInput{
+				Bee:            h.label,
+				Reason:         reason,
+				Goal:           openingGoal,
+				FailedAttempts: failedAttempts,
+				Constraints:    constraints,
+			})
+			if h.cfg.OnEscalate != nil {
+				h.cfg.OnEscalate(EscalationEvent{
+					Reason:       reason,
+					Model:        deepCfg.Normalized().DeepModel,
+					ContextKey:   deepKey,
+					Packet:       pkt,
+					Deliberation: delib,
+					Err:          derr,
+				})
+			}
+			if derr == nil {
+				priorEscalations++
+				verifyFailedCount = 0
+				stallCount = 0
+				h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("surprisal escalation (%s) -> deep guidance from %s", reason, delib.Model)})
+				if _, aerr := h.cfg.Store.Append(TreeNode{
+					Role:    "user",
+					Content: delib.FormatGuidance(),
+				}); aerr != nil {
+					return lastText, aerr
+				}
+			}
 		}
 		if pending := h.drainNudges(); len(pending) > 0 {
 			if err := h.injectNudges(pending); err != nil {

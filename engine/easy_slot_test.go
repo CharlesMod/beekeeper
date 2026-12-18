@@ -143,3 +143,53 @@ func TestEasyReadsNumericSSEComputeError(t *testing.T) {
 		t.Fatalf("rep = (Finish=%q, Cut=%q), want (cut, 500: Compute error.)", rep.Finish, rep.Cut)
 	}
 }
+
+func TestEasyPerRequestModelAndPriorityOverride(t *testing.T) {
+	var gotModel, gotPriority, gotCtxKey string
+	var gotCachePrompt bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel, _ = body["model"].(string)
+		gotCachePrompt, _ = body["cache_prompt"].(bool)
+		gotPriority = r.Header.Get("X-Easy-Priority")
+		gotCtxKey = r.Header.Get("X-Context-Key")
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	e := NewEasy(srv.URL, "")
+	e.Model = "bees"
+	e.Priority = "interactive"
+	e.Session = "fast:coder:1"
+
+	// Single deep/background override must not mutate Easy's fast defaults.
+	_, err := e.Chat(context.Background(), Request{
+		Messages:   []Message{{Role: "user", Content: "deliberate"}},
+		Model:      "molerat",
+		Priority:   "background",
+		ContextKey: "deep:coder:1",
+		NoCache:    true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Chat deep override: %v", err)
+	}
+	if gotModel != "molerat" || gotPriority != "background" || gotCtxKey != "deep:coder:1" || gotCachePrompt {
+		t.Fatalf("override headers/body = (model=%q priority=%q ctx=%q cache=%v), want (molerat, background, deep:coder:1, false)",
+			gotModel, gotPriority, gotCtxKey, gotCachePrompt)
+	}
+
+	// Next fast call still uses Easy's original fast model, priority, and cache_prompt=true.
+	_, err = e.Chat(context.Background(), Request{
+		Messages:   []Message{{Role: "user", Content: "continue"}},
+		ContextKey: "fast:coder:1",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Chat fast follow-up: %v", err)
+	}
+	if gotModel != "bees" || gotPriority != "interactive" || gotCtxKey != "fast:coder:1" || !gotCachePrompt {
+		t.Fatalf("fast call mutated = (model=%q priority=%q ctx=%q cache=%v), want (bees, interactive, fast:coder:1, true)",
+			gotModel, gotPriority, gotCtxKey, gotCachePrompt)
+	}
+}

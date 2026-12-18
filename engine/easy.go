@@ -415,7 +415,9 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		"id_slot":        ResolveSlot(q.Slot, q.PinSlot),
 		"stream_options": map[string]any{"include_usage": true},
 	}
-	if e.Model != "" {
+	if model := strings.TrimSpace(q.Model); model != "" {
+		body["model"] = model
+	} else if e.Model != "" {
 		body["model"] = e.Model
 	}
 	if cacheKey := strings.TrimSpace(q.ContextKey); cacheKey != "" {
@@ -448,6 +450,9 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if q.Sampler != "" {
 		r.Header.Set("X-Easy-Sampler", q.Sampler)
 	}
+	if p := strings.TrimSpace(q.Priority); p != "" {
+		r.Header.Set("X-Easy-Priority", p)
+	}
 	if q.ContextKey != "" {
 		r.Header.Set("X-Context-Key", q.ContextKey)
 		r.Header.Set("X-Hive-Session", q.ContextKey)
@@ -462,6 +467,9 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 			}
 			if q.Sampler != "" {
 				r.Header.Set("X-Easy-Sampler", q.Sampler)
+			}
+			if p := strings.TrimSpace(q.Priority); p != "" {
+				r.Header.Set("X-Easy-Priority", p)
 			}
 			if q.ContextKey != "" {
 				r.Header.Set("X-Context-Key", q.ContextKey)

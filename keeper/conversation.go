@@ -74,6 +74,20 @@ type Conversation struct {
 	// Think is her mind's reasoning on Say's calls ("off", "on"; "" the
 	// mind's own). A turn begun ahead (Ahead, Final) is a voice turn: off.
 	Think string
+	// ContextKey optionally sets X-Context-Key / X-Hive-Session on fast-tier
+	// calls so KV prefix affinity stays pinned across turns and deep escalations.
+	ContextKey string
+	// Escalate configures code-gated System 1 -> System 2 surprisal escalation.
+	Escalate EscalateConfig
+	// DeepEngine, when set, handles System 2 ("deep") deliberation calls.
+	// When nil and Escalate.Enabled is true, escalation routes through Mind.Engine
+	// with Model=Escalate.DeepModel and an isolated ContextKey.
+	DeepEngine engine.Engine
+	// PaceDeep, when set, classifies in code whether the incoming utterance
+	// warrants deep synthesis (e.g. social.ClassifyPace == Deep).
+	PaceDeep func(words string) bool
+	// OnEscalate, if set, is notified after each System 2 deliberation call.
+	OnEscalate func(EscalationEvent)
 
 	ahead    *ahead // the answer begun on the person's words so far, if any
 	th       *Thread
@@ -234,6 +248,60 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 	if !way.laid {
 		extra = c.bottom(words)
 	}
+	priorEscalations := 0
+	verifyFailedCount := 0
+	stallCount := 0
+	var failedAttempts []FailedAttempt
+	escalateNow := func(sig EscalationSignals, goal string) (string, bool) {
+		ok, reason := ShouldEscalate(c.Escalate, sig)
+		if !ok {
+			return "", false
+		}
+		deepEng := c.DeepEngine
+		if deepEng == nil && c.Mind != nil {
+			deepEng = c.Mind.Engine
+		}
+		deepKey := DeepContextKey(c.ContextKey, c.Name, priorEscalations+1)
+		pktIn := PacketInput{
+			Bee:            c.Name,
+			Reason:         reason,
+			Goal:           goal,
+			WorldPicture:   c.standing,
+			FailedAttempts: failedAttempts,
+		}
+		delib, pkt, derr := Deliberate(ctx, deepEng, c.Escalate, deepKey, pktIn)
+		if c.OnEscalate != nil {
+			c.OnEscalate(EscalationEvent{
+				Reason:       reason,
+				Model:        c.Escalate.Normalized().DeepModel,
+				ContextKey:   deepKey,
+				Packet:       pkt,
+				Deliberation: delib,
+				Err:          derr,
+			})
+		}
+		if derr != nil {
+			return "", false
+		}
+		priorEscalations++
+		verifyFailedCount = 0
+		stallCount = 0
+		c.guard.Reset()
+		return delib.FormatGuidance(), true
+	}
+	if way.first == nil && c.PaceDeep != nil && c.PaceDeep(words) {
+		if guidance, ok := escalateNow(EscalationSignals{
+			PaceDeep:         true,
+			PriorEscalations: priorEscalations,
+		}, words); ok {
+			if extra != "" {
+				extra += "\n" + guidance
+			} else {
+				extra = guidance
+			}
+			out("fact", "[beeKeeper] surprisal escalation (pace_deep) -> deep guidance injected")
+		}
+	}
 	text := words
 	if way.first != nil {
 		text = way.first.words // as her mind read them: the cached prefix stays hers
@@ -288,7 +356,7 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			tap = way.first.tap
 		} else {
 			q := engine.Request{Messages: msgs, Tools: c.tools,
-				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: way.think}
+				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: way.think, ContextKey: c.ContextKey}
 			if !tap.none() {
 				q.OnTool = tap.piece
 			}
@@ -372,12 +440,54 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 				streamed = true
 				continue
 			}
-			t, r := c.one(ctx, p)
+			t, r, gstep := c.one(ctx, p)
+			if gstep == Nudged || gstep == Withhold || gstep == Afresh {
+				stallCount++
+				failedAttempts = append(failedAttempts, FailedAttempt{
+					Act:     p.Act,
+					Args:    p.Signature(),
+					Outcome: "stall/repeat",
+					Receipt: "repeated proposal " + p.Signature(),
+				})
+			}
 			if r != nil {
 				tried[p.Act] = r.Outcome
 				c.stand(*r)
 				if r.Worked() {
 					worked[p.Act] = true
+				}
+				verify := isVerifyAct(p.Act)
+				failed := r.Outcome == "failed" || r.Exit != 0
+				switch {
+				case verify && failed:
+					verifyFailedCount++
+					failedAttempts = append(failedAttempts, FailedAttempt{
+						Act:     p.Act,
+						Args:    p.Signature(),
+						Outcome: r.Outcome,
+						Receipt: receiptSummary(*r),
+					})
+				case verify && r.Worked() && r.Exit == 0:
+					verifyFailedCount = 0
+					stallCount = 0
+				case failed:
+					stallCount++
+					failedAttempts = append(failedAttempts, FailedAttempt{
+						Act:     p.Act,
+						Args:    p.Signature(),
+						Outcome: r.Outcome,
+						Receipt: receiptSummary(*r),
+					})
+				case r.Refusal != nil:
+					failedAttempts = append(failedAttempts, FailedAttempt{
+						Act:     p.Act,
+						Args:    p.Signature(),
+						Outcome: "refused:" + r.Refusal.Rule,
+						Receipt: receiptSummary(*r),
+					})
+					if r.Refusal.Count >= 2 {
+						stallCount++
+					}
 				}
 				line := fmt.Sprintf("[beeKeeper] %s -> %s", p.Signature(), r.Outcome)
 				if r.HeldAs != "" && r.Challenge != "" {
@@ -427,6 +537,14 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			}
 			c.last = nil
 			return text, nil
+		}
+		if guidance, ok := escalateNow(EscalationSignals{
+			StallCount:        stallCount,
+			VerifyFailedCount: verifyFailedCount,
+			PriorEscalations:  priorEscalations,
+		}, words); ok {
+			c.add(Turn{Seq: c.th.Next(), Role: "user", Text: guidance})
+			out("fact", "[beeKeeper] surprisal escalation -> deep guidance injected")
 		}
 	}
 }
@@ -613,38 +731,39 @@ type Sayer interface {
 	Said(words string) error
 }
 
-func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
+func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt, Step) {
 	t := Turn{Seq: c.th.Next(), Role: "tool", CallID: p.CallID, Act: p.Act}
-	refuse := func(r *Refusal) (Turn, *Receipt) {
+	refuse := func(r *Refusal, step Step) (Turn, *Receipt, Step) {
 		c.guard.Refused(p, r)
 		t.Text = RefusalText(p.Act, r)
 		t.Stub = fmt.Sprintf("[beeKeeper] earlier: %s -> refused (%s)", p.Signature(), r.Rule)
-		return t, nil
+		return t, nil, step
 	}
 	if p.Refused != nil {
-		return refuse(p.Refused)
+		return refuse(p.Refused, Go)
 	}
-	switch c.guard.See(p) {
+	gstep := c.guard.See(p)
+	switch gstep {
 	case Afresh:
 		// A conversation's thread cannot be started afresh: it is the one
 		// history that cannot be recomputed. Its last step is a compaction.
 		c.loop = true
 		return refuse(&Refusal{Rule: "withdrawn", Why: p.Act + " is withdrawn after repeats; the window is compacted now",
-			Lifts: "answer the person with what you have", Count: 1})
+			Lifts: "answer the person with what you have", Count: 1}, gstep)
 	case Withhold:
 		return refuse(&Refusal{Rule: "withdrawn", Why: p.Act + " is withdrawn after repeats",
-			Lifts: "answer the person with what you have", Count: 1})
+			Lifts: "answer the person with what you have", Count: 1}, gstep)
 	}
 	if p.Act == "note" {
 		text, _ := p.Args["text"].(string)
 		if c.Memory != nil {
 			if _, err := c.Memory.Note(text, c.Situation); err != nil {
-				return refuse(&Refusal{Rule: "memory", Why: err.Error(), Lifts: "a shorter note", Count: 1})
+				return refuse(&Refusal{Rule: "memory", Why: err.Error(), Lifts: "a shorter note", Count: 1}, gstep)
 			}
 		}
 		t.Text = "[beeKeeper] noted on the pad, unchecked."
 		t.Stub = t.Text
-		return t, nil
+		return t, nil, gstep
 	}
 	act, _ := find(c.acts, p.Act)
 	speaker := c.Speaker
@@ -674,7 +793,7 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt) {
 	}
 	t.Text = body
 	t.Stub = stubOf(p.Signature(), r, len(r.Said), where)
-	return t, &r
+	return t, &r, gstep
 }
 
 type shareRefresher interface {

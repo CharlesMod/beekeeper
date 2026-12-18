@@ -100,6 +100,13 @@ type Request struct {
 	// or a Calyx focus trace) for sticky KV-cache affinity and RAM KV parking
 	// (sent as X-Context-Key and X-Hive-Session).
 	ContextKey string
+	// Model optionally overrides the engine client's default model/mind id for
+	// this single call (e.g. recruiting "molerat" / "deep" over a shared local
+	// llm.Gateway without mutating the fast client).
+	Model string
+	// Priority optionally overrides X-Easy-Priority for this single call
+	// (e.g. "background" for circadian Dreamer sleep consolidation).
+	Priority string
 	// Think turns the mind's reasoning on or off for this call alone: "off"
 	// for a voice turn, so her first words come first (the chat template's
 	// enable_thinking, which the engine passes through to the model server);

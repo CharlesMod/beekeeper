@@ -34,6 +34,18 @@ type One struct {
 	MaxTokens int
 	// Settings are read for what makes an answer broken (Repeats).
 	Settings Settings
+	// Model optionally routes this one-question call to a specific model/tier
+	// (e.g. "deep" or "molerat" over a shared local llm.Gateway).
+	Model string
+	// Priority optionally sets X-Easy-Priority for this one-question call
+	// (e.g. "background" for Dreamer circadian sleep replay).
+	Priority string
+	// ContextKey optionally sets X-Context-Key / X-Hive-Session to keep this
+	// call isolated from a resident fast thread's KV prefix.
+	ContextKey string
+	// NoCache disables prompt KV caching (cache_prompt=false) for ephemeral
+	// one-shot calls such as Dreamer consolidation or deep deliberation.
+	NoCache bool
 }
 
 // Datum is one piece of text given to read, laid as data with its source.
@@ -133,8 +145,17 @@ func (o *One) Ask(ctx context.Context, q Question) (json.RawMessage, engine.Repl
 		msgs := []engine.Message{{Role: "user", Content: look.Question}}
 		rep, err = o.Mind.do(ctx, q.Role, q.Item, 1, msgs, nil, func(ctx context.Context) (engine.Reply, error) { return lk.Look(ctx, look) })
 	} else {
-		req := engine.Request{Messages: []engine.Message{{Role: "system", Content: sys}, {Role: "user", Content: user}},
-			JSONSchema: q.Shape, Sampler: sampler, MaxTokens: max, Slot: o.Slot}
+		req := engine.Request{
+			Messages:   []engine.Message{{Role: "system", Content: sys}, {Role: "user", Content: user}},
+			JSONSchema: q.Shape,
+			Sampler:    sampler,
+			MaxTokens:  max,
+			Slot:       o.Slot,
+			Model:      o.Model,
+			Priority:   o.Priority,
+			ContextKey: o.ContextKey,
+			NoCache:    o.NoCache,
+		}
 		// Not passed on as it comes: one structured answer (a verdict, a
 		// reading) is JSON read whole by code, never words a person sees
 		// as they come (the call to the mind still streams).

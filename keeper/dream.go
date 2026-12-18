@@ -11,7 +11,33 @@ import (
 	mb "github.com/CharlesMod/bees/anatomy/mushroomBody"
 )
 
-const maxDreamPayloadBytes = 24 << 10 // 24 KiB safe byte budget per Dreamer pass
+const (
+	maxDreamPayloadBytes = 24 << 10 // 24 KiB safe byte budget per Dreamer pass
+	// DreamDeepModel is the default cognitive tier targeted by background
+	// Dreamer sleep consolidation passes.
+	DreamDeepModel = "deep"
+	// DreamPriority is sent as X-Easy-Priority for circadian Dreamer passes so
+	// waking traffic always preempts sleep replay.
+	DreamPriority = "background"
+)
+
+// NewDreamerOne constructs a keeper.One configured for circadian background
+// sleep consolidation targeting the deep cortex tier at background priority
+// with an isolated context key and NoCache=true.
+func NewDreamerOne(mind *Mind, slot int, settings Settings, deepModel string) *One {
+	if strings.TrimSpace(deepModel) == "" {
+		deepModel = DreamDeepModel
+	}
+	return &One{
+		Mind:       mind,
+		Slot:       slot,
+		Settings:   settings,
+		Model:      deepModel,
+		Priority:   DreamPriority,
+		ContextKey: "dreamer:deep",
+		NoCache:    true,
+	}
+}
 
 // DreamAskFn asks a dreaming mind to read the record since the last pass and
 // propose checked notes, retired notes, and a day line. When ctx is cancelled
@@ -112,12 +138,23 @@ var dreamPassShape = json.RawMessage(`{
 }`)
 
 // DreamOneAsk returns a DreamAskFn backed by keeper.One so the runner can ask
-// a bee's mind for a structured DreamPass on a day boundary without sharing the
-// conversation or steward slot.
+// the deep cortex tier for a structured DreamPass on a day boundary at
+// background priority without touching waking conversation KV caches.
 func DreamOneAsk(one *One) DreamAskFn {
 	if one == nil {
 		return nil
 	}
+	dreamOne := *one
+	if strings.TrimSpace(dreamOne.Model) == "" {
+		dreamOne.Model = DreamDeepModel
+	}
+	if strings.TrimSpace(dreamOne.Priority) == "" {
+		dreamOne.Priority = DreamPriority
+	}
+	if strings.TrimSpace(dreamOne.ContextKey) == "" {
+		dreamOne.ContextKey = "dreamer:deep"
+	}
+	dreamOne.NoCache = true
 	return func(ctx context.Context, d mb.Dreaming) (mb.DreamPass, error) {
 		if ctx.Err() != nil {
 			return mb.DreamPass{}, ctx.Err()
@@ -126,7 +163,7 @@ func DreamOneAsk(one *One) DreamAskFn {
 		if err != nil {
 			return mb.DreamPass{}, fmt.Errorf("marshal dreaming payload: %w", err)
 		}
-		raw, _, err := one.Ask(ctx, Question{
+		raw, _, err := dreamOne.Ask(ctx, Question{
 			Role:   "dreamer",
 			Item:   fmt.Sprintf("dream-%d-%d", chunk.From, chunk.To),
 			System: "You are the Dreamer pass reviewing one bee's record since her last dream. Propose concise notes that cite exact words from a non-model event, retire any checked notes the record contradicts, and write one plain line summarizing the day.",

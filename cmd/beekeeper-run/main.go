@@ -79,9 +79,11 @@ type conf struct {
 	BodyArgs  map[string][]string `json:"body_args,omitempty"` // more arguments for an adapter's body, by adapter
 	Bridge    string              `json:"bridge,omitempty"`
 	Standin   string              `json:"standin,omitempty"`
-	Engine    string              `json:"engine,omitempty"`
-	Token     string              `json:"token,omitempty"`
-	Model     string              `json:"model,omitempty"`
+	Engine     string              `json:"engine,omitempty"`
+	Token      string              `json:"token,omitempty"`
+	Model      string              `json:"model,omitempty"`
+	DeepEngine string              `json:"deep_engine,omitempty"`
+	DeepModel  string              `json:"deep_model,omitempty"`
 	WardenRow string              `json:"warden_row,omitempty"`
 	MemoryOff bool                `json:"memory_off,omitempty"`
 	Idle      int                 `json:"idle,omitempty"`
@@ -141,6 +143,8 @@ func main() {
 	fs.StringVar(&c.Engine, "engine", "http://127.0.0.1:47480", "easyEngine base URL (when not -standin)")
 	fs.StringVar(&c.Token, "token", os.Getenv("EASY_ENGINE_TOKEN"), "easyEngine token (when not -standin)")
 	fs.StringVar(&c.Model, "model", "", "the one model she may use on the engine (asked as prefer and can_use); default whatever it gives")
+	fs.StringVar(&c.DeepEngine, "deep-engine", "", "optional System 2 (deep) engine base URL for surprisal escalation and Dreamer; default routes over -engine with -deep-model")
+	fs.StringVar(&c.DeepModel, "deep-model", keeper.DefaultDeepModel, "System 2 (deep) model/alias for code-gated surprisal escalation")
 	fs.StringVar(&c.WardenRow, "warden-row", "", "ask the warden's rubric row NAME (warden/rubric/rows.json at the bee's module) of the real mind, case by case, and end")
 	fs.Func("memory", "off: her memory recalls nothing in this flight (an on/off pair from one bee folder)", func(v string) error {
 		c.MemoryOff = v == "off"
@@ -189,6 +193,8 @@ func main() {
 			pick("engine", &c.Engine, f.Engine)
 			pick("token", &c.Token, f.Token)
 			pick("model", &c.Model, f.Model)
+			pick("deep-engine", &c.DeepEngine, f.DeepEngine)
+			pick("deep-model", &c.DeepModel, f.DeepModel)
 			pick("leash-sock", &c.LeashSock, f.LeashSock)
 			pick("leash-key", &c.LeashKey, f.LeashKey)
 			pick("order", &c.Order, f.Order)
@@ -1313,7 +1319,30 @@ func run(c conf) (code int, err error) {
 		judgeNames = append(judgeNames, j.name)
 	}
 	judgeOne := &keeper.One{Mind: mind, Slot: oneSlot, Settings: set}
-	dreamOne = judgeOne
+	cortex := card.EffectiveCortex()
+	var deepEng engine.Engine
+	if c.DeepEngine != "" {
+		de := engine.NewEasy(c.DeepEngine, c.Token)
+		de.Model = c.DeepModel
+		deepEng = de
+	} else if c.Standin == "" {
+		deepEng = eng
+	}
+	escCfg := keeper.EscalateConfig{
+		Enabled:        cortex.Default == spine.CortexFast && cortex.Escalate == spine.CortexDeep && deepEng != nil,
+		DeepModel:      c.DeepModel,
+		StallThreshold: cortex.StallThreshold,
+		MaxPerItem:     2,
+	}
+	dreamMind := mind
+	if c.DeepEngine != "" && deepEng != nil {
+		dreamMind = &keeper.Mind{Engine: traced{deepEng, c.Window}, OnCall: mind.OnCall, OnAway: mind.OnAway}
+	}
+	dreamOne = keeper.NewDreamerOne(dreamMind, oneSlot, set, keeper.DreamDeepModel)
+	dreamOne.ContextKey = "dreamer:" + bee.Name
+	if escCfg.Enabled {
+		fmt.Printf("== cortex: default=%s escalate=%s stall_threshold=%d deep_model=%s\n", cortex.Default, cortex.Escalate, escCfg.StallThreshold, escCfg.Normalized().DeepModel)
+	}
 	judgedOnce := map[string]bool{}
 	// Her role's kit, read once: the files her card names, laid first in her window.
 	kitText, err := keeper.LoadKit(bee.Dir, kitPaths(role))
@@ -1323,7 +1352,9 @@ func run(c conf) (code int, err error) {
 	if kitText != "" {
 		fmt.Printf("== her kit: %d bytes laid first in her window\n", len(kitText))
 	}
+	ctxKey := bee.Name + ":" + role.Name
 	st := &keeper.Steward{Mind: mind, Judges: judgeNames, Kit: kitText, Cards: c.Cast,
+		ContextKey: ctxKey, Escalate: escCfg, DeepEngine: deepEng,
 		Agenda: agenda{Agenda: wire.Agenda{Store: store, Bee: bee.Name}, apply: apply},
 		Hands: hands{sp: sp, t: t, kinds: kinds, after: after, owner: ownerAtTerminal(sp), phone: phone,
 			becomes: func(r contracts.Reading) { qmu.Lock(); own = append(own, r); qmu.Unlock() },
@@ -1365,6 +1396,7 @@ func run(c conf) (code int, err error) {
 		}
 		cv := &keeper.Conversation{Mind: mind, Hands: st.Hands, Memory: st.Memory, Acts: answering(st.Acts),
 			Settings: set, Situation: st.Situation, Name: bee.Name + "/conversation",
+			ContextKey: ctxKey, Escalate: escCfg, DeepEngine: deepEng,
 			Door: "typed:keeper", Speaker: "keeper",
 			// her wake phrases come off a spoken turn before it is laid or kept
 			Wake: []string{"hey hive", "hey " + strings.ToLower(bee.Name)},
@@ -1942,7 +1974,9 @@ type priority struct {
 
 func (p priority) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	r.Header.Set("X-Easy-Priority", p.task)
+	if r.Header.Get("X-Easy-Priority") == "" {
+		r.Header.Set("X-Easy-Priority", p.task)
+	}
 	return p.next.RoundTrip(r)
 }
 
