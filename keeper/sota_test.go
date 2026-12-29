@@ -291,44 +291,76 @@ func TestHarnessAdaptiveThinkingAndCallToolUnwrap(t *testing.T) {
 	_ = siblingQueried
 }
 
-func TestVerbatimOpeningRequestSurvivesRepeatedCompaction(t *testing.T) {
+func TestVerbatimAskSelectionAndSurvivesRepeatedCompaction(t *testing.T) {
 	st, err := OpenSessionStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Greeting should be skipped in favor of substantive opening messages.
-	_, _ = st.Append(TreeNode{Role: "user", Content: "hello!"})
-	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Hi, how can I help?"})
+	// Realistic opening chitchat + status check before the real initial ask + follow-up requirement.
+	_, _ = st.Append(TreeNode{Role: "user", Content: "hey rocky, you online?"})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Online and ready."})
+	_, _ = st.Append(TreeNode{Role: "user", Content: "looks good"})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "What are we building?"})
 	const req1 = "Refactor the scheduler to be strictly event-driven with zero polling loops."
-	const req2 = "Preserve backwards-compatible CLI flags and keep standard library only."
+	const req2 = "Also preserve backwards-compatible CLI flags and keep standard library only."
 	_, _ = st.Append(TreeNode{Role: "user", Content: req1})
 	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Working on it."})
 	_, _ = st.Append(TreeNode{Role: "user", Content: req2})
 	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Noted."})
 	for i := 0; i < 4; i++ {
-		_, _ = st.Append(TreeNode{Role: "user", Content: "continue step"})
+		_, _ = st.Append(TreeNode{Role: "user", Content: "keep going"})
 		_, _ = st.Append(TreeNode{Role: "assistant", Content: "step done"})
 	}
 
-	c1 := st.CompactWithSummary("First summary of work done.")
-	if strings.Contains(c1, "hello!") {
-		t.Fatalf("trivial greeting should be skipped from verbatim opening block:\n%s", c1)
+	// 1. Satellite LLM classifier selects 1-based [3, 4] (req1 + req2) and pins them verbatim.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/arbiter" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"offers": []map[string]any{{
+					"frame": "sat1",
+					"cards": []map[string]any{{"id": "card0", "mib": 12288}},
+					"minds": []map[string]any{{
+						"name": "bees", "phase": "ready", "slots": 1, "ctx_per_slot": 131072,
+						"prefill_tok_s": 200, "decode_tok_s": 25,
+					}},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"ask_indices":[3,4]}`}}},
+		})
+	}))
+	defer srv.Close()
+
+	fc := NewFleetCompactor(srv.URL, nil)
+	idxs, err := fc.IdentifyAskIndices(context.Background(), st.RootUserMessages())
+	if err != nil {
+		t.Fatalf("IdentifyAskIndices: %v", err)
 	}
-	if !strings.Contains(c1, req1) || !strings.Contains(c1, req2) {
-		t.Fatalf("first compaction missing verbatim opening requests:\n%s", c1)
+	if len(idxs) != 2 || idxs[0] != 2 || idxs[1] != 3 {
+		t.Fatalf("expected 0-based [2, 3], got %v", idxs)
 	}
 
-	// Simulate a second compaction where an LLM compactor echoes/paraphrases the prior block.
-	_, _ = st.Append(TreeNode{Role: "user", Content: "Now audit remaining files."})
+	c1 := st.CompactWithSummaryAndAsk("First summary of work done.", idxs)
+	if strings.Contains(c1, "hey rocky") || strings.Contains(c1, "looks good") {
+		t.Fatalf("chitchat should not be in verbatim ask block:\n%s", c1)
+	}
+	if !strings.Contains(c1, req1) || !strings.Contains(c1, req2) {
+		t.Fatalf("first compaction missing verbatim ask messages:\n%s", c1)
+	}
+
+	// 2. Repeated compaction strips paraphrased anchor and re-pins verbatim from root.
+	_, _ = st.Append(TreeNode{Role: "user", Content: "Audit remaining files."})
 	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Audited."})
-	c2 := st.CompactWithSummary(openingAnchorHeader + "\n" + openingAnchorStart + "\nparaphrased degraded text\n" + openingAnchorEnd + "\n\nSecond summary.")
+	c2 := st.CompactWithSummaryAndAsk(openingAnchorHeader+"\n"+openingAnchorStart+"\nparaphrased degraded text\n"+openingAnchorEnd+"\n\nSecond summary.", idxs)
 	if strings.Contains(c2, "paraphrased degraded text") {
 		t.Fatalf("second compaction failed to strip paraphrased anchor:\n%s", c2)
 	}
 	if strings.Count(c2, openingAnchorHeader) != 1 {
-		t.Fatalf("expected exactly 1 verbatim opening header after repeated compaction, got:\n%s", c2)
+		t.Fatalf("expected exactly 1 verbatim ask header after repeated compaction, got:\n%s", c2)
 	}
 	if !strings.Contains(c2, req1) || !strings.Contains(c2, req2) {
-		t.Fatalf("second compaction lost true verbatim opening requests from root:\n%s", c2)
+		t.Fatalf("second compaction lost true verbatim ask messages from root:\n%s", c2)
 	}
 }

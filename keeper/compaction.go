@@ -644,6 +644,90 @@ func formatRecentTailForCompaction(nodes []TreeNode, maxChars int) string {
 	return strings.Join(lines, "\n")
 }
 
+// IdentifyAskIndices asks a fast idle satellite GPU to identify the 0-based
+// indices of the user messages in userMsgs that form "the ask" — the initial
+// task/request message plus any follow-up user messages that add requirements,
+// constraints, or scope changes. Only indices are returned so the caller pins
+// the exact verbatim text from SessionStore without any paraphrasing/telephoning.
+// Fast-paths 0/1 messages with zero network calls and falls back cleanly to
+// SelectAskIndicesHeuristic on any error.
+func (fc *FleetCompactor) IdentifyAskIndices(ctx context.Context, userMsgs []TreeNode) ([]int, error) {
+	if len(userMsgs) == 0 {
+		return nil, nil
+	}
+	if len(userMsgs) == 1 {
+		return []int{0}, nil
+	}
+	if fc == nil {
+		return SelectAskIndicesHeuristic(userMsgs, 4), nil
+	}
+	ictx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	workers, err := fc.DiscoverWorkers(ictx)
+	if err != nil || len(workers) == 0 {
+		return SelectAskIndicesHeuristic(userMsgs, 4), err
+	}
+	// Limit classification view to at most the first 24 user messages (clipped
+	// for classification only; the pinned text comes verbatim from SessionStore).
+	n := len(userMsgs)
+	if n > 24 {
+		n = 24
+	}
+	var b strings.Builder
+	b.WriteString("Below are numbered user messages from a coding/engineering conversation.\n")
+	b.WriteString("Identify the message containing the initial core task/ask, plus any follow-up user messages that add or refine requirements, constraints, preferences, or scope changes to include as \"the ask\".\n")
+	b.WriteString("Exclude pure chitchat, greetings, status pings, or one-word acknowledgements.\n")
+	b.WriteString("Reply with ONLY valid JSON of the form {\"ask_indices\":[...]} using 1-based message numbers (at most 5 numbers).\n\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "[%d] %s\n", i+1, firstLineClip(userMsgs[i].Content, 280))
+	}
+	out, cerr := fc.callWorker(ictx, workers[0], b.String(), 96)
+	if cerr != nil {
+		return SelectAskIndicesHeuristic(userMsgs, 4), cerr
+	}
+	parsed := parseAskIndicesJSON(out, len(userMsgs))
+	if len(parsed) == 0 {
+		return SelectAskIndicesHeuristic(userMsgs, 4), nil
+	}
+	return parsed, nil
+}
+
+func parseAskIndicesJSON(raw string, total int) []int {
+	s := strings.TrimSpace(raw)
+	if l := strings.IndexByte(s, '{'); l >= 0 {
+		if r := strings.LastIndexByte(s, '}'); r > l {
+			s = s[l : r+1]
+		}
+	}
+	var obj struct {
+		AskIndices []int `json:"ask_indices"`
+	}
+	if err := json.Unmarshal([]byte(s), &obj); err != nil {
+		// Also accept bare JSON array like [2, 4].
+		var arr []int
+		if lb := strings.IndexByte(raw, '['); lb >= 0 {
+			if rb := strings.LastIndexByte(raw, ']'); rb > lb {
+				_ = json.Unmarshal([]byte(raw[lb:rb+1]), &arr)
+			}
+		}
+		obj.AskIndices = arr
+	}
+	seen := map[int]bool{}
+	var out []int
+	for _, oneBased := range obj.AskIndices {
+		idx := oneBased - 1
+		if idx >= 0 && idx < total && !seen[idx] {
+			seen[idx] = true
+			out = append(out, idx)
+			if len(out) >= 5 {
+				break
+			}
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 // MaybePrewarm speculatively pings configured compaction frames in the
 // background once prompt utilization crosses 60%, throttled by a 5-min cooldown.
 func (fc *FleetCompactor) MaybePrewarm(ctx context.Context) {

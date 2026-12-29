@@ -326,11 +326,22 @@ func (h *Harness) CompactWithContext(ctx context.Context) string {
 	}
 	if h.cfg.Compactor != nil {
 		nodes := h.cfg.Store.Path()
+		userMsgs := h.cfg.Store.RootUserMessages()
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		var askIndices []int
+		var wg sync.WaitGroup
+		if len(userMsgs) >= 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				askIndices, _ = h.cfg.Compactor.IdentifyAskIndices(cctx, userMsgs)
+			}()
+		}
 		summary, via, err := h.cfg.Compactor.CompactNodesWithDraft(cctx, nodes)
+		wg.Wait()
 		cancel()
 		if err == nil && summary != "" {
-			saved := h.cfg.Store.CompactWithSummary(appendTodos(summary))
+			saved := h.cfg.Store.CompactWithSummaryAndAsk(appendTodos(summary), askIndices)
 			if via != "" {
 				h.Emit(Event{Kind: "fact", Text: "compacted via " + via + ": " + firstLineClip(saved, 80)})
 			}

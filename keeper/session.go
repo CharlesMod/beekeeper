@@ -504,28 +504,10 @@ func (s *SessionStore) Messages() []engine.Message {
 }
 
 const (
-	openingAnchorHeader = "## Original Request (verbatim — preserved across compaction)"
-	openingAnchorStart  = "<original_request>"
-	openingAnchorEnd    = "</original_request>"
+	openingAnchorHeader = "## The Ask (verbatim — preserved across compaction)"
+	openingAnchorStart  = "<the_ask>"
+	openingAnchorEnd    = "</the_ask>"
 )
-
-func isTrivialGreeting(text string) bool {
-	s := strings.ToLower(strings.TrimSpace(text))
-	s = strings.Trim(s, " \t\r\n.,!?;:~-_`'\"()[]")
-	if s == "" {
-		return true
-	}
-	switch s {
-	case "hi", "hello", "hey", "hiya", "yo", "sup", "howdy",
-		"good morning", "good afternoon", "good evening",
-		"morning", "evening", "ping", "test", "testing",
-		"ok", "okay", "k", "yes", "no", "yep", "nope",
-		"thanks", "thank you", "thx", "ty", "cool", "great", "nice",
-		"hello there", "hi there", "hey there":
-		return true
-	}
-	return false
-}
 
 func stripOpeningAnchorBlock(summary string) string {
 	for {
@@ -546,20 +528,13 @@ func stripOpeningAnchorBlock(summary string) string {
 	return summary
 }
 
-// VerbatimOpeningBlock walks the active branch all the way to the true root
-// (ignoring intermediate compact nodes) and returns the first maxMessages
-// substantive user messages verbatim (skipping trivial greetings and synthetic
-// harness nudges) so long-horizon requirements never degrade across repeated
-// compactions.
-func (s *SessionStore) VerbatimOpeningBlock(maxMessages, maxChars int) string {
+// RootUserMessages walks the active branch all the way back to the true root
+// (past any intermediate compact nodes) and returns all real user messages
+// (skipping empty strings and synthetic harness nudges starting with "[")
+// in chronological order.
+func (s *SessionStore) RootUserMessages() []TreeNode {
 	if s == nil {
-		return ""
-	}
-	if maxMessages <= 0 {
-		maxMessages = 2
-	}
-	if maxChars <= 0 {
-		maxChars = 1600
+		return nil
 	}
 	s.mu.Lock()
 	var rev []TreeNode
@@ -574,15 +549,98 @@ func (s *SessionStore) VerbatimOpeningBlock(maxMessages, maxChars int) string {
 	}
 	s.mu.Unlock()
 
-	var picked []string
-	used := 0
-	for i := len(rev) - 1; i >= 0 && len(picked) < maxMessages; i-- {
+	var out []TreeNode
+	for i := len(rev) - 1; i >= 0; i-- {
 		n := rev[i]
 		if n.Role != "user" {
 			continue
 		}
 		txt := strings.TrimSpace(n.Content)
-		if txt == "" || strings.HasPrefix(txt, "[") || isTrivialGreeting(txt) {
+		if txt == "" || strings.HasPrefix(txt, "[") {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// SelectAskIndicesHeuristic identifies the user message containing the initial
+// task/ask plus substantive follow-up requirement/scope messages when no LLM
+// satellite is available to classify indices.
+func SelectAskIndicesHeuristic(msgs []TreeNode, maxCount int) []int {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if len(msgs) == 1 {
+		return []int{0}
+	}
+	if maxCount <= 0 {
+		maxCount = 4
+	}
+	isSubstantiveAsk := func(raw string) bool {
+		t := strings.TrimSpace(raw)
+		if len(t) >= 40 {
+			return true
+		}
+		low := strings.ToLower(t)
+		// Short messages with concrete action/constraint language still count as an ask.
+		for _, cue := range []string{
+			"fix ", "add ", "build ", "create ", "implement ", "refactor ", "make ",
+			"update ", "change ", "remove ", "delete ", "cap ", "limit ", "use ",
+			"don't ", "do not ", "never ", "always ", "also ", "instead ", "only ",
+			"keep ", "switch ", "test ", "run ", "check ", "port ", "merge ",
+			"/", "```", ".go", ".py", ".ts", ".js", ".md",
+		} {
+			if strings.Contains(low, cue) && len(t) >= 14 {
+				return true
+			}
+		}
+		return false
+	}
+
+	var picked []int
+	for i, m := range msgs {
+		if isSubstantiveAsk(m.Content) {
+			picked = append(picked, i)
+			if len(picked) >= maxCount {
+				break
+			}
+		}
+	}
+	if len(picked) == 0 {
+		return []int{0}
+	}
+	return picked
+}
+
+// FormatVerbatimAskBlock formats the selected user messages verbatim (never
+// paraphrased or telephoned) into a delimited block pinned at the top of
+// compacted summaries.
+func FormatVerbatimAskBlock(msgs []TreeNode, indices []int, maxChars int) string {
+	if len(msgs) == 0 || len(indices) == 0 {
+		return ""
+	}
+	if maxChars <= 0 {
+		maxChars = 2200
+	}
+	seen := map[int]bool{}
+	var valid []int
+	for _, idx := range indices {
+		if idx >= 0 && idx < len(msgs) && !seen[idx] {
+			seen[idx] = true
+			valid = append(valid, idx)
+		}
+	}
+	if len(valid) == 0 {
+		return ""
+	}
+	sort.Ints(valid)
+
+	var parts []string
+	used := 0
+	for _, idx := range valid {
+		txt := strings.TrimSpace(msgs[idx].Content)
+		if txt == "" {
 			continue
 		}
 		rem := maxChars - used
@@ -592,31 +650,51 @@ func (s *SessionStore) VerbatimOpeningBlock(maxMessages, maxChars int) string {
 		if len(txt) > rem {
 			txt = clipString(txt, rem)
 		}
-		picked = append(picked, txt)
+		parts = append(parts, txt)
 		used += len(txt)
 	}
-	if len(picked) == 0 {
+	if len(parts) == 0 {
 		return ""
 	}
-	return openingAnchorHeader + "\n" + openingAnchorStart + "\n" + strings.Join(picked, "\n---\n") + "\n" + openingAnchorEnd
+	return openingAnchorHeader + "\n" + openingAnchorStart + "\n" + strings.Join(parts, "\n---\n") + "\n" + openingAnchorEnd
 }
 
-// CompactWithSummary appends an externally produced (e.g. cross-frame GPU
-// compacted) summary as a compact node on the active branch, pinning the
-// earliest substantive user messages verbatim at the top so they never
-// telephone across repeated compactions.
-func (s *SessionStore) CompactWithSummary(summary string) string {
+// VerbatimOpeningBlock returns the verbatim "The Ask" block from root user
+// messages using the heuristic selector (pass explicit indices to
+// VerbatimAskBlock when identified by a satellite LLM).
+func (s *SessionStore) VerbatimOpeningBlock(maxMessages, maxChars int) string {
+	msgs := s.RootUserMessages()
+	return FormatVerbatimAskBlock(msgs, SelectAskIndicesHeuristic(msgs, maxMessages), maxChars)
+}
+
+// CompactWithSummaryAndAsk appends a compacted summary while pinning the
+// identified user "ask" messages verbatim directly from the true branch root
+// (stripping any previously echoed anchor so repeated compactions never
+// telephone or duplicate the ask). If askIndices is empty, falls back to
+// SelectAskIndicesHeuristic.
+func (s *SessionStore) CompactWithSummaryAndAsk(summary string, askIndices []int) string {
 	summary = strings.TrimSpace(stripOpeningAnchorBlock(summary))
 	if summary == "" {
 		return ""
 	}
-	anchor := s.VerbatimOpeningBlock(2, 1600)
+	userMsgs := s.RootUserMessages()
+	if len(askIndices) == 0 {
+		askIndices = SelectAskIndicesHeuristic(userMsgs, 4)
+	}
+	anchor := FormatVerbatimAskBlock(userMsgs, askIndices, 2200)
 	if anchor != "" {
 		summary = anchor + "\n\n" + summary
 	}
 	summary = clipString(summary, 9600)
 	_, _ = s.Append(TreeNode{Role: "compact", Content: summary})
 	return summary
+}
+
+// CompactWithSummary appends an externally produced (e.g. cross-frame GPU
+// compacted) summary as a compact node on the active branch, pinning the
+// identified ask messages verbatim at the top.
+func (s *SessionStore) CompactWithSummary(summary string) string {
+	return s.CompactWithSummaryAndAsk(summary, nil)
 }
 
 // Compact summarizes older nodes on the active branch into a single compact
