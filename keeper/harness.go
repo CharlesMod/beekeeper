@@ -388,7 +388,13 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	consecutiveLoopDenials := 0
 	loopReanchors := 0
 	_, healthyHeadID := h.cfg.Store.Branch()
-	openingGoal := extractLongTermGoal(h.cfg.Store.Path(), userPrompt)
+	openingGoal := ""
+	if h.cfg.Store != nil {
+		openingGoal = h.cfg.Store.VerbatimOpeningBlock(2, 1200)
+	}
+	if openingGoal == "" {
+		openingGoal = extractLongTermGoal(h.cfg.Store.Path(), userPrompt)
+	}
 	readSpans := map[string][][2]int{} // file path -> line spans already read since last edit
 	editedFiles := map[string]bool{}   // files modified via edit_file/write_file this turn
 	checkedCmds := make([]string, 0, 8)

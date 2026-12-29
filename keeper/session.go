@@ -503,14 +503,118 @@ func (s *SessionStore) Messages() []engine.Message {
 	return msgs
 }
 
+const (
+	openingAnchorHeader = "## Original Request (verbatim — preserved across compaction)"
+	openingAnchorStart  = "<original_request>"
+	openingAnchorEnd    = "</original_request>"
+)
+
+func isTrivialGreeting(text string) bool {
+	s := strings.ToLower(strings.TrimSpace(text))
+	s = strings.Trim(s, " \t\r\n.,!?;:~-_`'\"()[]")
+	if s == "" {
+		return true
+	}
+	switch s {
+	case "hi", "hello", "hey", "hiya", "yo", "sup", "howdy",
+		"good morning", "good afternoon", "good evening",
+		"morning", "evening", "ping", "test", "testing",
+		"ok", "okay", "k", "yes", "no", "yep", "nope",
+		"thanks", "thank you", "thx", "ty", "cool", "great", "nice",
+		"hello there", "hi there", "hey there":
+		return true
+	}
+	return false
+}
+
+func stripOpeningAnchorBlock(summary string) string {
+	for {
+		start := strings.Index(summary, openingAnchorHeader)
+		if start < 0 {
+			break
+		}
+		endRel := strings.Index(summary[start:], openingAnchorEnd)
+		if endRel < 0 {
+			break
+		}
+		end := start + endRel + len(openingAnchorEnd)
+		for end < len(summary) && (summary[end] == '\n' || summary[end] == '\r') {
+			end++
+		}
+		summary = strings.TrimSpace(summary[:start] + summary[end:])
+	}
+	return summary
+}
+
+// VerbatimOpeningBlock walks the active branch all the way to the true root
+// (ignoring intermediate compact nodes) and returns the first maxMessages
+// substantive user messages verbatim (skipping trivial greetings and synthetic
+// harness nudges) so long-horizon requirements never degrade across repeated
+// compactions.
+func (s *SessionStore) VerbatimOpeningBlock(maxMessages, maxChars int) string {
+	if s == nil {
+		return ""
+	}
+	if maxMessages <= 0 {
+		maxMessages = 2
+	}
+	if maxChars <= 0 {
+		maxChars = 1600
+	}
+	s.mu.Lock()
+	var rev []TreeNode
+	cur := s.heads[s.branch]
+	for cur != "" {
+		n := s.nodes[cur]
+		if n == nil {
+			break
+		}
+		rev = append(rev, *n)
+		cur = n.ParentID
+	}
+	s.mu.Unlock()
+
+	var picked []string
+	used := 0
+	for i := len(rev) - 1; i >= 0 && len(picked) < maxMessages; i-- {
+		n := rev[i]
+		if n.Role != "user" {
+			continue
+		}
+		txt := strings.TrimSpace(n.Content)
+		if txt == "" || strings.HasPrefix(txt, "[") || isTrivialGreeting(txt) {
+			continue
+		}
+		rem := maxChars - used
+		if rem <= 40 {
+			break
+		}
+		if len(txt) > rem {
+			txt = clipString(txt, rem)
+		}
+		picked = append(picked, txt)
+		used += len(txt)
+	}
+	if len(picked) == 0 {
+		return ""
+	}
+	return openingAnchorHeader + "\n" + openingAnchorStart + "\n" + strings.Join(picked, "\n---\n") + "\n" + openingAnchorEnd
+}
+
 // CompactWithSummary appends an externally produced (e.g. cross-frame GPU
-// compacted) summary as a compact node on the active branch.
+// compacted) summary as a compact node on the active branch, pinning the
+// earliest substantive user messages verbatim at the top so they never
+// telephone across repeated compactions.
 func (s *SessionStore) CompactWithSummary(summary string) string {
-	summary = strings.TrimSpace(summary)
+	summary = strings.TrimSpace(stripOpeningAnchorBlock(summary))
 	if summary == "" {
 		return ""
 	}
-	summary = clipString(summary, 8000)
+	anchor := s.VerbatimOpeningBlock(2, 1600)
+	if anchor != "" {
+		summary = anchor + "\n\n" + summary
+	}
+	summary = clipString(summary, 9600)
 	_, _ = s.Append(TreeNode{Role: "compact", Content: summary})
 	return summary
 }
@@ -555,9 +659,7 @@ func (s *SessionStore) Compact() string {
 		tail = formatRecentTailForCompaction(path[tailStart:], 2800)
 	}
 	summary := combineSummaryAndTail(head, tail)
-	summary = clipString(summary, 6400)
-	_, _ = s.Append(TreeNode{Role: "compact", Content: summary})
-	return summary
+	return s.CompactWithSummary(summary)
 }
 
 // SaveCheckpoint snapshots a file before mutating it so Undo can revert cleanly.

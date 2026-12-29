@@ -290,3 +290,45 @@ func TestHarnessAdaptiveThinkingAndCallToolUnwrap(t *testing.T) {
 	}
 	_ = siblingQueried
 }
+
+func TestVerbatimOpeningRequestSurvivesRepeatedCompaction(t *testing.T) {
+	st, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Greeting should be skipped in favor of substantive opening messages.
+	_, _ = st.Append(TreeNode{Role: "user", Content: "hello!"})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Hi, how can I help?"})
+	const req1 = "Refactor the scheduler to be strictly event-driven with zero polling loops."
+	const req2 = "Preserve backwards-compatible CLI flags and keep standard library only."
+	_, _ = st.Append(TreeNode{Role: "user", Content: req1})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Working on it."})
+	_, _ = st.Append(TreeNode{Role: "user", Content: req2})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Noted."})
+	for i := 0; i < 4; i++ {
+		_, _ = st.Append(TreeNode{Role: "user", Content: "continue step"})
+		_, _ = st.Append(TreeNode{Role: "assistant", Content: "step done"})
+	}
+
+	c1 := st.CompactWithSummary("First summary of work done.")
+	if strings.Contains(c1, "hello!") {
+		t.Fatalf("trivial greeting should be skipped from verbatim opening block:\n%s", c1)
+	}
+	if !strings.Contains(c1, req1) || !strings.Contains(c1, req2) {
+		t.Fatalf("first compaction missing verbatim opening requests:\n%s", c1)
+	}
+
+	// Simulate a second compaction where an LLM compactor echoes/paraphrases the prior block.
+	_, _ = st.Append(TreeNode{Role: "user", Content: "Now audit remaining files."})
+	_, _ = st.Append(TreeNode{Role: "assistant", Content: "Audited."})
+	c2 := st.CompactWithSummary(openingAnchorHeader + "\n" + openingAnchorStart + "\nparaphrased degraded text\n" + openingAnchorEnd + "\n\nSecond summary.")
+	if strings.Contains(c2, "paraphrased degraded text") {
+		t.Fatalf("second compaction failed to strip paraphrased anchor:\n%s", c2)
+	}
+	if strings.Count(c2, openingAnchorHeader) != 1 {
+		t.Fatalf("expected exactly 1 verbatim opening header after repeated compaction, got:\n%s", c2)
+	}
+	if !strings.Contains(c2, req1) || !strings.Contains(c2, req2) {
+		t.Fatalf("second compaction lost true verbatim opening requests from root:\n%s", c2)
+	}
+}
