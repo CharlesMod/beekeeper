@@ -16,11 +16,12 @@ import (
 
 // Message is one message of the common chat-completions shape.
 type Message struct {
-	Role       string     `json:"role"` // system, user, assistant, tool
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role             string     `json:"role"` // system, user, assistant, tool
+	Content          string     `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Name             string     `json:"name,omitempty"`
 	// Parts, when set, are sent as the content array in place of Content:
 	// text and picture parts in one message.
 	Parts []Part `json:"-"`
@@ -112,6 +113,17 @@ type Request struct {
 	// enable_thinking, which the engine passes through to the model server);
 	// "on"; "" leaves the mind's own setting.
 	Think string
+	// ReasoningEffort sets OpenAI/llama.cpp reasoning_effort ("off", "low",
+	// "medium", "high") for this call when non-empty.
+	ReasoningEffort string
+	// PreserveThinking, when non-nil, explicitly sets chat_template_kwargs.preserve_thinking
+	// so multi-turn thinking traces do not invalidate the KV prefix across turns.
+	PreserveThinking *bool
+	// StrictFrame, when true, sends X-Hive-Frame-Strict: 1 so a frame-pinned
+	// satellite call never silently falls back onto the primary/flagship frame.
+	StrictFrame bool
+	// OnReasoning, when set, receives each streamed reasoning/thinking delta.
+	OnReasoning func(delta string) `json:"-"`
 	// OnTool, when set, is told each piece of a call the model makes as it
 	// streams: the call's index in the answer, a piece of its name, a piece
 	// of its arguments' JSON. (So an act that carries her words, such as

@@ -24,6 +24,7 @@ type TreeNode struct {
 	Branch     string            `json:"branch"`
 	Role       string            `json:"role"` // "user", "assistant", "tool", "compact"
 	Content    string            `json:"content,omitempty"`
+	Reasoning  string            `json:"reasoning,omitempty"`
 	ToolCalls  []engine.ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string            `json:"tool_call_id,omitempty"`
 	ToolName   string            `json:"tool_name,omitempty"`
@@ -489,7 +490,12 @@ func (s *SessionStore) Messages() []engine.Message {
 		case "user":
 			msgs = append(msgs, engine.Message{Role: "user", Content: n.Content})
 		case "assistant":
-			msgs = append(msgs, engine.Message{Role: "assistant", Content: n.Content, ToolCalls: n.ToolCalls})
+			msgs = append(msgs, engine.Message{
+				Role:             "assistant",
+				Content:          n.Content,
+				ReasoningContent: n.Reasoning,
+				ToolCalls:        n.ToolCalls,
+			})
 		case "tool":
 			msgs = append(msgs, engine.Message{Role: "tool", Content: n.Content, ToolCallID: n.ToolCallID, Name: n.ToolName})
 		}

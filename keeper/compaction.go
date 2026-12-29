@@ -66,7 +66,8 @@ func draftFingerprint(nodes []TreeNode) string {
 type FleetCompactor struct {
 	GatewayURL       string   // e.g. http://127.0.0.1:47535
 	Token            string   // optional bearer token
-	PreferredFrames  []string // e.g. ["poe", "epona"]; empty means any remote ready GPU frame
+	PreferredFrames  []string // optional preferred satellite frame names; empty means any non-primary ready GPU frame
+	ExcludeFrame     string   // active primary/flagship execution frame to avoid contending with (dynamically updated by Harness)
 	Parallel         bool     // enable 2+ GPU frame map-reduce (default true)
 	Prewarm          bool     // enable anticipatory background compaction at 65% ctx (default true)
 	MinParallelChars int      // default 20000
@@ -78,6 +79,18 @@ type FleetCompactor struct {
 	prewarmLastAt map[string]time.Time
 	draft         *compactionDraft
 	specInFlight  chan struct{}
+}
+
+// SetExcludeFrame updates the active primary/flagship execution frame so
+// background and map-reduce compaction always prefers idle satellite GPUs
+// without evicting the primary conversation's KV cache.
+func (fc *FleetCompactor) SetExcludeFrame(frame string) {
+	if fc == nil {
+		return
+	}
+	fc.mu.Lock()
+	fc.ExcludeFrame = strings.TrimSpace(frame)
+	fc.mu.Unlock()
 }
 
 // NewFleetCompactor creates a FleetCompactor configured for the local Hive gateway.
@@ -174,27 +187,37 @@ func (fc *FleetCompactor) DiscoverWorkers(ctx context.Context) ([]CompactionWork
 	if err := json.NewDecoder(resp.Body).Decode(&arb); err != nil {
 		return nil, err
 	}
-	return selectCompactionWorkers(arb, fc.PreferredFrames), nil
+	fc.mu.Lock()
+	excl := fc.ExcludeFrame
+	fc.mu.Unlock()
+	return selectCompactionWorkersWithExclude(arb, fc.PreferredFrames, excl), nil
 }
 
 func selectCompactionWorkers(arb arbiterPayload, preferred []string) []CompactionWorker {
+	return selectCompactionWorkersWithExclude(arb, preferred, "")
+}
+
+func selectCompactionWorkersWithExclude(arb arbiterPayload, preferred []string, excludeFrame string) []CompactionWorker {
 	prefOrder := map[string]int{}
 	for i, f := range preferred {
 		if low := strings.ToLower(strings.TrimSpace(f)); low != "" {
 			prefOrder[low] = i
 		}
 	}
-	localLow := strings.ToLower(strings.TrimSpace(arb.Frame))
+	avoidLow := strings.ToLower(strings.TrimSpace(excludeFrame))
+	if avoidLow == "" {
+		avoidLow = strings.ToLower(strings.TrimSpace(arb.Frame))
+	}
 
 	entries := arb.Offers
 	if len(entries) == 0 {
 		entries = arb.Frames
 	}
-	var remoteGPU []CompactionWorker
-	var localGPU []CompactionWorker
+	var satelliteGPU []CompactionWorker
+	var primaryGPU []CompactionWorker
 	for _, f := range entries {
 		low := strings.ToLower(strings.TrimSpace(f.Frame))
-		isLocal := localLow != "" && low == localLow
+		isPrimary := avoidLow != "" && low == avoidLow
 		vramTotal, vramUsed := f.vramGiB()
 		var best *CompactionWorker
 		for _, m := range f.Minds {
@@ -233,23 +256,44 @@ func selectCompactionWorkers(arb arbiterPayload, preferred []string) []Compactio
 			}
 		}
 		if best != nil {
-			if isLocal {
-				localGPU = append(localGPU, *best)
+			if isPrimary {
+				primaryGPU = append(primaryGPU, *best)
 			} else {
-				remoteGPU = append(remoteGPU, *best)
+				satelliteGPU = append(satelliteGPU, *best)
 			}
 		}
 	}
-	// Prefer remote ready GPU frames so background compaction never contends with
-	// the local frame's active chat GPU; only use local if explicitly preferred
-	// and no remote ready GPU frames exist.
-	readyGPU := remoteGPU
-	if len(readyGPU) == 0 && len(localGPU) > 0 && len(prefOrder) > 0 {
-		for _, lw := range localGPU {
+	// Prefer non-primary ready GPU frames so background compaction never contends
+	// with the active chat/flagship GPU; only use the primary frame if explicitly
+	// preferred and no satellite ready GPU frames exist.
+	readyGPU := satelliteGPU
+	if len(readyGPU) == 0 && len(primaryGPU) > 0 && len(prefOrder) > 0 {
+		for _, lw := range primaryGPU {
 			if _, ok := prefOrder[strings.ToLower(lw.Frame)]; ok {
 				readyGPU = append(readyGPU, lw)
 			}
 		}
+	}
+
+	// Filter out severely degraded straggler cards (e.g. <10 tok/s decode) when
+	// healthier GPU satellites (>=15 tok/s) are ready so parallel map-reduce is
+	// never bottlenecked by a straggler.
+	hasHealthyFast := false
+	for _, w := range readyGPU {
+		if w.DecodeTokS >= 15.0 {
+			hasHealthyFast = true
+			break
+		}
+	}
+	if hasHealthyFast {
+		filtered := readyGPU[:0]
+		for _, w := range readyGPU {
+			if w.DecodeTokS > 0 && w.DecodeTokS < 10.0 {
+				continue
+			}
+			filtered = append(filtered, w)
+		}
+		readyGPU = filtered
 	}
 
 	sort.Slice(readyGPU, func(i, j int) bool {
@@ -363,6 +407,7 @@ func (fc *FleetCompactor) callWorker(ctx context.Context, w CompactionWorker, pr
 	eng.Model = w.Mind
 	eng.Priority = "worker"
 	eng.Frame = w.Frame
+	eng.StrictFrame = true
 	if fc.Client != nil {
 		eng.Client = fc.Client
 	}

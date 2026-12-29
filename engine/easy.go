@@ -21,14 +21,17 @@ import (
 // llama-server, whose served n_ctx is then the share). It speaks the
 // engine's attach, its proxy's chat route, and its refusals.
 type Easy struct {
-	Base     string // e.g. http://127.0.0.1:47535 or http://127.0.0.1:47610/minds/bees
-	Token    string // a bearer token, for a non-loopback engine
-	Model    string // optional OpenAI model/mind id (for generic /v1 endpoints such as Hive gateway)
-	Priority string // optional X-Easy-Priority value (e.g. "keeper", "interactive", "worker", "background")
-	Frame    string // optional X-Hive-Frame pin (e.g. "sprinter", "poe", "epona"; empty or "fastest" lets arbiter choose)
-	Fallback string // optional X-Hive-Fallback role/mind for automatic failover when primary frame yields
-	Session  string // optional X-Hive-Session / prompt_cache_key for KV-cache stickiness across routed frames
-	Client   *http.Client
+	Base             string // e.g. http://127.0.0.1:47535 or http://127.0.0.1:47610/minds/bees
+	Token            string // a bearer token, for a non-loopback engine
+	Model            string // optional OpenAI model/mind id (for generic /v1 endpoints such as Hive gateway)
+	Priority         string // optional X-Easy-Priority value (e.g. "keeper", "interactive", "worker", "background")
+	Frame            string // optional X-Hive-Frame pin (e.g. "sprinter", "poe", "epona"; empty or "fastest" lets arbiter choose)
+	StrictFrame      bool   // when true (and Frame is set), sends X-Hive-Frame-Strict: 1 so satellite calls never fall back onto the flagship
+	Fallback         string // optional X-Hive-Fallback role/mind for automatic failover when primary frame yields
+	Session          string // optional X-Hive-Session / prompt_cache_key for KV-cache stickiness across routed frames
+	ReasoningEffort  string // optional default reasoning_effort ("off", "low", "medium", "high")
+	PreserveThinking bool   // when true, defaults chat_template_kwargs.preserve_thinking=true for KV-cache hits
+	Client           *http.Client
 
 	mu      sync.Mutex
 	share   Share
@@ -100,6 +103,9 @@ func (e *Easy) req(ctx context.Context, method, path string, body any) (*http.Re
 	}
 	if f := strings.TrimSpace(e.Frame); f != "" && !strings.EqualFold(f, "fastest") {
 		r.Header.Set("X-Hive-Frame", f)
+		if e.StrictFrame {
+			r.Header.Set("X-Hive-Frame-Strict", "1")
+		}
 	}
 	if fb := strings.TrimSpace(e.Fallback); fb != "" && !strings.EqualFold(fb, "none") {
 		r.Header.Set("X-Hive-Fallback", fb)
@@ -437,15 +443,41 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if len(q.JSONSchema) > 0 {
 		body["json_schema"] = q.JSONSchema
 	}
+	effort := strings.ToLower(strings.TrimSpace(q.ReasoningEffort))
+	if effort == "" {
+		effort = strings.ToLower(strings.TrimSpace(e.ReasoningEffort))
+	}
+	ctk := map[string]any{}
 	switch q.Think {
 	case "off":
-		body["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+		ctk["enable_thinking"] = false
 	case "on":
-		body["chat_template_kwargs"] = map[string]any{"enable_thinking": true}
+		ctk["enable_thinking"] = true
+	default:
+		switch effort {
+		case "off", "none":
+			ctk["enable_thinking"] = false
+		case "low", "medium", "high":
+			ctk["enable_thinking"] = true
+			body["reasoning_effort"] = effort
+		}
+	}
+	if q.Think != "off" && effort != "off" && effort != "none" {
+		if q.PreserveThinking != nil {
+			ctk["preserve_thinking"] = *q.PreserveThinking
+		} else if e.PreserveThinking {
+			ctk["preserve_thinking"] = true
+		}
+	}
+	if len(ctk) > 0 {
+		body["chat_template_kwargs"] = ctk
 	}
 	r, err := e.req(ctx, "POST", "/v1/chat/completions", body)
 	if err != nil {
 		return Reply{}, err
+	}
+	if q.StrictFrame && r.Header.Get("X-Hive-Frame") != "" {
+		r.Header.Set("X-Hive-Frame-Strict", "1")
 	}
 	if q.Sampler != "" {
 		r.Header.Set("X-Easy-Sampler", q.Sampler)
@@ -464,6 +496,9 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 			r, err = e.req(ctx, "POST", "/v1/chat/completions", body)
 			if err != nil {
 				return Reply{}, err
+			}
+			if q.StrictFrame && r.Header.Get("X-Hive-Frame") != "" {
+				r.Header.Set("X-Hive-Frame-Strict", "1")
 			}
 			if q.Sampler != "" {
 				r.Header.Set("X-Easy-Sampler", q.Sampler)
@@ -525,7 +560,7 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if resp.StatusCode != http.StatusOK {
 		return Reply{}, refusal(resp)
 	}
-	return e.read(ctx, resp, start, onDelta, q.OnTool)
+	return e.read(ctx, resp, start, onDelta, q.OnReasoning, q.OnTool)
 }
 
 func isTransientTransportErr(err error) bool {
@@ -548,7 +583,7 @@ func isTransientTransportErr(err error) bool {
 // cut off: Finish "cut", with what was received and how it was cut, and no
 // error, so a caller (or the fabric's door, carrying it to another machine)
 // has the value and the words received, and decides.
-func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onTool func(int, string, string)) (Reply, error) {
+func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onReasoning func(string), onTool func(int, string, string)) (Reply, error) {
 	if rawCtx := strings.TrimSpace(resp.Header.Get("X-Hive-Context-Length")); rawCtx != "" {
 		if ctxLen, err := strconv.Atoi(rawCtx); err == nil && ctxLen > 0 {
 			e.mu.Lock()
@@ -618,7 +653,17 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 					onDelta(c.Delta.Content)
 				}
 			}
-			reasoning.WriteString(c.Delta.Reasoning)
+			if rd := c.Delta.Reasoning; rd != "" {
+				reasoning.WriteString(rd)
+				if onReasoning != nil {
+					onReasoning(rd)
+				}
+			} else if rd := c.Delta.ReasoningAlt; rd != "" {
+				reasoning.WriteString(rd)
+				if onReasoning != nil {
+					onReasoning(rd)
+				}
+			}
 			for _, tc := range c.Delta.ToolCalls {
 				t := calls[tc.Index]
 				if t == nil {
@@ -716,8 +761,9 @@ type chunk struct {
 	Error  *chunkError `json:"error"`
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content"`
-			Reasoning string `json:"reasoning_content"`
+			Content      string `json:"content"`
+			Reasoning    string `json:"reasoning_content"`
+			ReasoningAlt string `json:"reasoning"`
 			ToolCalls []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -789,7 +835,7 @@ func (e *Easy) Look(ctx context.Context, q Look) (Reply, error) {
 		}
 		return Reply{}, err
 	}
-	return e.read(ctx, resp, start, nil, nil)
+	return e.read(ctx, resp, start, nil, nil, nil)
 }
 
 // lookAbsent says whether a refusal means the engine has no look route (a

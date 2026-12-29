@@ -27,16 +27,17 @@ import (
 
 func main() {
 	var (
-		baseURL    = flag.String("base-url", "http://127.0.0.1:47535", "OpenAI/Hive gateway base URL (without /v1)")
-		model      = flag.String("model", "qwen4", "model/mind id")
-		workdir    = flag.String("workdir", ".", "workspace directory")
-		promptFlag = flag.String("prompt", "", "prompt text")
-		promptFile = flag.String("prompt-file", "", "file containing prompt text")
+		baseURL           = flag.String("base-url", "http://127.0.0.1:47535", "OpenAI/Hive gateway base URL (without /v1)")
+		model             = flag.String("model", "coder", "model/mind id")
+		effort            = flag.String("effort", "medium", "reasoning effort: off, low, medium, high")
+		workdir           = flag.String("workdir", ".", "workspace directory")
+		promptFlag        = flag.String("prompt", "", "prompt text")
+		promptFile        = flag.String("prompt-file", "", "file containing prompt text")
 		sessionDir        = flag.String("session-dir", "", "session dir (defaults to temp dir)")
-		maxSteps          = flag.Int("max-steps", 65, "max tool steps per turn")
+		maxSteps          = flag.Int("max-steps", 80, "max tool steps per turn")
 		maxGenTokens      = flag.Int("max-gen-tokens", 0, "hardware-invariant completion token budget (0 = unlimited)")
 		maxUncachedTokens = flag.Int("max-uncached-tokens", 0, "hardware-invariant uncached prompt token budget (0 = unlimited)")
-		timeoutSec        = flag.Int("timeout", 240, "overall wall timeout seconds (hang safety fuse)")
+		timeoutSec        = flag.Int("timeout", 600, "overall wall timeout seconds (hang safety fuse)")
 		ctxLen            = flag.Int("ctx", 262144, "context length")
 	)
 	flag.Parse()
@@ -81,6 +82,9 @@ func main() {
 	base = strings.TrimSuffix(base, "/v1")
 	eng := engine.NewEasy(base, "")
 	eng.Model = *model
+	eng.Priority = "interactive"
+	eng.ReasoningEffort = strings.TrimSpace(*effort)
+	eng.PreserveThinking = !strings.EqualFold(strings.TrimSpace(*effort), "off")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
 	defer cancel()
@@ -91,13 +95,20 @@ func main() {
 		activeCtx = sh.Context
 	}
 
-	runner := &toolRunner{root: absWork, store: store}
+	todos := keeper.NewTodoStore(sdir)
+	compactor := keeper.NewFleetCompactor(base, nil)
+	runner := &toolRunner{root: absWork, store: store, todos: todos}
 	band1 := buildBand1(absWork)
 
 	h := keeper.NewHarness(keeper.HarnessConfig{
 		Store:                   store,
 		Band1:                   band1,
 		Tools:                   toolDefs(),
+		Compactor:               compactor,
+		Todos:                   todos,
+		ReasoningEffort:         strings.TrimSpace(*effort),
+		PreserveThinking:        !strings.EqualFold(strings.TrimSpace(*effort), "off"),
+		ContextKey:              "beekeeper-bench:" + filepath.Base(sdir),
 		Label:                   "beeKeeper",
 		MaxSteps:                *maxSteps,
 		MaxGenTokens:            *maxGenTokens,
@@ -139,9 +150,10 @@ func buildBand1(root string) string {
 	return strings.TrimSpace(`You are beeKeeper, a surgical local coding agent running inside HiveOS.
 
 Rules:
-- Read files before editing; make minimal, exact changes with edit_file or write_file.
-- Verify every requirement and edge case with run_check or run_shell before finishing, not just the visible smoke tests.
-- Keep answers concise, direct, and grounded in observed tool output.
+- Read before editing (batch independent reads/searches in one turn); make minimal, exact changes with edit_file or write_file.
+- For multi-step work (3+ steps), put your plan in todo_list upfront and keep it live: mark one item in_progress when starting it and completed immediately when it finishes — never batch-check multiple items at the end.
+- Scope verification to what you changed: run targeted tests, sibling/package tests, and changed-file type/lint checks if installed (check once with e.g. command -v mypy; use mypy --follow-imports=silent when a repo has pre-existing errors, and skip cleanly if absent). Never git stash your edits or launch unbounded full-monorepo suites.
+- Keep answers concise, direct, and grounded in verified tool receipts from this turn.
 
 ` + repoMap(root))
 }
@@ -279,12 +291,14 @@ func toolDefs() []engine.Tool {
 			map[string]any{
 				"command": map[string]any{"type": "string", "description": "Optional verification command"},
 			}, nil),
+		keeper.TodoToolDef(),
 	}
 }
 
 type toolRunner struct {
 	root  string
 	store *keeper.SessionStore
+	todos *keeper.TodoStore
 }
 
 func (r *toolRunner) resolve(p string) (string, string, error) {
@@ -326,6 +340,8 @@ func (r *toolRunner) execTool(ctx context.Context, name, rawArgs string, readOnl
 		return r.runShell(ctx, args, false)
 	case "run_check":
 		return r.runShell(ctx, args, true)
+	case "todo_list":
+		return keeper.ExecTodoTool(r.todos, rawArgs)
 	default:
 		return keeper.ToolResult{Output: fmt.Sprintf("error: unknown tool %q", name)}
 	}

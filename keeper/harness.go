@@ -120,6 +120,16 @@ type HarnessConfig struct {
 	// goal/state document (e.g. STATE.md, PLAN.md, GOAL.md) used to re-anchor the
 	// model automatically if it falls into a local repetition loop.
 	GoalAnchor func() string
+	// Todos optionally attaches a persistent per-session TodoStore so active
+	// items survive compaction and automatically enrich loop re-anchoring.
+	Todos *TodoStore
+	// ReasoningEffort sets the default reasoning_effort ("off", "low", "medium",
+	// "high") forwarded on every Harness LLM request when non-empty.
+	ReasoningEffort string
+	// PreserveThinking enables KV-cache-preserving multi-turn thinking retention
+	// (chat_template_kwargs.preserve_thinking=true + storing Reasoning on tool-call
+	// assistant nodes). Leave false when an outer engine wrapper manages thinking.
+	PreserveThinking bool
 	// Escalate configures code-gated System 1 -> System 2 surprisal escalation.
 	Escalate EscalateConfig
 	// DeepEngine optionally returns the System 2 ("deep") engine and model name
@@ -297,20 +307,34 @@ func (h *Harness) CompactWithContext(ctx context.Context) string {
 	if h.cfg.Store == nil {
 		return ""
 	}
+	todoBlock := ""
+	if h.cfg.Todos != nil {
+		todoBlock = h.cfg.Todos.CompactionBlock()
+	}
+	appendTodos := func(summary string) string {
+		if todoBlock == "" || summary == "" || strings.Contains(summary, todoCompactionHeader) {
+			return summary
+		}
+		return strings.TrimSpace(summary) + "\n\n" + todoBlock
+	}
 	if h.cfg.Compactor != nil {
 		nodes := h.cfg.Store.Path()
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		summary, via, err := h.cfg.Compactor.CompactNodesWithDraft(cctx, nodes)
 		cancel()
 		if err == nil && summary != "" {
-			saved := h.cfg.Store.CompactWithSummary(summary)
+			saved := h.cfg.Store.CompactWithSummary(appendTodos(summary))
 			if via != "" {
 				h.Emit(Event{Kind: "fact", Text: "compacted via " + via + ": " + firstLineClip(saved, 80)})
 			}
 			return saved
 		}
 	}
-	return h.cfg.Store.Compact()
+	local := h.cfg.Store.Compact()
+	if todoBlock != "" && local != "" && !strings.Contains(local, todoCompactionHeader) {
+		return h.cfg.Store.CompactWithSummary(appendTodos(local))
+	}
+	return local
 }
 
 // HandleEvent wakes the Harness on a fired event subscription, presenting
@@ -461,12 +485,21 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			}()
 		}
 		var streamed strings.Builder
-		rep, err := eng.Chat(stepCtx, engine.Request{
-			Messages:   msgs,
-			Tools:      h.cfg.Tools,
-			Slot:       -1,
-			ContextKey: h.cfg.ContextKey,
-		}, func(delta string) {
+		req := engine.Request{
+			Messages:        msgs,
+			Tools:           h.cfg.Tools,
+			Slot:            -1,
+			ContextKey:      h.cfg.ContextKey,
+			ReasoningEffort: h.cfg.ReasoningEffort,
+			OnReasoning: func(delta string) {
+				h.Emit(Event{Kind: "reasoning", Text: delta})
+			},
+		}
+		if h.cfg.PreserveThinking {
+			pt := true
+			req.PreserveThinking = &pt
+		}
+		rep, err := eng.Chat(stepCtx, req, func(delta string) {
 			streamed.WriteString(delta)
 			h.Emit(Event{Kind: "delta", Text: delta})
 		})
@@ -559,6 +592,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		h.mu.Lock()
 		h.lastNums = nums
 		h.mu.Unlock()
+		if h.cfg.Compactor != nil && strings.TrimSpace(rep.Numbers.Frame) != "" {
+			h.cfg.Compactor.SetExcludeFrame(rep.Numbers.Frame)
+		}
 		h.Emit(Event{Kind: "numbers", Numbers: &nums})
 
 		// Anticipate compaction at 65% context utilization: quietly pre-compact
@@ -623,9 +659,14 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		if consecutiveLoopDenials == 0 {
 			_, healthyHeadID = h.cfg.Store.Branch()
 		}
+		var savedReasoning string
+		if h.cfg.PreserveThinking && len(rep.ToolCalls) > 0 && strings.TrimSpace(rep.Reasoning) != "" {
+			savedReasoning = rep.Reasoning
+		}
 		if _, err := h.cfg.Store.Append(TreeNode{
 			Role:      "assistant",
 			Content:   text,
+			Reasoning: savedReasoning,
 			ToolCalls: rep.ToolCalls,
 			Model:     model,
 		}); err != nil {
@@ -1099,6 +1140,11 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			}
 			deepKey := DeepContextKey(h.cfg.ContextKey, "turn", priorEscalations+1)
 			var constraints []string
+			if h.cfg.Todos != nil {
+				if active := strings.TrimSpace(h.cfg.Todos.ActiveSummary(1200)); active != "" {
+					constraints = append(constraints, "Active session checklist:\n"+active)
+				}
+			}
 			if h.cfg.GoalAnchor != nil {
 				if ga := strings.TrimSpace(h.cfg.GoalAnchor()); ga != "" {
 					constraints = append(constraints, ga)
@@ -1168,6 +1214,11 @@ func (h *Harness) buildLongTermReanchorPrompt(openingGoal, loopedTool, loopedArg
 	if h.cfg.Calyx != nil {
 		if digest := strings.TrimSpace(h.cfg.Calyx.DigestForExecutive(1800)); digest != "" {
 			fmt.Fprintf(&b, "\n### Verified Long-Term Findings (Calyx)\n%s\n", digest)
+		}
+	}
+	if h.cfg.Todos != nil {
+		if active := strings.TrimSpace(h.cfg.Todos.ActiveSummary(1600)); active != "" {
+			fmt.Fprintf(&b, "\n### Active Session Checklist\n%s\n", active)
 		}
 	}
 	if h.cfg.GoalAnchor != nil {
