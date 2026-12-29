@@ -451,13 +451,18 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	switch q.Think {
 	case "off":
 		ctk["enable_thinking"] = false
+		body["reasoning_effort"] = "none"
 	case "on":
 		ctk["enable_thinking"] = true
+		if effort != "" && effort != "off" && effort != "none" && effort != "auto" {
+			body["reasoning_effort"] = effort
+		}
 	default:
 		switch effort {
 		case "off", "none":
 			ctk["enable_thinking"] = false
-		case "low", "medium", "high":
+			body["reasoning_effort"] = "none"
+		case "low", "medium", "high", "xhigh":
 			ctk["enable_thinking"] = true
 			body["reasoning_effort"] = effort
 		}

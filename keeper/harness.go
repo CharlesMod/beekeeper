@@ -123,9 +123,16 @@ type HarnessConfig struct {
 	// Todos optionally attaches a persistent per-session TodoStore so active
 	// items survive compaction and automatically enrich loop re-anchoring.
 	Todos *TodoStore
-	// ReasoningEffort sets the default reasoning_effort ("off", "low", "medium",
-	// "high") forwarded on every Harness LLM request when non-empty.
+	// ReasoningEffort sets the default reasoning_effort ("auto", "off", "low",
+	// "medium", "high") forwarded on every Harness LLM request when non-empty.
+	// In "auto" mode, routine turns run with thinking off (matching minimal-token
+	// shell agents) and automatically escalate to "medium" when a check fails,
+	// shell attempts repeatedly fail, or loop/stall guards fire.
 	ReasoningEffort string
+	// ReasoningEffortFunc optionally resolves the live reasoning effort dynamically
+	// before each step (e.g. when the user runs /effort mid-session). Takes
+	// precedence over ReasoningEffort when non-nil.
+	ReasoningEffortFunc func() string
 	// PreserveThinking enables KV-cache-preserving multi-turn thinking retention
 	// (chat_template_kwargs.preserve_thinking=true + storing Reasoning on tool-call
 	// assistant nodes). Leave false when an outer engine wrapper manages thinking.
@@ -395,9 +402,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	edgeVerifyNudges := 0
 	emptyStartNudges := 0
 	toolJSONRetries := 0
-	hasEditTool := hasAnyTool(h.cfg.Tools, "edit_file", "write_file")
+	hasEditTool := hasAnyTool(h.cfg.Tools, "edit_file", "write_file", "run_shell", "call_tool")
 	hasShellTool := hasAnyTool(h.cfg.Tools, "run_shell", "run_check")
-	hasWebSearch := hasAnyTool(h.cfg.Tools, "web_search")
+	hasWebSearch := hasAnyTool(h.cfg.Tools, "web_search", "call_tool")
+	adaptiveThinkTurns := 0
+	resolveEffort := func() string {
+		if h.cfg.ReasoningEffortFunc != nil {
+			if e := strings.TrimSpace(h.cfg.ReasoningEffortFunc()); e != "" {
+				return e
+			}
+		}
+		return strings.TrimSpace(h.cfg.ReasoningEffort)
+	}
 	consecutiveShellMisses := 0
 	webSearchNudged := false
 	editsMade := 0
@@ -485,17 +501,40 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			}()
 		}
 		var streamed strings.Builder
+		eff := strings.ToLower(resolveEffort())
+		reqEffort := eff
+		reqThink := ""
+		preserveThinking := h.cfg.PreserveThinking
+		if eff == "auto" {
+			// Adaptive thinking: routine turns run lean (thinking off, 0 think tok);
+			// difficult turns (failed check, repeated misses, loop guards) escalate
+			// to medium without preserving past thinking so Band 1/2 KV stays warm.
+			preserveThinking = false
+			if adaptiveThinkTurns > 0 {
+				reqEffort = "medium"
+				reqThink = "on"
+				adaptiveThinkTurns--
+			} else {
+				reqEffort = "off"
+				reqThink = "off"
+			}
+		} else if eff == "off" || eff == "none" {
+			reqEffort = "off"
+			reqThink = "off"
+			preserveThinking = false
+		}
 		req := engine.Request{
 			Messages:        msgs,
 			Tools:           h.cfg.Tools,
 			Slot:            -1,
 			ContextKey:      h.cfg.ContextKey,
-			ReasoningEffort: h.cfg.ReasoningEffort,
+			ReasoningEffort: reqEffort,
+			Think:           reqThink,
 			OnReasoning: func(delta string) {
 				h.Emit(Event{Kind: "reasoning", Text: delta})
 			},
 		}
-		if h.cfg.PreserveThinking {
+		if preserveThinking {
 			pt := true
 			req.PreserveThinking = &pt
 		}
@@ -660,7 +699,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			_, healthyHeadID = h.cfg.Store.Branch()
 		}
 		var savedReasoning string
-		if h.cfg.PreserveThinking && len(rep.ToolCalls) > 0 && strings.TrimSpace(rep.Reasoning) != "" {
+		if preserveThinking && len(rep.ToolCalls) > 0 && strings.TrimSpace(rep.Reasoning) != "" {
 			savedReasoning = rep.Reasoning
 		}
 		if _, err := h.cfg.Store.Append(TreeNode{
@@ -802,8 +841,9 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 
 			var res ToolResult
 			var mutatingShell bool
-			isScratchpad := tc.Function.Name == "run_shell" && looksLikePythonScratchpad(tc.Function.Arguments)
-			readPath, reqStart, reqEnd, hasReadRange := parseReadFileSpan(tc.Function.Name, tc.Function.Arguments)
+			effName, effArgs := unwrapHarnessToolCall(tc.Function.Name, tc.Function.Arguments)
+			isScratchpad := effName == "run_shell" && looksLikePythonScratchpad(effArgs)
+			readPath, reqStart, reqEnd, hasReadRange := parseReadFileSpan(effName, effArgs)
 
 			if consecutiveSameCall >= 2 {
 				// Catch immediate verbatim repeats even for mutating shell commands
@@ -812,14 +852,14 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				consecutiveLoopDenials++
 				stallCount++
 				failedAttempts = append(failedAttempts, FailedAttempt{
-					Act:     tc.Function.Name,
-					Args:    tc.Function.Arguments,
+					Act:     effName,
+					Args:    effArgs,
 					Outcome: "stall/repeat",
 					Receipt: "repeated identical tool call",
 				})
 				seenIdentical[sig]++
 				res = ToolResult{
-					Output: fmt.Sprintf("loop guard: you JUST ran this exact %s call on the previous step — it already ran; do NOT repeat it. Move to a different step, change your command, or summarize your result now.", tc.Function.Name),
+					Output: fmt.Sprintf("loop guard: you JUST ran this exact %s call on the previous step — it already ran; do NOT repeat it. Move to a different step, change your command, or summarize your result now.", effName),
 					Denied: true,
 				}
 			} else if seenIdentical[sig] >= 2 {
@@ -827,7 +867,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// without ever mutating Band-1 tool declarations.
 				seenIdentical[sig]++
 				res = ToolResult{
-					Output: fmt.Sprintf("loop guard: identical call %s already returned the exact same output %d times with no intervening edits — pick a different action or edit the code now.", tc.Function.Name, seenIdentical[sig]-1),
+					Output: fmt.Sprintf("loop guard: identical call %s already returned the exact same output %d times with no intervening edits — pick a different action or edit the code now.", effName, seenIdentical[sig]-1),
 					Denied: true,
 				}
 			} else if isScratchpad && scratchpadStreak >= 3 {
@@ -835,7 +875,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// from burning the entire completion token budget before editing.
 				h.Emit(Event{Kind: "fact", Text: "blocking python -c scratchpad spin loop"})
 				res = ToolResult{
-					Output: "scratchpad cap: 3 consecutive python -c probes without an edit or test run — apply your best fix with edit_file/write_file and run the project's verification tests instead.",
+					Output: "scratchpad cap: 3 consecutive python -c probes without an edit or test run — apply your best fix and run the project's verification tests instead.",
 					Denied: true,
 				}
 			} else if hasReadRange && spanAlreadyCovered(readSpans[readPath], reqStart, reqEnd) {
@@ -846,11 +886,11 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					Output: fmt.Sprintf("[already read %s lines %d-%d earlier (unchanged since last edit) — do not re-read; edit the file or inspect a different section]", readPath, reqStart, reqEnd),
 					Denied: true,
 				}
-			} else if isPureReadTool(tc.Function.Name) && seenIdentical[sig] >= 1 {
+			} else if isPureReadTool(effName) && seenIdentical[sig] >= 1 {
 				// Mechanical no-op deduplication for repeated identical pure read/search calls.
 				seenIdentical[sig]++
 				res = ToolResult{
-					Output: fmt.Sprintf("[identical to earlier %s result (%dx) — no edits since; omitted — inspect a different range/file or make an edit]", tc.Function.Name, seenIdentical[sig]),
+					Output: fmt.Sprintf("[identical to earlier %s result (%dx) — no edits since; omitted — inspect a different range/file or make an edit]", effName, seenIdentical[sig]),
 					Denied: true,
 				}
 			} else {
@@ -858,7 +898,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				outHash := shortHash(res.Output)
 
 				// Record actual returned line span for read_file (including auto-expanded spans).
-				if tc.Function.Name == "read_file" && !res.Denied {
+				if effName == "read_file" && !res.Denied {
 					if rp, s, e, ok := parseReturnedReadSpan(readPath, res.Output); ok {
 						readSpans[rp] = append(readSpans[rp], [2]int{s, e})
 					}
@@ -869,17 +909,20 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// scratchpad streak, and invalidated read spans. Failed mutating shell
 				// commands (e.g. broken heredocs exiting 127/2) must NOT clear loop
 				// state or count as forward progress.
-				shellFailed := tc.Function.Name == "run_shell" && shellOutputFailed(res.Output)
-				mutatingShell = tc.Function.Name == "run_shell" && !shellFailed && looksLikeMutatingShell(tc.Function.Arguments)
+				shellFailed := effName == "run_shell" && shellOutputFailed(res.Output)
+				mutatingShell = effName == "run_shell" && !shellFailed && looksLikeMutatingShell(effArgs)
 				if res.Diff != "" || mutatingShell {
 					if res.Diff != "" {
 						dirtySinceCheck = true
 						checkedCmds = checkedCmds[:0]
-						if ep := extractPathArg(tc.Function.Arguments); ep != "" {
+						if ep := extractPathArg(effArgs); ep != "" {
 							editedFiles[ep] = true
 							delete(readSpans, ep)
 						}
 					} else {
+						if looksLikeSourceEditShell(effArgs) {
+							dirtySinceCheck = true
+						}
 						readSpans = map[string][][2]int{}
 						checkedCmds = checkedCmds[:0]
 					}
@@ -890,10 +933,10 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					consecutiveShellMisses = 0
 					webSearchNudged = false
 				} else {
-					if tc.Function.Name == "web_search" || tc.Function.Name == "web_fetch" {
+					if effName == "web_search" || effName == "web_fetch" {
 						consecutiveShellMisses = 0
 						webSearchNudged = false
-					} else if tc.Function.Name == "run_shell" {
+					} else if effName == "run_shell" {
 						if shellFailed || shellOutputEmpty(res.Output) {
 							consecutiveShellMisses++
 							if hasWebSearch && !webSearchNudged && consecutiveShellMisses >= 3 {
@@ -913,7 +956,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					if prev, ok := lastOutputHash[sig]; ok && prev == outHash {
 						seenIdentical[sig]++
 						if seenIdentical[sig] >= 2 {
-							res.Output = fmt.Sprintf("[identical to earlier %s result (%dx) — omitted; try a different action]", tc.Function.Name, seenIdentical[sig])
+							res.Output = fmt.Sprintf("[identical to earlier %s result (%dx) — omitted; try a different action]", effName, seenIdentical[sig])
 						}
 					} else {
 						lastOutputHash[sig] = outHash
@@ -953,12 +996,17 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					newReadsSinceFail = 0
 					verifyFailedCount = 0
 					stallCount = 0
+					adaptiveThinkTurns = 0
 				} else {
 					lastCheckFailed = true
 					lastCheckSummary = fmt.Sprintf("cmd=%q exit=%d", res.Check.Command, res.Check.ExitCode)
 					verifyFailedCount++
+					if strings.EqualFold(resolveEffort(), "auto") && adaptiveThinkTurns < 2 {
+						adaptiveThinkTurns = 2
+						h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after failing check"})
+					}
 					failedAttempts = append(failedAttempts, FailedAttempt{
-						Act:     tc.Function.Name,
+						Act:     effName,
 						Args:    res.Check.Command,
 						Outcome: fmt.Sprintf("exit=%d", res.Check.ExitCode),
 						Receipt: res.Check.Output,
@@ -987,7 +1035,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				failSpinNudged = false
 			} else if res.Check != nil {
 				pureReadStreak = 0
-			} else if isPureReadTool(tc.Function.Name) || looksLikeReadOnlyShell(tc.Function.Name, tc.Function.Arguments) {
+			} else if isPureReadTool(effName) || looksLikeReadOnlyShell(effName, effArgs) {
 				pureReadStreak++
 				if !seenReadKeys[sig] {
 					seenReadKeys[sig] = true
@@ -1002,6 +1050,15 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				pureReadStreak = 0
 				if lastCheckFailed {
 					failSpinCount++
+				}
+			}
+			if strings.EqualFold(resolveEffort(), "auto") {
+				if (consecutiveLoopDenials > 0 || zeroProgStreak > 0 || failSpinCount >= 2) && adaptiveThinkTurns < 2 {
+					adaptiveThinkTurns = 2
+					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium on stall/loop signal"})
+				} else if consecutiveShellMisses >= 2 && adaptiveThinkTurns < 1 {
+					adaptiveThinkTurns = 1
+					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after repeated shell misses"})
 				}
 			}
 
@@ -1370,6 +1427,27 @@ func invalidToolCallNames(calls []engine.ToolCall) []string {
 	return bad
 }
 
+func unwrapHarnessToolCall(name, rawArgs string) (string, string) {
+	if name != "call_tool" {
+		return name, rawArgs
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(rawArgs), &m) != nil {
+		return name, rawArgs
+	}
+	inner, _ := m["name"].(string)
+	inner = strings.TrimSpace(inner)
+	if inner == "" {
+		return name, rawArgs
+	}
+	if sub, ok := m["args"]; ok && sub != nil {
+		if b, err := json.Marshal(sub); err == nil {
+			return inner, string(b)
+		}
+	}
+	return inner, "{}"
+}
+
 func isPureReadTool(name string) bool {
 	switch name {
 	case "read_file", "grep", "find_files":
@@ -1447,6 +1525,30 @@ func lowBudgetDirective(editsMade int, hadGreenCheck, dirtySinceCheck, lastCheck
 	default:
 		return "finish your targeted fix and run verification now, then report your final summary."
 	}
+}
+
+func looksLikeSourceEditShell(rawArgs string) bool {
+	cmd := extractCommandArg(rawArgs)
+	if cmd == "" {
+		cmd = rawArgs
+	}
+	s := strings.ToLower(cmd)
+	for _, phrase := range []string{"sed -i", "git apply"} {
+		if hasShellCommandPhrase(s, phrase) {
+			return true
+		}
+	}
+	if hasShellCommandWord(s, "patch") {
+		return true
+	}
+	if hasFileOutputRedirect(s) {
+		for _, ext := range []string{".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".rb", ".php", ".cs", ".swift", ".kt"} {
+			if strings.Contains(s, ext) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func looksLikeMutatingShell(rawArgs string) bool {

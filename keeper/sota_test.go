@@ -160,3 +160,133 @@ func TestTodoStorePersistenceAntiMassCheckoffAndCompaction(t *testing.T) {
 		t.Fatalf("unexpected compaction block: %q", blk)
 	}
 }
+
+type sotaTestEngine struct {
+	onChat func(q engine.Request) engine.Reply
+}
+
+func (e *sotaTestEngine) Share() engine.Share { return engine.Share{Context: 131072, Usable: true} }
+func (e *sotaTestEngine) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return e.Share(), nil
+}
+func (e *sotaTestEngine) Chat(_ context.Context, q engine.Request, _ func(string)) (engine.Reply, error) {
+	return e.onChat(q), nil
+}
+func (e *sotaTestEngine) Close() error { return nil }
+
+func makeTestToolCall(id, name, args string) engine.ToolCall {
+	var tc engine.ToolCall
+	tc.ID = id
+	tc.Type = "function"
+	tc.Function.Name = name
+	tc.Function.Arguments = args
+	return tc
+}
+
+func makeTestTool(name string) engine.Tool {
+	var td engine.Tool
+	td.Type = "function"
+	td.Function.Name = name
+	return td
+}
+
+func TestHarnessAdaptiveThinkingAndCallToolUnwrap(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenSessionStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := 0
+	var seenEffort []string
+	var seenThink []string
+	var seenPreserve []bool
+	eng := &sotaTestEngine{
+		onChat: func(q engine.Request) engine.Reply {
+			step++
+			seenEffort = append(seenEffort, q.ReasoningEffort)
+			seenThink = append(seenThink, q.Think)
+			seenPreserve = append(seenPreserve, q.PreserveThinking != nil && *q.PreserveThinking)
+			switch step {
+			case 1:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c1", "call_tool", `{"name":"read_file","args":{"path":"a.py","start_line":1,"end_line":20}}`)}}
+			case 2:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c2", "run_shell", `{"command":"pytest-verify tests/test_a.py"}`)}}
+			case 3:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c3", "call_tool", `{"name":"edit_file","args":{"path":"a.py","target":"x","replacement":"y"}}`)}}
+			case 4:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c4", "run_shell", `{"command":"pytest-verify tests/test_a.py"}`)}}
+			default:
+				return engine.Reply{Content: "Fixed a.py and verified."}
+			}
+		},
+	}
+	testRuns := 0
+	var siblingQueried []string
+	h := NewHarness(HarnessConfig{
+		Store:              st,
+		Band1:              "sys",
+		ReasoningEffort:    "auto",
+		PreserveThinking:   true, // auto must override to false so KV stays warm across toggles
+		DisableVerifyNudge: true,
+		Tools: []engine.Tool{
+			makeTestTool("run_shell"),
+			makeTestTool("list_tools"),
+			makeTestTool("call_tool"),
+		},
+		FindSiblingTests: func(edited []string) []string {
+			siblingQueried = append(siblingQueried, edited...)
+			return nil
+		},
+		Engine: func() (engine.Engine, string, int) { return eng, "bat", 131072 },
+		ExecTool: func(_ context.Context, name, rawArgs string, _ bool) ToolResult {
+			eff, _ := unwrapHarnessToolCall(name, rawArgs)
+			switch eff {
+			case "read_file":
+				return ToolResult{Output: "a.py (lines 1-20 of 40):\n1: x = 1"}
+			case "edit_file":
+				return ToolResult{Output: "edited a.py", Diff: "-x\n+y"}
+			case "run_shell":
+				testRuns++
+				if testRuns == 1 {
+					return ToolResult{
+						Output: "1 failed",
+						Check:  &CheckReceipt{Command: "pytest-verify tests/test_a.py", Passed: false, ExitCode: 1, Output: "AssertionError"},
+					}
+				}
+				return ToolResult{
+					Output: "1 passed",
+					Check:  &CheckReceipt{Command: "pytest-verify tests/test_a.py", Passed: true, ExitCode: 0, Output: "1 passed"},
+				}
+			}
+			return ToolResult{Output: "ok"}
+		},
+	})
+	if _, err := h.Turn(context.Background(), "fix a.py"); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if len(seenEffort) < 5 {
+		t.Fatalf("expected 5 steps, got %v", seenEffort)
+	}
+	if seenEffort[0] != "off" || seenThink[0] != "off" {
+		t.Fatalf("step 1 should be off, got effort=%q think=%q", seenEffort[0], seenThink[0])
+	}
+	if seenEffort[1] != "off" || seenThink[1] != "off" {
+		t.Fatalf("step 2 should stay off, got effort=%q think=%q", seenEffort[1], seenThink[1])
+	}
+	if seenEffort[2] != "medium" || seenThink[2] != "on" {
+		t.Fatalf("step 3 should escalate to medium after failed check, got effort=%q think=%q", seenEffort[2], seenThink[2])
+	}
+	if seenEffort[4] != "off" || seenThink[4] != "off" {
+		t.Fatalf("step 5 should drop back to off after green check, got effort=%q think=%q", seenEffort[4], seenThink[4])
+	}
+	for i, p := range seenPreserve {
+		if p {
+			t.Fatalf("step %d unexpectedly preserved thinking in auto mode", i+1)
+		}
+	}
+	// Verify unwrapHarnessToolCall recorded a.py edit when invoked through call_tool.
+	if name, _ := unwrapHarnessToolCall("call_tool", `{"name":"edit_file","args":{"path":"a.py"}}`); name != "edit_file" {
+		t.Fatalf("unwrapHarnessToolCall failed: got %q", name)
+	}
+	_ = siblingQueried
+}
