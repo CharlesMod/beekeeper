@@ -990,7 +990,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 						if genLow || preLow || stepLow {
 							deadlineNudged = true
 							h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("compute budget warning (gen=%d/%d steps_left=%d)", totalGenTokens, h.cfg.MaxGenTokens, stepsRem)})
-							res.Output += fmt.Sprintf("\n[%s: <=22%% compute budget remaining (steps left=%d) — stop exploratory debugging, apply your best targeted fix with edit_file now, and re-run verification.]", h.label, stepsRem)
+							res.Output += fmt.Sprintf("\n[%s: <=22%% compute budget remaining (steps left=%d) — %s]", h.label, stepsRem, lowBudgetDirective(editsMade, hadGreenCheck, dirtySinceCheck, lastCheckFailed))
 						}
 					} else if dl, ok := ctx.Deadline(); ok && time.Since(turnStart) > 20*time.Second {
 						rem := time.Until(dl)
@@ -1001,7 +1001,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 						if rem > 0 && rem <= thresh {
 							deadlineNudged = true
 							h.Emit(Event{Kind: "fact", Text: fmt.Sprintf("deadline warning (~%ds left)", int(rem.Seconds()))})
-							res.Output += fmt.Sprintf("\n[%s: ~%ds remaining — stop exploratory debugging, apply your pending source fix with edit_file now, and re-run verification.]", h.label, int(rem.Seconds()))
+							res.Output += fmt.Sprintf("\n[%s: ~%ds remaining — %s]", h.label, int(rem.Seconds()), lowBudgetDirective(editsMade, hadGreenCheck, dirtySinceCheck, lastCheckFailed))
 						}
 					}
 				}
@@ -1387,6 +1387,17 @@ func looksLikeTruncatedOrUnactedStop(text string) bool {
 	return false
 }
 
+func lowBudgetDirective(editsMade int, hadGreenCheck, dirtySinceCheck, lastCheckFailed bool) string {
+	switch {
+	case editsMade == 0:
+		return "stop exploratory debugging, apply your pending source fix with edit_file now, and re-run verification."
+	case hadGreenCheck && !dirtySinceCheck && !lastCheckFailed:
+		return "verification is already green — wrap up and report your final summary now."
+	default:
+		return "finish your targeted fix and run verification now, then report your final summary."
+	}
+}
+
 func looksLikeMutatingShell(rawArgs string) bool {
 	cmd := extractCommandArg(rawArgs)
 	if cmd == "" {
@@ -1396,12 +1407,61 @@ func looksLikeMutatingShell(rawArgs string) bool {
 	if hasFileOutputRedirect(s) {
 		return true
 	}
-	for _, tok := range []string{" rm ", "rm -", " mv ", " cp ", "sed -i", "git checkout", "git reset", "git apply", "tee ", "chmod ", "mkdir ", "touch "} {
-		if strings.Contains(s, tok) {
+	for _, verb := range []string{"rm", "mv", "cp", "tee", "chmod", "mkdir", "touch"} {
+		if hasShellCommandWord(s, verb) {
+			return true
+		}
+	}
+	for _, phrase := range []string{"sed -i", "git checkout", "git reset", "git apply"} {
+		if hasShellCommandPhrase(s, phrase) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasShellCommandWord matches a standalone shell command word (e.g. `rm -rf`,
+// `&& mv a b`) while rejecting flags or substrings like `docker run --rm --network`.
+func hasShellCommandWord(s, word string) bool {
+	wlen := len(word)
+	for i := 0; i+wlen <= len(s); {
+		idx := strings.Index(s[i:], word)
+		if idx < 0 {
+			return false
+		}
+		pos := i + idx
+		beforeOK := pos == 0 || isShellCmdBoundary(s[pos-1])
+		end := pos + wlen
+		afterOK := end < len(s) && (s[end] == ' ' || s[end] == '\t')
+		if beforeOK && afterOK {
+			return true
+		}
+		i = pos + 1
+	}
+	return false
+}
+
+func hasShellCommandPhrase(s, phrase string) bool {
+	plen := len(phrase)
+	for i := 0; i+plen <= len(s); {
+		idx := strings.Index(s[i:], phrase)
+		if idx < 0 {
+			return false
+		}
+		pos := i + idx
+		beforeOK := pos == 0 || isShellCmdBoundary(s[pos-1])
+		end := pos + plen
+		afterOK := end == len(s) || s[end] == ' ' || s[end] == '\t' || s[end] == ';' || s[end] == '&' || s[end] == '|' || s[end] == ')'
+		if beforeOK && afterOK {
+			return true
+		}
+		i = pos + 1
+	}
+	return false
+}
+
+func isShellCmdBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == ';' || b == '&' || b == '|' || b == '(' || b == '"' || b == '\''
 }
 
 func extractCommandArg(rawArgs string) string {

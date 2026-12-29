@@ -782,3 +782,39 @@ func TestV9ZeroProgressStallResetAndCleanStop(t *testing.T) {
 		t.Fatalf("expected 1 hypothesis reset before clean STALLED exit, got %d", resets)
 	}
 }
+
+func TestLooksLikeMutatingShellAndLowBudgetDirective(t *testing.T) {
+	nonMutating := []string{
+		`{"command":"docker run --rm --network none -v $PWD:/testbed img python -m mypy src/a.py 2>&1 | tail -5"}`,
+		`{"command":"pytest-verify tests/test_sources.py tests/test_wheels.py"}`,
+		`{"command":"git log --format=%s -n 5"}`,
+		`{"command":"command -v mypy"}`,
+	}
+	for _, raw := range nonMutating {
+		if looksLikeMutatingShell(raw) {
+			t.Errorf("looksLikeMutatingShell(%s) = true, want false", raw)
+		}
+	}
+	mutating := []string{
+		`{"command":"rm -rf tmp/foo"}`,
+		`{"command":"cd /repo && mv a.py b.py"}`,
+		`{"command":"sed -i 's/foo/bar/' file.py"}`,
+		`{"command":"git checkout -- a.py"}`,
+		`{"command":"echo hi > out.txt"}`,
+	}
+	for _, raw := range mutating {
+		if !looksLikeMutatingShell(raw) {
+			t.Errorf("looksLikeMutatingShell(%s) = false, want true", raw)
+		}
+	}
+
+	if got := lowBudgetDirective(0, false, false, false); !strings.Contains(got, "apply your pending source fix") {
+		t.Errorf("0 edits directive = %q", got)
+	}
+	if got := lowBudgetDirective(2, true, false, false); !strings.Contains(got, "already green") || strings.Contains(got, "apply your pending source fix") {
+		t.Errorf("green verified directive = %q", got)
+	}
+	if got := lowBudgetDirective(2, false, true, false); !strings.Contains(got, "run verification") || strings.Contains(got, "already green") {
+		t.Errorf("dirty unverified directive = %q", got)
+	}
+}
