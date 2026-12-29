@@ -364,3 +364,14 @@ func TestVerbatimAskSelectionAndSurvivesRepeatedCompaction(t *testing.T) {
 		t.Fatalf("second compaction lost true verbatim ask messages from root:\n%s", c2)
 	}
 }
+
+func TestPythonHeredocScratchpadNotMutatingAndCapsAfterThree(t *testing.T) {
+	heredoc := `{"command":"cd /tmp/work && python3 << 'PYEOF'\nprint(1 > 0)\nPYEOF"}`
+	if !looksLikePythonScratchpad(heredoc) {
+		t.Fatalf("expected python3 heredoc to match looksLikePythonScratchpad")
+	}
+	fileWrite := `{"command":"cat > scim2_models/annotated.py << 'PYEOF'\n# python3 -c example\nprint(1)\nPYEOF"}`
+	if looksLikePythonScratchpad(fileWrite) {
+		t.Fatalf("cat > file.py heredoc must NOT be classified as a python scratchpad")
+	}
+}

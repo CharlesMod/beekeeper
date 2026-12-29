@@ -927,7 +927,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				// commands (e.g. broken heredocs exiting 127/2) must NOT clear loop
 				// state or count as forward progress.
 				shellFailed := effName == "run_shell" && shellOutputFailed(res.Output)
-				mutatingShell = effName == "run_shell" && !shellFailed && looksLikeMutatingShell(effArgs)
+				mutatingShell = effName == "run_shell" && !shellFailed && !isScratchpad && looksLikeMutatingShell(effArgs)
 				if res.Diff != "" || mutatingShell {
 					if res.Diff != "" {
 						dirtySinceCheck = true
@@ -1791,16 +1791,21 @@ var readOnlyShellProbeRe = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(grep|rg|sed\s+
 var readHeaderSpanRe = regexp.MustCompile(`^([^\n(]+?)\s+\(lines\s+(\d+)-(\d+)\s+of\s+\d+\):`)
 
 func looksLikePythonScratchpad(rawArgs string) bool {
-	if !pythonScratchpadRe.MatchString(rawArgs) {
+	cmd := extractCommandArg(rawArgs)
+	if cmd == "" {
+		cmd = rawArgs
+	}
+	firstLine := cmd
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	if !pythonScratchpadRe.MatchString(firstLine) {
 		return false
 	}
-	low := strings.ToLower(rawArgs)
+	low := strings.ToLower(firstLine)
 	if strings.Contains(low, "pytest") || strings.Contains(low, "unittest") {
 		return false
 	}
-	// Heredocs (python3 << 'EOF' ...) and python -c probes routinely contain '>'
-	// or '->' inside the Python snippet itself; only exempt explicit file-modifying
-	// shell commands before the Python invocation.
 	if strings.Contains(low, "<<") {
 		return true
 	}
