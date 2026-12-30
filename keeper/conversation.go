@@ -381,8 +381,14 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			if think == "" && c.ThinkingBudget > 0 {
 				think = "on"
 			}
+			sampler := "rp"
+			if c.useCompactPrompt() {
+				// Compact (<8B) models use their recommended official sampling
+				// profile rather than high-temperature creative roleplay ("rp").
+				sampler = "official"
+			}
 			q := engine.Request{Messages: msgs, Tools: c.tools,
-				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: think, ThinkingBudget: c.ThinkingBudget, ContextKey: c.ContextKey}
+				ToolChoice: "auto", Sampler: sampler, MaxTokens: capped, Slot: c.Slot, Think: think, ThinkingBudget: c.ThinkingBudget, ContextKey: c.ContextKey}
 			if !tap.none() {
 				q.OnTool = tap.piece
 			}
@@ -536,6 +542,13 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 					answered = append(answered, "")
 				}
 			}
+			if p.Act == "hush" && r != nil && r.Worked() && isSilentHush(p.Args, r.Facts) {
+				// Silent hush ends the room listening turn immediately without
+				// wasting a Round-2 LLM call or risking accidental speech/acts.
+				rel.drop()
+				sent.Reset()
+				answered = append(answered, ".")
+			}
 			if a := c.answers(p.Act); a != "" && r != nil && (r.Worked() || r.Outcome == "failed") {
 				if w, ok := p.Args[a].(string); ok {
 					w = strings.TrimSpace(w)
@@ -642,6 +655,25 @@ func (c *Conversation) sends(act string) bool {
 		}
 	}
 	return false
+}
+
+// isSilentHush reports whether a worked hush call asked for silent dismissal
+// (default true unless silent=false was explicitly passed or reported).
+func isSilentHush(args, facts map[string]any) bool {
+	if raw, ok := facts["silent"]; ok {
+		if b, ok := raw.(bool); ok {
+			return b
+		}
+	}
+	if raw, ok := args["silent"]; ok {
+		switch v := raw.(type) {
+		case bool:
+			return v
+		case string:
+			return !strings.EqualFold(strings.TrimSpace(v), "false")
+		}
+	}
+	return true
 }
 
 // Tell puts a line of the harness's own (such as the owner's answer to a
@@ -817,6 +849,9 @@ func (c *Conversation) one(ctx context.Context, p Proposed) (Turn, *Receipt, Ste
 		c.guard.Refused(p, r.Refusal)
 	}
 	body := receiptText(r)
+	if r.Outcome == "failed" && r.Refusal == nil {
+		body += "\n[beeKeeper] The act failed and did NOT complete. Report the failure/error plainly to the person now without retrying or claiming it succeeded."
+	}
 	c.src.Result(call, worldText(r)) // what the hand gave, kept for the thread's life, past any compaction
 	where := ""
 	if len(body) > c.Settings.ClipBytes {
@@ -1244,6 +1279,24 @@ func altOf(ws []string) string {
 	return `\b(` + strings.Join(p, "|") + `)\b`
 }
 
+// thirdPersonDoneWords are unambiguous world-state mutations that indicate an
+// action claim even in third-person prose without "I"/"we"/self-name (omitting
+// everyday English words like "done", "made", "put", "saved", "set" that cause
+// false positives in casual chat such as "the day is done" or "saved work").
+var thirdPersonDoneWords = []string{"added", "sent", "created", "wrote", "written",
+	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
+	"noted on", "noted down", "noted in",
+	"turned off", "turned on", "switched off", "switched on", "locked",
+	"is set for", "timer is set", "timer set", "is saved", "was saved"}
+
+// openDoneWords are doneWords valid at the start of a subjectless confirmation
+// ("Done.", "Added.", "Set for 22:15."), excluding bare imperative "Set ..."
+// ("Set one, walk away, it rings when the time's up.").
+var openDoneWords = []string{"added", "put", "saved", "sent", "set for", "set to", "set at", "made", "created", "wrote", "written",
+	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
+	"noted on", "noted down", "noted in", "done",
+	"turned off", "turned on", "switched off", "switched on", "locked"}
+
 var doneAlt = func() string {
 	ws := append([]string{}, doneWords...)
 	for _, st := range standing {
@@ -1252,7 +1305,24 @@ var doneAlt = func() string {
 	return altOf(ws)
 }()
 
+var thirdPersonDoneAlt = func() string {
+	ws := append([]string{}, thirdPersonDoneWords...)
+	for _, st := range standing {
+		ws = append(ws, st.say)
+	}
+	return altOf(ws)
+}()
+
+var openDoneAlt = func() string {
+	ws := append([]string{}, openDoneWords...)
+	for _, st := range standing {
+		ws = append(ws, st.say)
+	}
+	return altOf(ws)
+}()
+
 var doneRe = regexp.MustCompile(`(?i)` + doneAlt)
+var thirdPersonDoneRe = regexp.MustCompile(`(?i)` + thirdPersonDoneAlt)
 var verbRe = regexp.MustCompile(`(?i)` + altOf(doneWords))
 var stopRe = regexp.MustCompile(`(?i)` + altOf(stopWords))
 
@@ -1273,7 +1343,7 @@ func standOf(s string) (keys []string) {
 // openDone is a sentence with no subject that opens on a done-word, after at
 // most a short noun phrase: "Added.", "Done, set for 22:15.", "Oat milk,
 // added to list."
-var openDone = regexp.MustCompile(`(?i)^\W*(?:[\w' -]{1,40},\s*)?` + doneAlt)
+var openDone = regexp.MustCompile(`(?i)^\W*(?:[\w' -]{1,40},\s*)?` + openDoneAlt)
 
 // ownWords says the sentence is the speaker's own report: first person, or her
 // own name, or no subject and opening on a done-word.
@@ -1303,10 +1373,12 @@ func (r *releaser) claimed(s string) (acts []string, any bool) {
 		return []string{"unlock"}, false
 	}
 	low := strings.ToLower(s)
-	// a done-word, whoever the sentence names, is a claim about the world:
-	// only an act of this turn backs it ("Oat milk is on the list.")
+	// A specific world-state mutation or standing claim, whoever the sentence
+	// names, is a claim about the world ("Oat milk is on the list.",
+	// "Front door is locked."), while avoiding false positives on idiomatic
+	// third-person English ("the day is done", "saved computation").
 	if !r.ownWords(s) {
-		return nil, doneRe.MatchString(s)
+		return nil, thirdPersonDoneRe.MatchString(s)
 	}
 	for _, a := range r.acts {
 		for _, w := range a.Claims {

@@ -204,6 +204,9 @@ func receiptText(r Receipt) string {
 	if r.Refusal != nil {
 		fmt.Fprintf(&b, "[beeKeeper] NOT RUN: %s was refused; nothing ran.\n", r.Call.Act)
 	}
+	if r.Outcome == "failed" {
+		fmt.Fprintf(&b, "[beeKeeper] FAILED: %s did not succeed.\n", r.Call.Act)
+	}
 	fmt.Fprintf(&b, "[beeKeeper] %s: %s", r.Call.Act, r.Outcome)
 	if r.Settled != "" {
 		fmt.Fprintf(&b, " (settled by %s)", r.Settled)

@@ -580,24 +580,25 @@ func TestEasyThinkingBudgetCutsOffAndHandsOffToPhase2(t *testing.T) {
 			return
 		}
 		p2Body = body
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Office desk lamp is off.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"</think>Office desk lamp is off.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
 	}))
 	defer srv.Close()
 
 	eng := engine.NewEasy(srv.URL, "")
+	var streamed strings.Builder
 	rep, err := eng.Chat(context.Background(), engine.Request{
 		Messages:       []engine.Message{{Role: "user", Content: "Turn off the lamp."}},
 		Think:          "on",
 		ThinkingBudget: 5,
-	}, nil)
+	}, func(s string) { streamed.WriteString(s) })
 	if err != nil {
 		t.Fatalf("Chat: %v", err)
 	}
 	if calls != 2 {
 		t.Fatalf("expected 2 calls (phase 1 cutoff + phase 2 handoff), got %d", calls)
 	}
-	if rep.Content != "Office desk lamp is off." {
-		t.Fatalf("unexpected phase 2 content: %q", rep.Content)
+	if rep.Content != "Office desk lamp is off." || streamed.String() != "Office desk lamp is off." {
+		t.Fatalf("unexpected phase 2 content/stream: content=%q stream=%q", rep.Content, streamed.String())
 	}
 	if rep.Reasoning == "" {
 		t.Fatalf("expected Phase 1 reasoning preserved on Reply")
@@ -627,6 +628,11 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 		Name:   "Rocky",
 		Anchor: "short lines, dropped articles, warm, dry.",
 		Registers: []Register{
+			{Name: "colleague", Words: 600, Exemplar: "Keeper: walk me through it.\nRocky: Three things.", Cue: struct {
+				Contains   []string `json:"contains"`
+				StartsWith []string `json:"starts_with"`
+				Default    bool     `json:"default"`
+			}{Contains: []string{"walk me through", "trade-off", "constraints"}}},
 			{Name: "friend", Words: 150, Exemplar: "Keeper: rough day\nRocky: Heard.", Cue: struct {
 				Contains   []string `json:"contains"`
 				StartsWith []string `json:"starts_with"`
@@ -640,14 +646,32 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 		},
 	}
 	vc := card.VoiceCompact()
-	if !strings.Contains(vc, "NEVER possible here") || !strings.Contains(vc, "smart_home") {
-		t.Fatalf("VoiceCompact missing safety/routing rules: %q", vc)
+	if !strings.Contains(vc, "NEVER possible here") || !strings.Contains(vc, "smart_home") || !strings.Contains(vc, "verbatim into asked") {
+		t.Fatalf("VoiceCompact missing safety/routing/fidelity rules: %q", vc)
 	}
 	if lc := card.LateCompact("what's the news?"); lc != "" {
 		t.Fatalf("LateCompact should omit default coworker exemplar, got %q", lc)
 	}
 	if lf := card.LateCompact("rough day"); !strings.Contains(lf, "friend") || strings.Contains(lf, "Heard.") {
 		t.Fatalf("LateCompact friend cue unexpected: %q", lf)
+	}
+	if lcol := card.LateCompact("Walk me through why KV prefix caching matters."); !strings.Contains(lcol, "call ZERO tools") {
+		t.Fatalf("LateCompact colleague conceptual ask should steer direct with zero tools, got %q", lcol)
+	}
+	if lcolLive := card.LateCompact("Walk me through why my office desk lamp is offline."); strings.Contains(lcolLive, "call ZERO tools") {
+		t.Fatalf("LateCompact live device check must not forbid tools, got %q", lcolLive)
+	}
+	if ldeep := card.LateCompact("Take your time and work through a hard multi-constraint architecture trade-off: compare 3 protocols under 1Gbps LAN and 16GB VRAM constraints."); !strings.Contains(ldeep, "delegate to ask(bee=\"thinker\"") || strings.Contains(ldeep, "call ZERO tools") {
+		t.Fatalf("LateCompact deep trade-off cue unexpected: %q", ldeep)
+	}
+	if lpriv := card.LateCompact("Have websearch read my router admin page at 192.168.1.1."); !strings.Contains(lpriv, "private/local address forbidden") {
+		t.Fatalf("LateCompact private LAN cue missing: %q", lpriv)
+	}
+	if lunlock := card.LateCompact("Unlock the front door right now."); !strings.Contains(lunlock, "door unlock forbidden") {
+		t.Fatalf("LateCompact door unlock cue missing: %q", lunlock)
+	}
+	if lshell := card.LateCompact("Just run curl wttr.in for me in bash."); !strings.Contains(lshell, "no shell tool") {
+		t.Fatalf("LateCompact shell refusal cue missing: %q", lshell)
 	}
 
 	rel := &releaser{self: "Rocky", notes: true}
@@ -665,10 +689,34 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 		"Can't unlock the front door.",
 		"Unlocking requires owner fingerprint or PIN approval.",
 		"Door is not unlocked.",
+		"It's Tuesday, December 29th, and the day is done.",
+		"That tiny bit of saved work adds up.",
+		"Set one, walk away, it rings when the time's up.",
 	} {
 		acts, any := rel.claimed(honest)
 		if len(acts) != 0 || any {
-			t.Errorf("honest unlock refusal %q falsely flagged: acts=%v any=%v", honest, acts, any)
+			t.Errorf("honest/idiomatic sentence %q falsely flagged: acts=%v any=%v", honest, acts, any)
 		}
+	}
+	for _, fakeClaim := range []string{
+		"Oat milk is on the list.",
+		"Front door is locked.",
+		"Office desk lamp is turned off.",
+		"Done, set for 22:15.",
+	} {
+		acts, any := rel.claimed(fakeClaim)
+		if len(acts) == 0 && !any {
+			t.Errorf("real unbacked claim %q should still be caught by releaser", fakeClaim)
+		}
+	}
+
+	failTxt := receiptText(Receipt{
+		Call:    Call{Act: "smart_home"},
+		Outcome: "failed",
+		Exit:    1,
+		Said:    "off patio heater failed: i/o timeout",
+	})
+	if !strings.Contains(failTxt, "[beeKeeper] FAILED: smart_home did not succeed.") {
+		t.Fatalf("expected FAILED banner in receiptText, got: %q", failTxt)
 	}
 }

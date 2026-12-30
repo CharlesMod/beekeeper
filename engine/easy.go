@@ -594,9 +594,11 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if useBudget {
 		activeBudget = budget
 	}
-	rep1, budgetHit, err := e.read(reqCtx, resp, start, onDelta, q.OnReasoning, q.OnTool, activeBudget, budgetCancel)
+	safeDelta := wrapStripLeadingThinkClose(onDelta)
+	rep1, budgetHit, err := e.read(reqCtx, resp, start, safeDelta, q.OnReasoning, q.OnTool, activeBudget, budgetCancel)
 	resp.Body.Close()
 	if err != nil || !budgetHit {
+		rep1.Content = stripLeadingThinkClose(rep1.Content)
 		return rep1, err
 	}
 	if ctx.Err() != nil {
@@ -616,6 +618,7 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if err != nil {
 		return rep2, err
 	}
+	rep2.Content = stripLeadingThinkClose(rep2.Content)
 	if rep2.Reasoning == "" {
 		rep2.Reasoning = rep1.Reasoning
 	}
@@ -629,6 +632,45 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	}
 	rep2.Numbers.Completion += p1Comp
 	return rep2, nil
+}
+
+func wrapStripLeadingThinkClose(onDelta func(string)) func(string) {
+	if onDelta == nil {
+		return nil
+	}
+	leadBuf := ""
+	leadDone := false
+	return func(s string) {
+		if leadDone {
+			onDelta(s)
+			return
+		}
+		leadBuf += s
+		trimmed := strings.TrimLeft(leadBuf, " \t\r\n")
+		if trimmed == "" {
+			return
+		}
+		if strings.HasPrefix("</think>", trimmed) && len(trimmed) < len("</think>") {
+			return
+		}
+		leadDone = true
+		if strings.HasPrefix(trimmed, "</think>") {
+			rest := strings.TrimLeft(trimmed[len("</think>"):], " \t\r\n")
+			if rest != "" {
+				onDelta(rest)
+			}
+			return
+		}
+		onDelta(leadBuf)
+	}
+}
+
+func stripLeadingThinkClose(s string) string {
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if strings.HasPrefix(trimmed, "</think>") {
+		return strings.TrimLeft(trimmed[len("</think>"):], " \t\r\n")
+	}
+	return s
 }
 
 func appendThoughtBudgetHandoff(msgs []Message, thought string) []Message {
