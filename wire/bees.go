@@ -32,12 +32,65 @@ func (g Gate) Act(ctx context.Context, c keeper.Call) keeper.Receipt {
 
 // ToCall is keeper's call in the spine's contract.
 func ToCall(c keeper.Call) contracts.Call {
-	out := contracts.Call{ID: c.ID, Item: c.Item, Order: c.Order, Act: c.Act, Realm: contracts.Realm(c.Realm), Args: c.Args,
+	args := c.Args
+	if c.Act == "wake" && args != nil {
+		if rawObj, ok := args["objectives"]; ok && rawObj != nil {
+			if norm, changed := coerceObjectivesList(rawObj); changed {
+				cp := make(map[string]any, len(args))
+				for k, v := range args {
+					cp[k] = v
+				}
+				if norm == nil {
+					delete(cp, "objectives")
+				} else {
+					cp["objectives"] = norm
+				}
+				args = cp
+			}
+		}
+	}
+	out := contracts.Call{ID: c.ID, Item: c.Item, Order: c.Order, Act: c.Act, Realm: contracts.Realm(c.Realm), Args: args,
 		Why: c.Why, From: contracts.Mind, Asked: c.Asked, Sources: c.Sources, AskedFor: c.AskedFor}
 	if c.Expect != nil {
 		out.Expect = &contracts.Check{Kind: c.Expect.Kind, Args: c.Expect.Args}
 	}
 	return out
+}
+
+func coerceObjectivesList(v any) (any, bool) {
+	switch x := v.(type) {
+	case []any:
+		return x, false
+	case []string:
+		out := make([]any, 0, len(x))
+		for _, s := range x {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out, true
+	case string:
+		t := strings.TrimSpace(x)
+		if t == "" {
+			return nil, true
+		}
+		if strings.HasPrefix(t, "[") {
+			var parsed []any
+			if json.Unmarshal([]byte(t), &parsed) == nil {
+				return parsed, true
+			}
+		}
+		if strings.HasPrefix(t, "{") {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(t), &parsed) == nil {
+				return []any{parsed}, true
+			}
+		}
+		return []any{t}, true
+	case map[string]any:
+		return []any{x}, true
+	}
+	return v, false
 }
 
 // FromReceipt is the spine's receipt in keeper's terms.
@@ -316,8 +369,9 @@ var claims = map[string][]string{
 // ints are the arguments a hand reads as numbers.
 var ints = map[string]bool{"start": true, "lines": true, "wait": true}
 
-// doorActs are the hands the doors' card allows (Card).
-var doorActs = map[string]bool{"read": true, "write": true, "edit": true, "run": true}
+// doorActs are the hands the doors' card allows (Card + instant read-only
+// local clock/calc ganglia when named on the bee's conversation card).
+var doorActs = map[string]bool{"read": true, "write": true, "edit": true, "run": true, "clock": true, "calc": true}
 
 // lists are the arguments a hand takes as one line or as a list of words.
 var lists = map[string]bool{"words": true}

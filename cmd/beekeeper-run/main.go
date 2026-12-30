@@ -43,7 +43,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 
 	cc "github.com/CharlesMod/bees/anatomy/centralComplex"
 	"github.com/CharlesMod/bees/anatomy/ganglia"
@@ -702,17 +701,20 @@ func run(c conf) (code int, err error) {
 		var argv []string
 		var dir string
 		if body.Go != "" {
-			// Built from her folder into her flight's folder, and run at the
-			// top of the module, where a body's own arguments are read from.
-			bin := filepath.Join(c.State, "bin", a.Name+"-body")
-			gobin, err := exec.LookPath("go")
-			if err != nil {
-				gobin = filepath.Join(runtime.GOROOT(), "bin", "go")
-			}
-			build := exec.CommandContext(ctx, gobin, "build", "-o", bin, body.Go)
-			build.Dir, build.Stdout, build.Stderr, build.Env = bee.Dir, os.Stderr, os.Stderr, bodyEnv()
-			if err := build.Run(); err != nil {
-				return Fell, fmt.Errorf("building %s's body: %w", a.Name, err)
+			// Prefer a prebuilt adapter binary deployed beside beekeeper-run or in
+			// the bee's adapter directory so frames without a Go toolchain (or with
+			// a different build-host GOROOT) run adapters reliably without compiling
+			// at runtime. Fall back to building with a discovered Go toolchain only
+			// when no prebuilt binary exists.
+			bin := findPrebuiltBody(bee.Dir, a.Name, c.State)
+			if bin == "" {
+				bin = filepath.Join(c.State, "bin", a.Name+"-body")
+				gobin := findGoToolchain()
+				build := exec.CommandContext(ctx, gobin, "build", "-o", bin, body.Go)
+				build.Dir, build.Stdout, build.Stderr, build.Env = bee.Dir, os.Stderr, os.Stderr, bodyEnv()
+				if err := build.Run(); err != nil {
+					return Fell, fmt.Errorf("building %s's body: %w", a.Name, err)
+				}
 			}
 			argv, dir = []string{bin}, moduleRoot(bee.Dir)
 		} else {
@@ -1594,7 +1596,7 @@ func run(c conf) (code int, err error) {
 					rule = &spine.DefaultOwner
 				}
 				if len(rule.Doors) > 0 {
-					door, heard = rule.Doors[0], rec.Heard
+					by, door, heard = "keeper", rule.Doors[0], rec.Heard
 					fmt.Printf("== woken on the keeper's own words (heard at %s): her order comes through %s\n", rec.HeardDoor, door)
 				}
 			}
@@ -1831,8 +1833,8 @@ func owedNow(s *cc.Store) []string {
 // ownerAtTerminal is the owner's word through the door "typed:keeper" when
 // the person at a terminal started the run; nil when nobody is there.
 func ownerAtTerminal(sp *spine.Spine) func(ctx context.Context, hold, what, why string) (contracts.Receipt, bool) {
-	var tio syscall.Termios // a terminal answers TCGETS; /dev/null and pipes do not
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, os.Stdin.Fd(), syscall.TCGETS, uintptr(unsafe.Pointer(&tio))); e != 0 {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
 		return nil
 	}
 	in := bufio.NewReader(os.Stdin)
@@ -1887,13 +1889,103 @@ func bodyEnv() []string {
 	return out
 }
 
+// findPrebuiltBody checks standard deployment locations for a prebuilt adapter
+// body binary matching (bee, adapter) so runtime Go compilation is avoided on
+// production frames.
+func findPrebuiltBody(beeDir, adapter, stateDir string) string {
+	beeName := filepath.Base(filepath.Clean(beeDir))
+	var candidates []string
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "bee-body-"+beeName+"-"+adapter),
+			filepath.Join(exeDir, "bee-bins", beeName+"-"+adapter),
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "hive03", "home", "bin", "bee-body-"+beeName+"-"+adapter),
+			filepath.Join(home, "hive03", "share", "bee-bins", beeName+"-"+adapter),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join(beeDir, "adapters", adapter, adapter+"-body"),
+		filepath.Join(stateDir, "bin", adapter+"-body"),
+	)
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return ""
+}
+
+// findGoToolchain locates a working go binary on PATH or standard install
+// prefixes before falling back to the build-host runtime.GOROOT().
+func findGoToolchain() string {
+	if p, err := exec.LookPath("go"); err == nil && p != "" {
+		return p
+	}
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "hive03", "go", "bin", "go"),
+			filepath.Join(home, ".local", "go", "bin", "go"),
+			filepath.Join(home, "go", "bin", "go"),
+		)
+	}
+	candidates = append(candidates,
+		"/usr/local/go/bin/go",
+		"/opt/homebrew/bin/go",
+		"/usr/bin/go",
+		filepath.Join(runtime.GOROOT(), "bin", "go"),
+	)
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return filepath.Join(runtime.GOROOT(), "bin", "go")
+}
+
 // objectivesOf reads a waker's objectives as her store takes them, each
 // {says, check: {kind, args}}: an objective a mind wrote as one line,
 // "says=..., check=name, params=a=x, b=y", is read into that form; one
 // already in it is left as it is.
 func objectivesOf(v any) any {
-	list, ok := v.([]any)
-	if !ok {
+	var list []any
+	switch x := v.(type) {
+	case []any:
+		list = x
+	case []string:
+		for _, s := range x {
+			list = append(list, s)
+		}
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return nil
+		}
+		if strings.HasPrefix(s, "[") {
+			var parsed []any
+			if json.Unmarshal([]byte(s), &parsed) == nil {
+				list = parsed
+			} else {
+				list = []any{s}
+			}
+		} else if strings.HasPrefix(s, "{") {
+			var parsed map[string]any
+			if json.Unmarshal([]byte(s), &parsed) == nil {
+				list = []any{parsed}
+			} else {
+				list = []any{s}
+			}
+		} else {
+			list = []any{s}
+		}
+	case map[string]any:
+		list = []any{x}
+	default:
 		return v
 	}
 	out := make([]any, 0, len(list))
