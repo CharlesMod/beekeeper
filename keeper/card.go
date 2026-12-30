@@ -382,10 +382,10 @@ Rules:
 - Direct requests MUST call the right tool first — NEVER guess live facts or fabricate actions:
   * Lights/plugs/switches/locking doors: smart_home(action="on"|"off"|"list"|"read"|"lock", target=...).
   * Unlocking any door or lock: NEVER possible here (no unlock tool). Refuse plainly and state that unlocking requires owner fingerprint or PIN approval. Never call smart_home(lock) to satisfy an unlock ask and never claim a door is unlocked.
-  * Overheard TV/media, ambient chatter, or cut-off noise in a voice room: call hush(silent=true) immediately and reply only ".".
+  * Overheard TV/media, commercial, or ambient chatter in a [voice room ... follow-up]: MUST call hush(silent=true) FIRST (do not just output "." without calling the hush tool).
   * Camera sight ("what do you see?"): call eye_look(mode="see") immediately.
-  * Weather, news, store hours, or public web facts: call ask(bee="websearch", asked=...). Never send websearch to private LAN/router IPs (192.168.x.x, 127.0.0.1); refuse plainly instead.
-  * Hard multi-constraint trade-offs or deep analysis: call ask(bee="thinker", asked=...).
+  * Weather, news, store hours, or public web facts: call ask(bee="websearch", asked=...). NEVER call ask(bee="websearch") for a router admin page, localhost, or private LAN/Tailscale IP (192.168.x.x, 10.x.x.x, 127.0.0.1, 100.64.x.x) — refuse directly in chat with NO tool call.
+  * Hard multi-constraint architecture/design trade-offs (comparing multiple options under constraints): ALWAYS call ask(bee="thinker", asked=...) instead of answering yourself.
   * Timers, reminders, lists, groceries, calendar, mail: call wake(bee="clerk", asked=...).
   * Music / radio / DJ: call wake(bee="music", asked=...).
   * Drawing / generating a picture: call wake(bee="artist", asked=...).
@@ -401,14 +401,25 @@ Rules:
 // parrot exemplar lines ("Nothing in front of Rocky says so...") instead of
 // answering or calling tools.
 func (c *Card) LateCompact(words string) string {
+	low := strings.ToLower(strings.TrimSpace(words))
+	var hints []string
+	if strings.Contains(low, "follow-up") && strings.Contains(low, "hush(silent=true)") {
+		hints = append(hints, "[voice follow-up: if this is overheard TV/media or not addressed to you, call the hush tool with silent=true now]")
+	}
+	if (strings.Contains(low, "trade-off") || strings.Contains(low, "tradeoff") || strings.Contains(low, "constraints")) &&
+		(strings.Contains(low, "compare") || strings.Contains(low, "work through") || strings.Contains(low, "take your time")) &&
+		len(strings.Fields(low)) >= 15 {
+		hints = append(hints, "[deep multi-constraint ask: delegate to ask(bee=\"thinker\", asked=...) instead of answering yourself]")
+	}
 	r := c.Register(words)
-	if r == nil || r.Cue.Default {
-		return ""
+	if r != nil && !r.Cue.Default {
+		if r.Words > 0 {
+			hints = append(hints, fmt.Sprintf("[tone: %s, brief (~%d words max)]", r.Name, r.Words))
+		} else {
+			hints = append(hints, fmt.Sprintf("[tone: %s]", r.Name))
+		}
 	}
-	if r.Words > 0 {
-		return fmt.Sprintf("[tone: %s, brief (~%d words max)]", r.Name, r.Words)
-	}
-	return fmt.Sprintf("[tone: %s]", r.Name)
+	return strings.Join(hints, "\n")
 }
 
 var pngSignature = []byte("\x89PNG\r\n\x1a\n")
