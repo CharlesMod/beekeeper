@@ -166,7 +166,7 @@ func (c *Conversation) Ahead(ctx context.Context, words string, out Out) {
 	c.ahead = a
 	sampler := "rp"
 	if c.useCompactPrompt() {
-		sampler = "official"
+		sampler = "tool"
 	}
 	q := engine.Request{Messages: msgs, Tools: c.tools, ToolChoice: "auto", Sampler: sampler, MaxTokens: c.room(msgs), Slot: c.Slot, Think: "off", ContextKey: c.ContextKey}
 	feed := a.rel.feed

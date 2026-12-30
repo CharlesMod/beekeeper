@@ -82,6 +82,11 @@ type Conversation struct {
 	// Card.LateCompact) for compact (<8B) models. Nil auto-detects from the
 	// engine's served model name (IsCompactModel).
 	CompactPrompt *bool
+	// RouteIntent enables the 2-step structured intent micro-router before
+	// Round 1 of Say (grammar-constrained JSON, Sampler="structured",
+	// Think="off", NoCache=true) so chat/refuse turns run with ToolChoice="none"
+	// while keeping Slot 0's Conversation KV prefix warm.
+	RouteIntent bool
 	// ContextKey optionally sets X-Context-Key / X-Hive-Session on fast-tier
 	// calls so KV prefix affinity stays pinned across turns and deep escalations.
 	ContextKey string
@@ -266,6 +271,47 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			}
 		}
 	}
+	round1ToolChoice := "auto"
+	round1Think := ""
+	if way.first == nil && !way.laid && c.RouteIntent {
+		if dec, ok := c.routeTurn(ctx, words); ok {
+			out("fact", fmt.Sprintf("[beeKeeper] route -> %s", dec.Route))
+			if dec.Route == "hush" && strings.Contains(strings.ToLower(words), "follow-up") {
+				// Overheard media, side conversation, or room follow-up dismissal:
+				// execute the real hush hand directly in code without a second LLM
+				// call so the room listener closes in ~150ms with zero risk of
+				// accidental speech or echoing "hush(silent=true)" as text.
+				extra := c.bottom(words)
+				if err := c.add(Turn{Seq: c.th.Next(), Role: "user", Text: words, Extra: extra}); err != nil {
+					return "", err
+				}
+				p := Proposed{
+					CallID: "route-hush",
+					Act:    "hush",
+					Args:   map[string]any{"silent": true, "reason": "not_addressed"},
+				}
+				c.add(Turn{Seq: c.th.Next(), Role: "assistant", Calls: callsOf(Answer{Proposals: []Proposed{p}})})
+				t, r, _ := c.one(ctx, p)
+				if r != nil {
+					out("act", fmt.Sprintf("[beeKeeper] %s -> %s", p.Signature(), r.Outcome))
+				}
+				c.add(t)
+				c.add(Turn{Seq: c.th.Next(), Role: "assistant", Text: "."})
+				c.last = nil
+				return ".", nil
+			}
+			note, tc, th := routeDirective(dec)
+			if tc != "" {
+				round1ToolChoice = tc
+			}
+			if th != "" {
+				round1Think = th
+			}
+			if note != "" {
+				c.pending = append(c.pending, note)
+			}
+		}
+	}
 	extra := way.extra
 	if !way.laid {
 		extra = c.bottom(words)
@@ -348,6 +394,13 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 		out("thinking", c.Name)
 	}
 	rel.stood = c.stoodFor
+	if round1ToolChoice == "none" {
+		// On explicit chat/refuse turns where tools are disabled, keep the
+		// hard door-unlock fabrication guard active while avoiding false
+		// "[beeKeeper: not done]" interruptions on normal prose ("written",
+		// "sent", "played") in explanations or banter.
+		rel.onlyUnlock = true
+	}
 	worked, tried := map[string]bool{}, map[string]string{}
 	retried := false // a claim no receipt backed: her mind is asked once more, once a turn
 	for round := 1; ; round++ {
@@ -381,14 +434,31 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			if think == "" && c.ThinkingBudget > 0 {
 				think = "on"
 			}
+			budget := c.ThinkingBudget
+			if round == 1 && round1Think != "" {
+				think = round1Think
+				if think == "off" {
+					budget = 0
+				}
+			}
+			toolChoice := "auto"
+			if round == 1 && round1ToolChoice != "" {
+				toolChoice = round1ToolChoice
+			}
 			sampler := "rp"
 			if c.useCompactPrompt() {
-				// Compact (<8B) models use their recommended official sampling
-				// profile rather than high-temperature creative roleplay ("rp").
-				sampler = "official"
+				// Compact (<8B) models use their official Qwen3.5 profiles:
+				// "chat" (temp=0.7, top_p=0.80, presence_penalty=1.0) on
+				// direct chat/refuse turns to prevent repetition loops, and
+				// "tool" (temp=0.6, top_p=0.95, top_k=20) on tool-calling turns.
+				if toolChoice == "none" {
+					sampler = "chat"
+				} else {
+					sampler = "tool"
+				}
 			}
 			q := engine.Request{Messages: msgs, Tools: c.tools,
-				ToolChoice: "auto", Sampler: sampler, MaxTokens: capped, Slot: c.Slot, Think: think, ThinkingBudget: c.ThinkingBudget, ContextKey: c.ContextKey}
+				ToolChoice: toolChoice, Sampler: sampler, MaxTokens: capped, Slot: c.Slot, Think: think, ThinkingBudget: budget, ContextKey: c.ContextKey}
 			if !tap.none() {
 				q.OnTool = tap.piece
 			}
@@ -1143,6 +1213,9 @@ type releaser struct {
 	own string
 	// stood says the session's latest standing receipt states one of the keys.
 	stood func(keys []string) bool
+	// onlyUnlock restricts claim checks to fabricated door-unlock claims on
+	// routed pure-chat/refuse turns so explanations never false-trigger notDone.
+	onlyUnlock bool
 }
 
 // heldLine is a line the releaser holds back. A claim names the acts any
@@ -1259,9 +1332,10 @@ var standKeys = map[string][]string{
 // stopWords in a later receipt of the same act end a state its earlier one stated.
 var stopWords = []string{"stopped", "removed", "discarded", "cancelled", "canceled", "refused", "failed", "held"}
 
-// notYet marks a sentence that is a plan, an offer or a question, not a
-// report: "I'll put it there" claims nothing yet.
-var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|she'll|he'll|they'll|it'll|you'll|will|going to|let me|shall|would|can|could|should|want|need|if|not|no|nothing|never|yet|isn't|hasn't|haven't|wasn't|didn't|won't|cannot|can't)\b|\?\s*$`)
+// notYet marks a sentence that is a plan, an offer, a question, or an honest
+// failure/refusal report: "I'll put it there" or "Turning it off failed"
+// claims nothing succeeded.
+var notYet = regexp.MustCompile(`(?i)\b(i'll|we'll|she'll|he'll|they'll|it'll|you'll|will|going to|let me|shall|would|can|could|should|want|need|if|not|no|nothing|never|yet|isn't|hasn't|haven't|wasn't|didn't|won't|cannot|can't|couldn't|failed|fail|timeout|timed out|refused|unable|unreachable|error)\b|\?\s*$`)
 
 // pseudoAct is a bracketed line made to look like an act's record: "[note:
 // added milk]". Only the harness writes those; hers is words.
@@ -1284,10 +1358,10 @@ func altOf(ws []string) string {
 // everyday English words like "done", "made", "put", "saved", "set" that cause
 // false positives in casual chat such as "the day is done" or "saved work").
 var thirdPersonDoneWords = []string{"added", "sent", "created", "wrote", "written",
-	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
+	"removed", "deleted", "cleared", "trashed", "played", "booked", "reminded", "drafted",
 	"noted on", "noted down", "noted in",
 	"turned off", "turned on", "switched off", "switched on", "locked",
-	"is set for", "timer is set", "timer set", "is saved", "was saved"}
+	"is scheduled", "was scheduled", "is set for", "timer is set", "timer set", "is saved", "was saved"}
 
 // openDoneWords are doneWords valid at the start of a subjectless confirmation
 // ("Done.", "Added.", "Set for 22:15."), excluding bare imperative "Set ..."
@@ -1371,6 +1445,9 @@ func (r *releaser) claimed(s string) (acts []string, any bool) {
 		// require a literal worked "unlock" receipt so fabricated door-unlock
 		// replies are always intercepted in code.
 		return []string{"unlock"}, false
+	}
+	if r.onlyUnlock {
+		return nil, false
 	}
 	low := strings.ToLower(s)
 	// A specific world-state mutation or standing claim, whoever the sentence

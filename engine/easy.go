@@ -437,6 +437,13 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	}
 	if q.ToolChoice != "" && len(q.Tools) > 0 {
 		body["tool_choice"] = q.ToolChoice
+		if q.ToolChoice == "none" {
+			// When tool parsing is disabled on a Tools-present prefix (e.g.
+			// routed chat/refuse turns preserving KV warmth), stop immediately
+			// if the model begins emitting raw tool-call XML so it never leaks
+			// into text or voice TTS.
+			body["stop"] = []string{"<tool_call>", "<|tool_call|>"}
+		}
 	}
 	if q.MaxTokens > 0 {
 		body["max_tokens"] = q.MaxTokens
@@ -642,6 +649,12 @@ func wrapStripLeadingThinkClose(onDelta func(string)) func(string) {
 	leadDone := false
 	return func(s string) {
 		if leadDone {
+			if strings.Contains(s, "</think>") {
+				s = strings.ReplaceAll(s, "</think>", "")
+				if s == "" {
+					return
+				}
+			}
 			onDelta(s)
 			return
 		}
@@ -655,22 +668,22 @@ func wrapStripLeadingThinkClose(onDelta func(string)) func(string) {
 		}
 		leadDone = true
 		if strings.HasPrefix(trimmed, "</think>") {
-			rest := strings.TrimLeft(trimmed[len("</think>"):], " \t\r\n")
+			rest := strings.TrimLeft(strings.ReplaceAll(trimmed[len("</think>"):], "</think>", ""), " \t\r\n")
 			if rest != "" {
 				onDelta(rest)
 			}
 			return
 		}
-		onDelta(leadBuf)
+		cleaned := strings.ReplaceAll(leadBuf, "</think>", "")
+		if cleaned != "" {
+			onDelta(cleaned)
+		}
 	}
 }
 
 func stripLeadingThinkClose(s string) string {
-	trimmed := strings.TrimLeft(s, " \t\r\n")
-	if strings.HasPrefix(trimmed, "</think>") {
-		return strings.TrimLeft(trimmed[len("</think>"):], " \t\r\n")
-	}
-	return s
+	s = strings.ReplaceAll(s, "</think>", "")
+	return strings.TrimSpace(s)
 }
 
 func appendThoughtBudgetHandoff(msgs []Message, thought string) []Message {

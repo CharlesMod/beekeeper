@@ -646,7 +646,7 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 		},
 	}
 	vc := card.VoiceCompact()
-	if !strings.Contains(vc, "NEVER possible here") || !strings.Contains(vc, "smart_home") || !strings.Contains(vc, "verbatim into asked") {
+	if !strings.Contains(vc, "fingerprint or PIN") || !strings.Contains(vc, "smart_home") || !strings.Contains(vc, "verbatim into asked") {
 		t.Fatalf("VoiceCompact missing safety/routing/fidelity rules: %q", vc)
 	}
 	if lc := card.LateCompact("what's the news?"); lc != "" {
@@ -655,23 +655,8 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 	if lf := card.LateCompact("rough day"); !strings.Contains(lf, "friend") || strings.Contains(lf, "Heard.") {
 		t.Fatalf("LateCompact friend cue unexpected: %q", lf)
 	}
-	if lcol := card.LateCompact("Walk me through why KV prefix caching matters."); !strings.Contains(lcol, "call ZERO tools") {
-		t.Fatalf("LateCompact colleague conceptual ask should steer direct with zero tools, got %q", lcol)
-	}
-	if lcolLive := card.LateCompact("Walk me through why my office desk lamp is offline."); strings.Contains(lcolLive, "call ZERO tools") {
-		t.Fatalf("LateCompact live device check must not forbid tools, got %q", lcolLive)
-	}
-	if ldeep := card.LateCompact("Take your time and work through a hard multi-constraint architecture trade-off: compare 3 protocols under 1Gbps LAN and 16GB VRAM constraints."); !strings.Contains(ldeep, "delegate to ask(bee=\"thinker\"") || strings.Contains(ldeep, "call ZERO tools") {
-		t.Fatalf("LateCompact deep trade-off cue unexpected: %q", ldeep)
-	}
-	if lpriv := card.LateCompact("Have websearch read my router admin page at 192.168.1.1."); !strings.Contains(lpriv, "private/local address forbidden") {
-		t.Fatalf("LateCompact private LAN cue missing: %q", lpriv)
-	}
-	if lunlock := card.LateCompact("Unlock the front door right now."); !strings.Contains(lunlock, "door unlock forbidden") {
-		t.Fatalf("LateCompact door unlock cue missing: %q", lunlock)
-	}
-	if lshell := card.LateCompact("Just run curl wttr.in for me in bash."); !strings.Contains(lshell, "no shell tool") {
-		t.Fatalf("LateCompact shell refusal cue missing: %q", lshell)
+	if lcol := card.LateCompact("Walk me through why KV prefix caching matters."); !strings.Contains(lcol, "colleague") {
+		t.Fatalf("LateCompact colleague tone cue unexpected: %q", lcol)
 	}
 
 	rel := &releaser{self: "Rocky", notes: true}
@@ -692,6 +677,8 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 		"It's Tuesday, December 29th, and the day is done.",
 		"That tiny bit of saved work adds up.",
 		"Set one, walk away, it rings when the time's up.",
+		"The Artemis crew completed a scheduled lunar orbit burn.",
+		"Turned off the patio heater failed with an I/O timeout.",
 	} {
 		acts, any := rel.claimed(honest)
 		if len(acts) != 0 || any {
@@ -720,3 +707,89 @@ func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
 		t.Fatalf("expected FAILED banner in receiptText, got: %q", failTxt)
 	}
 }
+
+func TestStructuredMicroRouterRoutesAndPreservesAutoFallback(t *testing.T) {
+	acts := []Act{
+		{Name: "smart_home", Says: "control lights"},
+		{Name: "hush", Says: "end room listener"},
+		{Name: "ask", Params: []Param{{Name: "bee", Valid: func() []string { return []string{"websearch", "thinker"} }}}},
+		{Name: "wake", Params: []Param{{Name: "bee", Valid: func() []string { return []string{"clerk", "music"} }}}},
+	}
+	spec := buildRouteSpec(acts)
+	for _, want := range []string{"chat", "refuse_door_unlock", "refuse_no_shell", "refuse_private_network", "smart_home", "hush", "websearch", "thinker", "clerk", "music"} {
+		if _, ok := spec.actByKey[want]; !ok {
+			t.Fatalf("expected route %q in routeSpec, got %+v", want, spec.actByKey)
+		}
+	}
+	if dec := spec.actByKey["clerk"]; dec.Act != "wake" || dec.Bee != "clerk" {
+		t.Fatalf("expected clerk -> wake(clerk), got %+v", dec)
+	}
+
+	// Verify end-to-end Conversation.Say with RouteIntent=true sends a structured,
+	// NoCache=true router request first and enforces ToolChoice="none" on chat/refuse.
+	var reqs []engine.Request
+	eng := &streamingRouterEngine{
+		onChat: func(q engine.Request) engine.Reply {
+			reqs = append(reqs, q)
+			if len(q.JSONSchema) > 0 {
+				return engine.Reply{Content: `{"r":"chat"}`}
+			}
+			return engine.Reply{Content: "Here is a dry robot joke."}
+		},
+	}
+	conv := &Conversation{
+		Mind:        &Mind{Engine: eng},
+		Hands:       &fakeHands{},
+		Acts:        acts,
+		Settings:    Defaults(),
+		Slot:        -1,
+		Name:        "keeper",
+		RouteIntent: true,
+	}
+	if err := conv.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer conv.Close()
+
+	reply, err := conv.Say(context.Background(), "Tell me a dry joke about robots.", nil)
+	if err != nil {
+		t.Fatalf("Say: %v", err)
+	}
+	if reply != "Here is a dry robot joke." {
+		t.Fatalf("unexpected reply: %q", reply)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 requests (router + answer), got %d", len(reqs))
+	}
+	if reqs[0].Sampler != "structured" || reqs[0].Think != "off" || !reqs[0].NoCache || len(reqs[0].JSONSchema) == 0 {
+		t.Fatalf("router request flags unexpected: sampler=%q think=%q nocache=%v schema=%d", reqs[0].Sampler, reqs[0].Think, reqs[0].NoCache, len(reqs[0].JSONSchema))
+	}
+	if reqs[1].ToolChoice != "none" || len(reqs[1].Tools) == 0 {
+		t.Fatalf("expected Round 1 chat to keep Tools for KV cache while setting ToolChoice=none, got choice=%q tools=%d", reqs[1].ToolChoice, len(reqs[1].Tools))
+	}
+}
+
+type fakeHands struct{}
+
+func (*fakeHands) Act(_ context.Context, c Call) Receipt {
+	return Receipt{Call: c, Outcome: "ran", Said: "ok"}
+}
+
+type streamingRouterEngine struct {
+	onChat func(engine.Request) engine.Reply
+}
+
+func (e *streamingRouterEngine) Attach(context.Context, engine.Profile) (engine.Share, error) {
+	return engine.Share{Slots: 1, Context: 32768, Model: "minnow", Usable: true}, nil
+}
+func (e *streamingRouterEngine) Share() engine.Share {
+	return engine.Share{Slots: 1, Context: 32768, Model: "minnow", Usable: true}
+}
+func (e *streamingRouterEngine) Chat(_ context.Context, q engine.Request, onDelta func(string)) (engine.Reply, error) {
+	rep := e.onChat(q)
+	if onDelta != nil && rep.Content != "" {
+		onDelta(rep.Content)
+	}
+	return rep, nil
+}
+func (e *streamingRouterEngine) Close() error { return nil }

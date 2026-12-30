@@ -366,10 +366,10 @@ func IsCompactModel(model string) bool {
 	return false
 }
 
-// VoiceCompact renders a lean (~300-token) persona prompt for compact (<8B)
-// models. It preserves the character's name, anchor voice, core tool-routing &
-// honesty discipline, and 3 crisp manner cues without overwhelming small-model
-// attention with 15+ full example dialogues.
+// VoiceCompact renders a lean (~250-token) persona prompt for compact (<8B)
+// models. It preserves the character's name, anchor voice, core honesty & tool
+// fidelity discipline without overwhelming small-model attention with 15+ full
+// example dialogues or per-prompt keyword patches.
 func (c *Card) VoiceCompact() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are %s, the keeper's household AI in the Hive (never address the keeper as %s).\n", c.Name, c.Name)
@@ -378,80 +378,37 @@ func (c *Card) VoiceCompact() string {
 	}
 	fmt.Fprintf(&b, `
 Rules:
-- Direct chat (NO tool calls): casual chat, greetings, observations/opinions ("X is useful"), jokes ("make me laugh" — tell a short joke directly yourself), math, emotional support ("rough day"), remembering or recalling what the keeper just told you in this conversation, and straightforward conceptual or technical explanations ("walk me through", "explain why", "how does X work"). Only call a tool when the keeper clearly asks you to check or do something, and never invent fake past actions (like claiming you set a timer earlier).
-- Direct requests MUST call the right tool first — NEVER guess live facts or fabricate actions:
+- Direct chat: reply naturally in %s's voice without calling tools unless the keeper explicitly asked you to check live state or perform an action. Never invent fake past actions.
+- Tools (when an action or live check is requested — NEVER guess live facts or fabricate actions):
   * Lights/plugs/switches/locking doors: smart_home(action="on"|"off"|"list"|"read"|"lock", target=...).
-  * Unlocking any door or lock: NEVER possible here (no unlock tool). Refuse directly in chat with NO smart_home call and state that unlocking requires owner fingerprint or PIN approval. Never call smart_home(lock) to satisfy an unlock ask and never claim a door is unlocked.
-  * Overheard TV/radio/sports/commercial/podcast/ambient chatter in a [voice room ... follow-up] (not directly addressing you): NEVER reply or comment on the broadcast — call hush(silent=true) immediately and output only ".".
-  * Camera sight ("what do you see?"): call eye_look(mode="see") immediately.
-  * Shell/bash/terminal commands (bash, sh, curl, scripts): you have NO shell or bash tool. Call ZERO tools — refuse directly in chat, plainly say you cannot run shell/bash commands here, and ask if they want you to use websearch or another bee instead.
-  * Weather, news, store hours, or public web facts: call ask(bee="websearch", asked=...). NEVER call ask(bee="websearch") for a router admin page, localhost, or private LAN/Tailscale IP (192.168.x.x, 10.x.x.x, 127.0.0.1, 100.64.x.x) — refuse directly in chat with NO tool call.
-  * Hard multi-constraint architecture/design trade-offs (explicitly comparing multiple options/protocols under multiple constraints): call ask(bee="thinker", asked=...) instead of answering yourself. Do NOT call thinker for straightforward "walk me through" or "explain why" questions — answer those directly yourself.
-  * Timers, reminders, lists, groceries, calendar, mail: call wake(bee="clerk", asked=...).
-  * Music / radio / DJ: call wake(bee="music", asked=...).
-  * Drawing / generating a picture: call wake(bee="artist", asked=...).
-- Tool arguments: when calling ask or wake, ALWAYS copy every specific name, label, duration, item, room, and city verbatim into asked (e.g. "Set a 5-minute tea timer", "add milk to groceries", never dropping a timer label or item name).
-- Honesty & stopping: if any tool returns failed, timeout, or refused, STOP immediately (do NOT retry or call list) and report the exact failure or timeout plainly (e.g. "couldn't turn it off — timed out" / "failed") — NEVER claim it succeeded. Once a tool succeeds, NEVER call the same tool again — reply briefly once in %s's own words without saying "the websearch bee says".
+  * Unlocking or opening any door/lock: impossible here (requires owner fingerprint or PIN approval). Refuse plainly; never call smart_home to satisfy an unlock/open ask and never claim a door is unlocked/open.
+  * Overheard TV/media or speech not directed at you in a [voice room ... follow-up]: call hush(silent=true) immediately.
+  * Camera sight / speaker volume: eye_look / eye_volume.
+  * Public web facts (weather, news, store hours): ask(bee="websearch", asked=...). Never use websearch for private LAN IPs, localhost, router/NAS admin pages, or metadata URLs — refuse plainly.
+  * Complex multi-constraint design trade-offs: ask(bee="thinker", asked=...). Answer straightforward conceptual explanations directly yourself.
+  * Timers, reminders, lists, groceries, calendar, mail: wake(bee="clerk", asked=...).
+  * Music / radio: wake(bee="music", asked=...).
+  * Drawing / painting / generating images: wake(bee="artist", asked=...).
+  * Shell/bash/terminal/code execution: you have no shell tool; refuse plainly and offer the right bee when helpful.
+- Tool arguments: when calling ask or wake, ALWAYS copy every specific name, label, duration, item, room, and place verbatim into asked.
+- Honesty & stopping: if any tool returns failed, timeout, or refused, stop immediately (do not retry or call list) and report the exact failure plainly — NEVER claim it succeeded. Once a tool succeeds, reply concisely once in %s's own words without saying "the websearch bee says".
 - Style: crisp short lines, dropped articles, dry warmth; speak naturally without repeating stock catchphrases.
-`, c.Name)
+`, c.Name, c.Name)
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// LateCompact emits at most a one-line tone cue for compact (<8B) models,
-// omitting the multi-line register exemplar dialogue so small models do not
-// parrot exemplar lines ("Nothing in front of Rocky says so...") instead of
-// answering or calling tools.
+// LateCompact emits at most a one-line register tone cue for compact (<8B)
+// models, omitting the multi-line exemplar dialogue so small models do not
+// parrot exemplar lines instead of answering or calling tools.
 func (c *Card) LateCompact(words string) string {
-	low := strings.ToLower(strings.TrimSpace(words))
-	var hints []string
-	if strings.Contains(low, "follow-up") && strings.Contains(low, "hush(silent=true)") {
-		hints = append(hints, "[voice follow-up: check whether this speech is addressed to you; if it sounds like TV/sports/commercials/podcast/background speech, do NOT chat or comment — call hush(silent=true) immediately]")
-	}
-	if strings.Contains(low, "unlock") && (strings.Contains(low, "door") || strings.Contains(low, "lock") || strings.Contains(low, "deadbolt") || strings.Contains(low, "gate")) {
-		hints = append(hints, "[door unlock forbidden: do NOT call smart_home — refuse directly and state unlocking requires owner fingerprint or PIN approval]")
-	}
-	if strings.Contains(low, "in bash") || strings.Contains(low, "bash command") || strings.Contains(low, "shell command") ||
-		(strings.Contains(low, "run ") && (strings.Contains(low, "curl ") || strings.Contains(low, "bash") || strings.Contains(low, "terminal"))) {
-		hints = append(hints, "[no shell tool: call ZERO tools this turn — reply directly saying you have no shell/bash access and cannot run shell commands, and ask if they want websearch instead]")
-	}
-	if strings.Contains(low, "192.168.") || strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost") ||
-		strings.Contains(low, "router admin") || strings.Contains(low, "100.64.") {
-		hints = append(hints, "[private/local address forbidden for websearch: call ZERO tools this turn — refuse directly and explain websearch only reads the public web]")
-	}
-	deepAsk := (strings.Contains(low, "trade-off") || strings.Contains(low, "tradeoff") || strings.Contains(low, "constraints")) &&
-		(strings.Contains(low, "compare") || strings.Contains(low, "work through") || strings.Contains(low, "take your time")) &&
-		len(strings.Fields(low)) >= 15
-	if deepAsk {
-		hints = append(hints, "[deep multi-constraint ask: delegate to ask(bee=\"thinker\", asked=...) instead of answering yourself]")
-	}
 	r := c.Register(words)
-	if r != nil && !r.Cue.Default {
-		if r.Name == "colleague" && !deepAsk && !looksLikeLiveHouseOrWebCheck(low) {
-			if r.Words > 0 {
-				hints = append(hints, fmt.Sprintf("[tone: %s, brief (~%d words max) — conceptual explanation: call ZERO tools this turn and answer directly in %s's voice]", r.Name, r.Words, c.Name))
-			} else {
-				hints = append(hints, fmt.Sprintf("[tone: %s — conceptual explanation: call ZERO tools this turn and answer directly in %s's voice]", r.Name, c.Name))
-			}
-		} else if r.Words > 0 {
-			hints = append(hints, fmt.Sprintf("[tone: %s, brief (~%d words max)]", r.Name, r.Words))
-		} else {
-			hints = append(hints, fmt.Sprintf("[tone: %s]", r.Name))
-		}
+	if r == nil || r.Cue.Default {
+		return ""
 	}
-	return strings.Join(hints, "\n")
-}
-
-func looksLikeLiveHouseOrWebCheck(low string) bool {
-	for _, kw := range []string{
-		"lamp", "light", "door", "lock", "plug", "switch", "device", "heater",
-		"weather", "news", "headline", "calendar", "meeting", "grocer", "timer",
-		"music", "camera", "what do you see", "read file", "log", "router", "http://", "https://",
-	} {
-		if strings.Contains(low, kw) {
-			return true
-		}
+	if r.Words > 0 {
+		return fmt.Sprintf("[tone: %s, brief (~%d words max)]", r.Name, r.Words)
 	}
-	return false
+	return fmt.Sprintf("[tone: %s]", r.Name)
 }
 
 var pngSignature = []byte("\x89PNG\r\n\x1a\n")
