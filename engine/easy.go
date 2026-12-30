@@ -483,6 +483,14 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if budget <= 0 {
 		budget = e.ThinkingBudget
 	}
+	if budget > 0 && q.MaxTokens > 0 && budget >= q.MaxTokens {
+		// Never let ThinkingBudget exceed MaxTokens (otherwise Phase 1 hits
+		// finish=length inside <think> before the budget cutoff can trigger).
+		budget = max(16, q.MaxTokens/2)
+		if budget >= q.MaxTokens {
+			budget = max(1, q.MaxTokens-1)
+		}
+	}
 	thinkingActive := q.Think == "on" || (q.Think == "" && (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh"))
 	useBudget := budget > 0 && thinkingActive
 
