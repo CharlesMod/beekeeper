@@ -866,6 +866,54 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 
 		reanchoredThisStep := false
+
+		// Pre-execute contiguous leading pure-read tool calls concurrently when
+		// the model batches >=2 independent read/search calls in one turn.
+		// Stops before the first non-read call so reads after edits never see
+		// stale files, and consumes results in exact tcIdx order below.
+		var preExec []ToolResult
+		var preExecOK []bool
+		if len(rep.ToolCalls) >= 2 {
+			eligible := make([]int, 0, len(rep.ToolCalls))
+			seenBatchSig := make(map[string]bool, len(rep.ToolCalls))
+			for idx, tc := range rep.ToolCalls {
+				effN, effA := unwrapHarnessToolCall(tc.Function.Name, tc.Function.Arguments)
+				if !isParallelSafeReadTool(effN) {
+					break
+				}
+				sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
+				if idx == 0 && sig == lastCallSig {
+					continue
+				}
+				if seenBatchSig[sig] || seenIdentical[sig] >= 1 {
+					continue
+				}
+				if rp, rs, re, ok := parseReadFileSpan(effN, effA); ok && spanAlreadyCovered(readSpans[rp], rs, re) {
+					continue
+				}
+				seenBatchSig[sig] = true
+				eligible = append(eligible, idx)
+			}
+			if len(eligible) >= 2 {
+				preExec = make([]ToolResult, len(rep.ToolCalls))
+				preExecOK = make([]bool, len(rep.ToolCalls))
+				sem := make(chan struct{}, 6)
+				var wg sync.WaitGroup
+				for _, idx := range eligible {
+					tc := rep.ToolCalls[idx]
+					wg.Add(1)
+					go func(i int, name, rawArgs string) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						preExec[i] = h.cfg.ExecTool(ctx, name, rawArgs, false)
+						preExecOK[i] = true
+					}(idx, tc.Function.Name, tc.Function.Arguments)
+				}
+				wg.Wait()
+			}
+		}
+
 		for tcIdx, tc := range rep.ToolCalls {
 			sig := tc.Function.Name + ":" + strings.TrimSpace(tc.Function.Arguments)
 			h.Emit(Event{Kind: "tool_call", Tool: tc.Function.Name, Args: clipString(tc.Function.Arguments, 240)})
@@ -953,7 +1001,11 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					Denied: true,
 				}
 			} else {
-				res = h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, false)
+				if preExecOK != nil && preExecOK[tcIdx] {
+					res = preExec[tcIdx]
+				} else {
+					res = h.cfg.ExecTool(ctx, tc.Function.Name, tc.Function.Arguments, false)
+				}
 				outHash := shortHash(res.Output)
 
 				// Record actual returned line span for read_file (including auto-expanded spans).
@@ -1003,6 +1055,17 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					if effName == "edit_file" && !res.Denied {
 						editMissThisCall = true
 						if editFilePath != "" {
+							// Clear read-span and identical-read dedup for this file so
+							// the model can immediately call read_file to inspect exact
+							// lines and recover from a target mismatch instead of being
+							// blocked by "[already read ... — do not re-read]".
+							delete(readSpans, editFilePath)
+							for k := range seenIdentical {
+								if strings.Contains(k, "read_file") && strings.Contains(k, editFilePath) {
+									delete(seenIdentical, k)
+									delete(lastOutputHash, k)
+								}
+							}
 							editFileMisses[editFilePath]++
 							if editTargetKey != "" {
 								failedEditTargets[editTargetKey]++
@@ -1530,6 +1593,15 @@ func unwrapHarnessToolCall(name, rawArgs string) (string, string) {
 func isPureReadTool(name string) bool {
 	switch name {
 	case "read_file", "grep", "find_files":
+		return true
+	default:
+		return false
+	}
+}
+
+func isParallelSafeReadTool(name string) bool {
+	switch name {
+	case "read_file", "grep", "find_files", "list_tools", "web_search", "web_fetch":
 		return true
 	default:
 		return false

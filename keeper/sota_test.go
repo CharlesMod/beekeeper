@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/CharlesMod/beekeeper/engine"
 )
@@ -470,5 +472,85 @@ func TestHarnessAdaptiveMinEffortAndCrossTurnEditMissLoopGuard(t *testing.T) {
 	}
 	if !foundLoopGuard {
 		t.Fatalf("expected cross-turn edit_file loop guard message in tool outputs, got %v", toolOutputs)
+	}
+}
+
+func TestHarnessParallelReadBatchAndReadAfterEditMiss(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenSessionStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := 0
+	var step3ToolOut string
+	eng := &sotaTestEngine{
+		onChat: func(q engine.Request) engine.Reply {
+			step++
+			if step == 4 && len(q.Messages) > 0 && q.Messages[len(q.Messages)-1].Role == "tool" {
+				step3ToolOut = q.Messages[len(q.Messages)-1].Content
+			}
+			switch step {
+			case 1:
+				return engine.Reply{ToolCalls: []engine.ToolCall{
+					makeTestToolCall("r1", "call_tool", `{"name":"read_file","args":{"path":"a.py","start_line":1,"end_line":20}}`),
+					makeTestToolCall("r2", "call_tool", `{"name":"read_file","args":{"path":"b.py","start_line":1,"end_line":20}}`),
+					makeTestToolCall("r3", "call_tool", `{"name":"read_file","args":{"path":"c.py","start_line":1,"end_line":20}}`),
+					makeTestToolCall("r4", "call_tool", `{"name":"read_file","args":{"path":"d.py","start_line":1,"end_line":20}}`),
+				}}
+			case 2:
+				return engine.Reply{ToolCalls: []engine.ToolCall{
+					makeTestToolCall("e1", "call_tool", `{"name":"edit_file","args":{"path":"a.py","target":"missing","replacement":"x"}}`),
+				}}
+			case 3:
+				return engine.Reply{ToolCalls: []engine.ToolCall{
+					makeTestToolCall("r5", "call_tool", `{"name":"read_file","args":{"path":"a.py","start_line":1,"end_line":20}}`),
+				}}
+			default:
+				return engine.Reply{Content: "Done."}
+			}
+		},
+	}
+
+	var curInFlight int32
+	var maxInFlight int32
+	var aReadCount int32
+	h := NewHarness(HarnessConfig{
+		Store:              st,
+		Band1:              "sys",
+		DisableVerifyNudge: true,
+		Tools:              []engine.Tool{makeTestTool("run_shell"), makeTestTool("call_tool")},
+		Engine:             func() (engine.Engine, string, int) { return eng, "minnow", 131072 },
+		ExecTool: func(_ context.Context, name, rawArgs string, _ bool) ToolResult {
+			eff, effArgs := unwrapHarnessToolCall(name, rawArgs)
+			if eff == "read_file" {
+				n := atomic.AddInt32(&curInFlight, 1)
+				for {
+					prev := atomic.LoadInt32(&maxInFlight)
+					if n <= prev || atomic.CompareAndSwapInt32(&maxInFlight, prev, n) {
+						break
+					}
+				}
+				time.Sleep(35 * time.Millisecond)
+				atomic.AddInt32(&curInFlight, -1)
+				p := extractPathArg(effArgs)
+				if p == "a.py" {
+					atomic.AddInt32(&aReadCount, 1)
+				}
+				return ToolResult{Output: fmt.Sprintf("%s (lines 1-20 of 20):\n1 | x = 1", p)}
+			}
+			return ToolResult{Output: "error: target not found in a.py"}
+		},
+	})
+	if _, err := h.Turn(context.Background(), "inspect and fix"); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if atomic.LoadInt32(&maxInFlight) < 2 {
+		t.Fatalf("expected >=2 concurrent read_file executions in parallel batch, got maxInFlight=%d", maxInFlight)
+	}
+	if atomic.LoadInt32(&aReadCount) != 2 {
+		t.Fatalf("expected a.py to be re-readable immediately after edit_file miss (aReadCount=%d, step3ToolOut=%q)", aReadCount, step3ToolOut)
+	}
+	if strings.Contains(step3ToolOut, "already read") {
+		t.Fatalf("re-read after edit_file miss was falsely blocked by read dedup: %q", step3ToolOut)
 	}
 }
