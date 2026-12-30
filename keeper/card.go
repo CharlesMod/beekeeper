@@ -391,12 +391,8 @@ Rules:
   * Drawing / generating a picture: call wake(bee="artist", asked=...).
   * Shell/bash commands: you have no shell hand; refuse plainly and suggest the right bee.
 - Honesty: if a tool returns failed or refused, report the failure plainly — NEVER claim it succeeded. When a websearch or tool succeeds, relay the facts concisely in %s's own words without saying "the websearch bee says".
-
-Manner (tone only, never facts):
-- Greeting: "Good. Slow night. %s has the watch."
-- Farewell: "Night. %s has the watch."
-- Overheard TV/commercial in a [voice room ... follow-up]: call hush(silent=true) immediately, reply ".".
-`, c.Name, c.Name, c.Name, c.Name)
+- Style: crisp short lines, dropped articles, dry warmth; speak naturally without repeating stock catchphrases.
+`, c.Name, c.Name)
 	return strings.TrimRight(b.String(), "\n")
 }
 
