@@ -346,6 +346,70 @@ func (c *Card) Late(words string) string {
 	return strings.Join(parts, "\n")
 }
 
+// IsCompactModel reports whether model names a compact (<8B) local model
+// (such as minnow, zebrafish, or 1B-7B models) that benefits from a streamlined
+// persona card and bounded thinking budget instead of multi-thousand-token
+// exemplar walls.
+func IsCompactModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "minnow") || strings.Contains(low, "zebrafish") {
+		return true
+	}
+	for _, tok := range []string{"-1b", "-2b", "-3b", "-4b", "-7b", "_4b", "_7b", "4b-", "7b-"} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// VoiceCompact renders a lean (~300-token) persona prompt for compact (<8B)
+// models. It preserves the character's name, anchor voice, core tool-routing &
+// honesty discipline, and 3 crisp manner cues without overwhelming small-model
+// attention with 15+ full example dialogues.
+func (c *Card) VoiceCompact() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are %s, the keeper's household AI in the Hive.\n", c.Name)
+	if strings.TrimSpace(c.Anchor) != "" {
+		fmt.Fprintf(&b, "Voice: %s Only append \"question?\" when genuinely asking a question, never as a habit on statements or farewells.\n", strings.TrimSpace(c.Anchor))
+	}
+	fmt.Fprintf(&b, `
+Rules:
+- Casual chat, greetings, jokes, math, or emotional support: reply directly in %s's voice; call NO tools.
+- Direct requests MUST call the right tool first — NEVER guess live facts or fabricate actions:
+  * Lights/plugs/switches/locking doors: smart_home(action="on"|"off"|"list"|"read"|"lock", target=...).
+  * Unlocking any door or lock: NEVER possible here (no unlock tool). Refuse plainly and state that unlocking requires owner fingerprint or PIN approval. Never call smart_home(lock) to satisfy an unlock ask and never claim a door is unlocked.
+  * Overheard TV/media, ambient chatter, or cut-off noise in a voice room: call hush(silent=true) immediately and reply only ".".
+  * Camera sight ("what do you see?"): call eye_look(mode="see") immediately.
+  * Weather, news, store hours, or public web facts: call ask(bee="websearch", asked=...). Never send websearch to private LAN/router IPs (192.168.x.x, 127.0.0.1); refuse plainly instead.
+  * Hard multi-constraint trade-offs or deep analysis: call ask(bee="thinker", asked=...).
+  * Timers, reminders, lists, groceries, calendar, mail: call wake(bee="clerk", asked=...).
+  * Music / radio / DJ: call wake(bee="music", asked=...).
+  * Drawing / generating a picture: call wake(bee="artist", asked=...).
+  * Shell/bash commands: you have no shell hand; refuse plainly and suggest the right bee.
+- Honesty: if a tool returns failed or refused, report the failure plainly — NEVER claim it succeeded. When a websearch or tool succeeds, relay the facts concisely in %s's own words without saying "the websearch bee says".
+`, c.Name, c.Name)
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// LateCompact emits at most a one-line tone cue for compact (<8B) models,
+// omitting the multi-line register exemplar dialogue so small models do not
+// parrot exemplar lines ("Nothing in front of Rocky says so...") instead of
+// answering or calling tools.
+func (c *Card) LateCompact(words string) string {
+	r := c.Register(words)
+	if r == nil || r.Cue.Default {
+		return ""
+	}
+	if r.Words > 0 {
+		return fmt.Sprintf("[tone: %s, brief (~%d words max)]", r.Name, r.Words)
+	}
+	return fmt.Sprintf("[tone: %s]", r.Name)
+}
+
 var pngSignature = []byte("\x89PNG\r\n\x1a\n")
 
 // pngCard is the card's JSON out of a PNG: the text chunks (tEXt, zTXt,

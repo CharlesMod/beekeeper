@@ -116,6 +116,11 @@ type Request struct {
 	// ReasoningEffort sets OpenAI/llama.cpp reasoning_effort ("off", "low",
 	// "medium", "high") for this call when non-empty.
 	ReasoningEffort string
+	// ThinkingBudget, when > 0 and thinking is enabled, enforces a hard cap on
+	// streamed reasoning tokens before cancelling Phase 1 and seamlessly
+	// handing off to a think=off Phase 2 with the clipped thought so small
+	// models cannot spiral into token-cap exhaustion. 0 means unlimited.
+	ThinkingBudget int
 	// PreserveThinking, when non-nil, explicitly sets chat_template_kwargs.preserve_thinking
 	// so multi-turn thinking traces do not invalidate the KV prefix across turns.
 	PreserveThinking *bool

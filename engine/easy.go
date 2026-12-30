@@ -30,6 +30,7 @@ type Easy struct {
 	Fallback         string // optional X-Hive-Fallback role/mind for automatic failover when primary frame yields
 	Session          string // optional X-Hive-Session / prompt_cache_key for KV-cache stickiness across routed frames
 	ReasoningEffort  string // optional default reasoning_effort ("off", "low", "medium", "high")
+	ThinkingBudget   int    // optional hard cap on streamed reasoning tokens before think=off handoff (0 = unlimited)
 	PreserveThinking bool   // when true, defaults chat_template_kwargs.preserve_thinking=true for KV-cache hits
 	Client           *http.Client
 
@@ -477,7 +478,22 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	if len(ctk) > 0 {
 		body["chat_template_kwargs"] = ctk
 	}
-	r, err := e.req(ctx, "POST", "/v1/chat/completions", body)
+
+	budget := q.ThinkingBudget
+	if budget <= 0 {
+		budget = e.ThinkingBudget
+	}
+	thinkingActive := q.Think == "on" || (q.Think == "" && (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh"))
+	useBudget := budget > 0 && thinkingActive
+
+	reqCtx := ctx
+	var budgetCancel context.CancelFunc
+	if useBudget {
+		reqCtx, budgetCancel = context.WithCancel(ctx)
+		defer budgetCancel()
+	}
+
+	r, err := e.req(reqCtx, "POST", "/v1/chat/completions", body)
 	if err != nil {
 		return Reply{}, err
 	}
@@ -498,7 +514,7 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 	var resp *http.Response
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			r, err = e.req(ctx, "POST", "/v1/chat/completions", body)
+			r, err = e.req(reqCtx, "POST", "/v1/chat/completions", body)
 			if err != nil {
 				return Reply{}, err
 			}
@@ -545,7 +561,6 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		}
 		break
 	}
-	defer resp.Body.Close()
 	e.mu.Lock()
 	held, prof := e.held, e.prof
 	e.mu.Unlock()
@@ -553,6 +568,7 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		// The engine no longer knows her attachment (it restarted): that
 		// answer is the event to attach again, at once, and ask once more.
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
 		if strings.Contains(string(b), "attachment_unknown") {
 			if _, err := e.Attach(held, prof); err != nil {
 				return Reply{}, fmt.Errorf("attach again after attachment_unknown: %w", err)
@@ -563,9 +579,66 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		return Reply{}, fmt.Errorf("engine answered 404: %s", strings.TrimSpace(string(b)))
 	}
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		return Reply{}, refusal(resp)
 	}
-	return e.read(ctx, resp, start, onDelta, q.OnReasoning, q.OnTool)
+	activeBudget := 0
+	if useBudget {
+		activeBudget = budget
+	}
+	rep1, budgetHit, err := e.read(reqCtx, resp, start, onDelta, q.OnReasoning, q.OnTool, activeBudget, budgetCancel)
+	resp.Body.Close()
+	if err != nil || !budgetHit {
+		return rep1, err
+	}
+	if ctx.Err() != nil {
+		return Reply{Finish: "stopped", Reasoning: rep1.Reasoning, Numbers: Numbers{Cached: rep1.Numbers.Cached, Took: time.Since(start)}}, nil
+	}
+	// Phase 2: thinking hit ThinkingBudget before emitting content or a tool call.
+	// Hand off with Think="off" and the clipped thought appended at the tail so the
+	// stable system+tools KV prefix stays warm while the model answers/acts directly.
+	q2 := q
+	q2.Think = "off"
+	q2.ReasoningEffort = "none"
+	q2.ThinkingBudget = 0
+	ptFalse := false
+	q2.PreserveThinking = &ptFalse
+	q2.Messages = appendThoughtBudgetHandoff(q.Messages, rep1.Reasoning)
+	rep2, err := e.Chat(ctx, q2, onDelta)
+	if err != nil {
+		return rep2, err
+	}
+	if rep2.Reasoning == "" {
+		rep2.Reasoning = rep1.Reasoning
+	}
+	rep2.Numbers.Took = time.Since(start)
+	if rep2.Numbers.First > 0 {
+		rep2.Numbers.First = rep1.Numbers.Took + rep2.Numbers.First
+	}
+	p1Comp := rep1.Numbers.Completion
+	if p1Comp <= 0 {
+		p1Comp = activeBudget
+	}
+	rep2.Numbers.Completion += p1Comp
+	return rep2, nil
+}
+
+func appendThoughtBudgetHandoff(msgs []Message, thought string) []Message {
+	out := make([]Message, len(msgs))
+	copy(out, msgs)
+	clipped := strings.TrimSpace(thought)
+	if runes := []rune(clipped); len(runes) > 520 {
+		clipped = string(runes[:520]) + "…"
+	}
+	note := "[Thinking budget reached — stop thinking and emit your tool call or concise final answer now.]"
+	if clipped != "" {
+		note = "[Thinking budget reached — stop thinking and emit your tool call or concise final answer now. Thought so far: " + clipped + "]"
+	}
+	if len(out) > 0 && out[len(out)-1].Role == "user" && len(out[len(out)-1].Parts) == 0 {
+		out[len(out)-1].Content = strings.TrimRight(out[len(out)-1].Content, "\n") + "\n\n" + note
+		return out
+	}
+	return append(out, Message{Role: "user", Content: note})
 }
 
 func isTransientTransportErr(err error) bool {
@@ -588,7 +661,7 @@ func isTransientTransportErr(err error) bool {
 // cut off: Finish "cut", with what was received and how it was cut, and no
 // error, so a caller (or the fabric's door, carrying it to another machine)
 // has the value and the words received, and decides.
-func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onReasoning func(string), onTool func(int, string, string)) (Reply, error) {
+func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, onDelta func(string), onReasoning func(string), onTool func(int, string, string), thinkingBudget int, onBudgetHit func()) (Reply, bool, error) {
 	if rawCtx := strings.TrimSpace(resp.Header.Get("X-Hive-Context-Length")); rawCtx != "" {
 		if ctxLen, err := strconv.Atoi(rawCtx); err == nil && ctxLen > 0 {
 			e.mu.Lock()
@@ -619,6 +692,8 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 		Frame:        strings.TrimSpace(resp.Header.Get("X-Hive-Frame")),
 	}}
 	done := false
+	budgetHit := false
+	reasoningChunks := 0
 	calls := map[int]*ToolCall{}
 	var content, reasoning strings.Builder
 	sc := bufio.NewScanner(resp.Body)
@@ -660,11 +735,13 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 			}
 			if rd := c.Delta.Reasoning; rd != "" {
 				reasoning.WriteString(rd)
+				reasoningChunks++
 				if onReasoning != nil {
 					onReasoning(rd)
 				}
 			} else if rd := c.Delta.ReasoningAlt; rd != "" {
 				reasoning.WriteString(rd)
+				reasoningChunks++
 				if onReasoning != nil {
 					onReasoning(rd)
 				}
@@ -703,6 +780,13 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 				rep.Numbers.Cached = ch.Usage.Details.Cached
 			}
 		}
+		if thinkingBudget > 0 && content.Len() == 0 && len(calls) == 0 && (reasoningChunks >= thinkingBudget || reasoning.Len()/4 >= thinkingBudget) {
+			budgetHit = true
+			if onBudgetHit != nil {
+				onBudgetHit()
+			}
+			break
+		}
 	}
 	rep.Content, rep.Reasoning = content.String(), reasoning.String()
 	for i := 0; i < len(calls); i++ {
@@ -711,21 +795,24 @@ func (e *Easy) read(ctx context.Context, resp *http.Response, start time.Time, o
 		}
 	}
 	rep.Numbers.Took = time.Since(start)
+	if budgetHit {
+		return rep, true, nil
+	}
 	if ctx.Err() != nil {
 		rep.Finish = "stopped"
-		return rep, nil
+		return rep, false, nil
 	}
 	if rep.Finish == "cut" {
-		return rep, nil
+		return rep, false, nil
 	}
 	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		rep.Finish, rep.Cut = "cut", "the line broke: "+err.Error()
-		return rep, nil
+		return rep, false, nil
 	}
 	if !done && rep.Finish == "" {
 		rep.Finish, rep.Cut = "cut", "the stream ended before its end"
 	}
-	return rep, nil
+	return rep, false, nil
 }
 
 type chunkError struct {
@@ -840,7 +927,8 @@ func (e *Easy) Look(ctx context.Context, q Look) (Reply, error) {
 		}
 		return Reply{}, err
 	}
-	return e.read(ctx, resp, start, nil, nil, nil)
+	rep, _, err := e.read(ctx, resp, start, nil, nil, nil, 0, nil)
+	return rep, err
 }
 
 // lookAbsent says whether a refusal means the engine has no look route (a

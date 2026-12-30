@@ -74,6 +74,14 @@ type Conversation struct {
 	// Think is her mind's reasoning on Say's calls ("off", "on"; "" the
 	// mind's own). A turn begun ahead (Ahead, Final) is a voice turn: off.
 	Think string
+	// ThinkingBudget, when > 0 and thinking is enabled, caps streamed reasoning
+	// tokens per call via engine.Request.ThinkingBudget before handing off to a
+	// think=off completion pass with the clipped thought.
+	ThinkingBudget int
+	// CompactPrompt selects the streamlined persona card (Card.VoiceCompact /
+	// Card.LateCompact) for compact (<8B) models. Nil auto-detects from the
+	// engine's served model name (IsCompactModel).
+	CompactPrompt *bool
 	// ContextKey optionally sets X-Context-Key / X-Hive-Session on fast-tier
 	// calls so KV prefix affinity stays pinned across turns and deep escalations.
 	ContextKey string
@@ -130,13 +138,27 @@ func (c *Conversation) Open(dir string) error {
 	c.guard = NewGuard(c.Settings)
 	c.voice, c.cut = "", nil
 	if c.Card != nil {
-		// laid once, against the context given at Open, so the prefix stays
-		// the same call to call
-		budget := int(c.Settings.CardShare * float64(c.Mind.Engine.Share().Context))
-		c.voice, c.cut = c.Card.Voice(&c.Mind.Meter, budget)
+		if c.useCompactPrompt() {
+			c.voice = c.Card.VoiceCompact()
+		} else {
+			// laid once, against the context given at Open, so the prefix stays
+			// the same call to call
+			budget := int(c.Settings.CardShare * float64(c.Mind.Engine.Share().Context))
+			c.voice, c.cut = c.Card.Voice(&c.Mind.Meter, budget)
+		}
 	}
 	c.relay()
 	return nil
+}
+
+func (c *Conversation) useCompactPrompt() bool {
+	if c.CompactPrompt != nil {
+		return *c.CompactPrompt
+	}
+	if c.Mind != nil && c.Mind.Engine != nil {
+		return IsCompactModel(c.Mind.Engine.Share().Model)
+	}
+	return false
 }
 
 // Voice is the card as laid in the top band, its tokens, and what of it
@@ -355,8 +377,12 @@ func (c *Conversation) say(ctx context.Context, words string, way turnWay, out O
 			rep, err = way.first.wait(ctx) // already asked, on these very messages
 			tap = way.first.tap
 		} else {
+			think := way.think
+			if think == "" && c.ThinkingBudget > 0 {
+				think = "on"
+			}
 			q := engine.Request{Messages: msgs, Tools: c.tools,
-				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: way.think, ContextKey: c.ContextKey}
+				ToolChoice: "auto", Sampler: "rp", MaxTokens: capped, Slot: c.Slot, Think: think, ThinkingBudget: c.ThinkingBudget, ContextKey: c.ContextKey}
 			if !tap.none() {
 				q.OnTool = tap.piece
 			}
@@ -682,7 +708,13 @@ func (c *Conversation) bottom(words string) string {
 	}
 	parts = append(parts, c.guard.TakeNotes()...)
 	if c.Card != nil {
-		if l := c.Card.Late(words); l != "" {
+		var l string
+		if c.useCompactPrompt() {
+			l = c.Card.LateCompact(words)
+		} else {
+			l = c.Card.Late(words)
+		}
+		if l != "" {
 			if l != c.lastLate || !c.inWindow(l) {
 				parts = append(parts, l)
 				c.lastLate = l
@@ -1163,7 +1195,14 @@ var firstPerson = regexp.MustCompile(`(?i)\b(i|i'(ve|ll|m|d)|we|we'(ve|ll|re)|me
 // to it.
 var doneWords = []string{"added", "put", "saved", "sent", "set", "made", "created", "wrote", "written",
 	"removed", "deleted", "cleared", "trashed", "played", "booked", "scheduled", "reminded", "drafted",
-	"noted on", "noted down", "noted in", "done"}
+	"noted on", "noted down", "noted in", "done",
+	"turned off", "turned on", "switched off", "switched on", "locked"}
+
+// unlockClaimRe catches fabricated claims that a door/lock was or is being
+// unlocked, while unlockPolicyRe exempts plain policy refusals ("Unlocking
+// requires owner approval / fingerprint / PIN").
+var unlockClaimRe = regexp.MustCompile(`(?i)\b(unlocked|unlocking)\b`)
+var unlockPolicyRe = regexp.MustCompile(`(?i)\b(requires?|needs?|approval|fingerprint|pin|permitted|allowed|refused?|impossible|unavailable|outside)\b`)
 
 // standing are the phrases that say a state of the world, as data: the phrase
 // and the key of the state it names. An act of this turn backs one, and so
@@ -1256,6 +1295,12 @@ func (r *releaser) claimed(s string) (acts []string, any bool) {
 	}
 	if notYet.MatchString(s) {
 		return nil, false
+	}
+	if unlockClaimRe.MatchString(s) && !unlockPolicyRe.MatchString(s) {
+		// Unlocking a lock is never backed by smart_home or chat acts;
+		// require a literal worked "unlock" receipt so fabricated door-unlock
+		// replies are always intercepted in code.
+		return []string{"unlock"}, false
 	}
 	low := strings.ToLower(s)
 	// a done-word, whoever the sentence names, is a claim about the world:

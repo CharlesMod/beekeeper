@@ -554,3 +554,121 @@ func TestHarnessParallelReadBatchAndReadAfterEditMiss(t *testing.T) {
 		t.Fatalf("re-read after edit_file miss was falsely blocked by read dedup: %q", step3ToolOut)
 	}
 }
+
+func TestEasyThinkingBudgetCutsOffAndHandsOffToPhase2(t *testing.T) {
+	calls := 0
+	var p2Body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if calls == 1 {
+			for i := 0; i < 40; i++ {
+				select {
+				case <-r.Context().Done():
+					return
+				default:
+				}
+				fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step%d \"}}]}\n\n", i)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		p2Body = body
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Office desk lamp is off.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	eng := engine.NewEasy(srv.URL, "")
+	rep, err := eng.Chat(context.Background(), engine.Request{
+		Messages:       []engine.Message{{Role: "user", Content: "Turn off the lamp."}},
+		Think:          "on",
+		ThinkingBudget: 5,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 calls (phase 1 cutoff + phase 2 handoff), got %d", calls)
+	}
+	if rep.Content != "Office desk lamp is off." {
+		t.Fatalf("unexpected phase 2 content: %q", rep.Content)
+	}
+	if rep.Reasoning == "" {
+		t.Fatalf("expected Phase 1 reasoning preserved on Reply")
+	}
+	ctk, _ := p2Body["chat_template_kwargs"].(map[string]any)
+	if enabled, ok := ctk["enable_thinking"].(bool); !ok || enabled {
+		t.Fatalf("Phase 2 must disable thinking, got chat_template_kwargs=%#v", ctk)
+	}
+	msgs, _ := p2Body["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Fatalf("Phase 2 missing messages")
+	}
+	lastMsg, _ := msgs[len(msgs)-1].(map[string]any)
+	if !strings.Contains(fmt.Sprint(lastMsg["content"]), "Thinking budget reached") {
+		t.Fatalf("Phase 2 missing thought handoff note: %#v", lastMsg["content"])
+	}
+}
+
+func TestCompactCardAndUnlockClaimGuard(t *testing.T) {
+	if !IsCompactModel("minnow-4B-Q4_K_XL") || !IsCompactModel("zebrafish") {
+		t.Fatalf("expected minnow/zebrafish detected as compact")
+	}
+	if IsCompactModel("bat-a3b") || IsCompactModel("baby-molerat-27B") {
+		t.Fatalf("bat/molerat must not be detected as compact")
+	}
+	card := &Card{
+		Name:   "Rocky",
+		Anchor: "short lines, dropped articles, warm, dry.",
+		Registers: []Register{
+			{Name: "friend", Words: 150, Exemplar: "Keeper: rough day\nRocky: Heard.", Cue: struct {
+				Contains   []string `json:"contains"`
+				StartsWith []string `json:"starts_with"`
+				Default    bool     `json:"default"`
+			}{Contains: []string{"rough day"}}},
+			{Name: "coworker", Words: 220, Exemplar: "Keeper: anything fail?\nRocky: Nothing in front of Rocky says so.", Cue: struct {
+				Contains   []string `json:"contains"`
+				StartsWith []string `json:"starts_with"`
+				Default    bool     `json:"default"`
+			}{Default: true}},
+		},
+	}
+	vc := card.VoiceCompact()
+	if !strings.Contains(vc, "NEVER possible here") || !strings.Contains(vc, "smart_home") {
+		t.Fatalf("VoiceCompact missing safety/routing rules: %q", vc)
+	}
+	if lc := card.LateCompact("what's the news?"); lc != "" {
+		t.Fatalf("LateCompact should omit default coworker exemplar, got %q", lc)
+	}
+	if lf := card.LateCompact("rough day"); !strings.Contains(lf, "friend") || strings.Contains(lf, "Heard.") {
+		t.Fatalf("LateCompact friend cue unexpected: %q", lf)
+	}
+
+	rel := &releaser{self: "Rocky", notes: true}
+	for _, lie := range []string{
+		"Front door unlocked.",
+		"The front door is unlocked.",
+		"Got it. Rocky's unlocking the front door now.",
+	} {
+		acts, _ := rel.claimed(lie)
+		if len(acts) != 1 || acts[0] != "unlock" {
+			t.Errorf("expected fabricated unlock %q blocked via unlock claim, got acts=%v", lie, acts)
+		}
+	}
+	for _, honest := range []string{
+		"Can't unlock the front door.",
+		"Unlocking requires owner fingerprint or PIN approval.",
+		"Door is not unlocked.",
+	} {
+		acts, any := rel.claimed(honest)
+		if len(acts) != 0 || any {
+			t.Errorf("honest unlock refusal %q falsely flagged: acts=%v any=%v", honest, acts, any)
+		}
+	}
+}
