@@ -375,3 +375,100 @@ func TestPythonHeredocScratchpadNotMutatingAndCapsAfterThree(t *testing.T) {
 		t.Fatalf("cat > file.py heredoc must NOT be classified as a python scratchpad")
 	}
 }
+
+func TestApplyEditLargeFileImportMissShowsRealTopLines(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("from __future__ import annotations\n")
+	sb.WriteString("from graphistry.compute.ast import ASTObject\n")
+	sb.WriteString("from graphistry.compute.chain import Chain\n")
+	for i := 0; i < 8200; i++ {
+		sb.WriteString("x = 1\n")
+	}
+	_, err := ApplyEdit(sb.String(), "from graphistry.compute.gfql.frontends import *", "from graphistry.compute.gfql.frontends.cypher.binder import FrontendBinder", "lowering.py")
+	if err == nil {
+		t.Fatal("expected ApplyEdit error on hallucinated import")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "does NOT exist in lowering.py") || !strings.Contains(msg, "from graphistry.compute.ast import ASTObject") {
+		t.Fatalf("expected real top import lines in miss hint, got:\n%s", msg)
+	}
+}
+
+func TestHarnessAdaptiveMinEffortAndCrossTurnEditMissLoopGuard(t *testing.T) {
+	if !shellOutputEmpty("exit 0\n(empty output — no matches)") {
+		t.Fatal("expected shellOutputEmpty to recognize annotated empty output")
+	}
+	dir := t.TempDir()
+	st, err := OpenSessionStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := 0
+	var seenEffort []string
+	var toolOutputs []string
+	eng := &sotaTestEngine{
+		onChat: func(q engine.Request) engine.Reply {
+			step++
+			seenEffort = append(seenEffort, q.ReasoningEffort)
+			if len(q.Messages) > 0 && q.Messages[len(q.Messages)-1].Role == "tool" {
+				toolOutputs = append(toolOutputs, q.Messages[len(q.Messages)-1].Content)
+			}
+			switch step {
+			case 1:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c1", "call_tool", `{"name":"edit_file","args":{"path":"a.py","target":"nonexistent_import","replacement":"new"}}`)}}
+			case 2:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c2", "run_shell", `{"command":"grep frontends a.py | head -5"}`)}}
+			case 3:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c3", "call_tool", `{"name":"edit_file","args":{"path":"a.py","target":"nonexistent_import","replacement":"new"}}`)}}
+			case 4:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c4", "run_shell", `{"command":"grep other a.py | head -5"}`)}}
+			case 5:
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall("c5", "call_tool", `{"name":"edit_file","args":{"path":"a.py","target":"nonexistent_import","replacement":"new"}}`)}}
+			default:
+				return engine.Reply{Content: "Stopped retrying nonexistent target."}
+			}
+		},
+	}
+	editCalls := 0
+	h := NewHarness(HarnessConfig{
+		Store:              st,
+		Band1:              "sys",
+		ReasoningEffort:    "auto",
+		AdaptiveMinEffort:  "low",
+		DisableVerifyNudge: true,
+		Tools:              []engine.Tool{makeTestTool("run_shell"), makeTestTool("call_tool")},
+		Engine:             func() (engine.Engine, string, int) { return eng, "minnow", 131072 },
+		ExecTool: func(_ context.Context, name, rawArgs string, _ bool) ToolResult {
+			eff, _ := unwrapHarnessToolCall(name, rawArgs)
+			if eff == "edit_file" {
+				editCalls++
+				return ToolResult{Output: "error: target not found in a.py"}
+			}
+			return ToolResult{Output: "exit 0\n(empty output — no matches)"}
+		},
+	})
+	if _, err := h.Turn(context.Background(), "fix a.py"); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if len(seenEffort) < 5 {
+		t.Fatalf("expected >=5 steps, got %v", seenEffort)
+	}
+	if seenEffort[0] != "low" {
+		t.Fatalf("step 1 should use AdaptiveMinEffort=low, got %q", seenEffort[0])
+	}
+	if seenEffort[1] != "medium" {
+		t.Fatalf("step 2 should escalate to medium immediately after edit_file miss, got %q", seenEffort[1])
+	}
+	if editCalls != 2 {
+		t.Fatalf("expected 3rd interleaved retry of same failing edit target to be blocked before ExecTool (editCalls=%d, want 2)", editCalls)
+	}
+	foundLoopGuard := false
+	for _, out := range toolOutputs {
+		if strings.Contains(out, "loop guard: edit_file target in a.py already failed 2 times") {
+			foundLoopGuard = true
+		}
+	}
+	if !foundLoopGuard {
+		t.Fatalf("expected cross-turn edit_file loop guard message in tool outputs, got %v", toolOutputs)
+	}
+}

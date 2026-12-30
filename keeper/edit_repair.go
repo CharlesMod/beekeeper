@@ -246,7 +246,7 @@ func nearMissHint(oldText, target, relPath string) string {
 	flines := strings.Split(oldText, "\n")
 	olines := strings.Split(target, "\n")
 	n := len(olines)
-	if n == 0 || n > len(flines) || len(flines) > 4000 {
+	if n == 0 || n > len(flines) || len(flines) > 25000 {
 		return ""
 	}
 	normTgt := make([]string, n)
@@ -270,7 +270,7 @@ func nearMissHint(oldText, target, relPath string) string {
 	closeCount := 0
 	for i := 0; i <= len(flines)-n; i++ {
 		score := windowSimilarity(normFile[i:i+n], normTgt)
-		if score >= 0.65 {
+		if score >= 0.55 {
 			if score > bestScore+0.08 {
 				bestScore = score
 				bestIdx = i
@@ -284,10 +284,119 @@ func nearMissHint(oldText, target, relPath string) string {
 			}
 		}
 	}
-	if closeCount != 1 || bestIdx < 0 {
-		return ""
+	if closeCount == 1 && bestIdx >= 0 {
+		end := bestIdx + n
+		if end-bestIdx > 10 {
+			end = bestIdx + 10
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, " [closest block in %s is lines %d-%d — anchor your edit on these exact lines:\n", relPath, bestIdx+1, bestIdx+n)
+		for i := bestIdx; i < end; i++ {
+			fmt.Fprintf(&sb, "%5d | %s\n", i+1, clipHintLine(flines[i], 140))
+		}
+		sb.WriteString("]")
+		return sb.String()
 	}
-	return fmt.Sprintf(" [closest block in %s is lines %d-%d — call read_file on that range]", relPath, bestIdx+1, bestIdx+n)
+
+	// No close match exists at all — tell the model plainly not to retry the
+	// hallucinated target and give real anchor lines from the file.
+	if looksLikeImportTarget(normTgt) {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, " — that import/header text does NOT exist in %s; do NOT retry the same target. Anchor on one of the real top lines below:\n", relPath)
+		shown := 0
+		for i, l := range flines {
+			if i >= 60 || shown >= 22 {
+				break
+			}
+			if strings.TrimSpace(l) == "" {
+				continue
+			}
+			fmt.Fprintf(&sb, "%5d | %s\n", i+1, clipHintLine(l, 140))
+			shown++
+		}
+		return sb.String()
+	}
+
+	if anchors := findDistinctiveLineMatches(flines, target, 5); len(anchors) > 0 {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, " — target text does NOT exist in %s; do NOT retry the same target. Related lines found:\n", relPath)
+		for _, ln := range anchors {
+			fmt.Fprintf(&sb, "%5d | %s\n", ln+1, clipHintLine(flines[ln], 140))
+		}
+		return sb.String()
+	}
+	return fmt.Sprintf(" — target text does NOT exist anywhere in %s; do NOT retry the same target", relPath)
+}
+
+func clipHintLine(s string, maxLen int) string {
+	s = strings.TrimRight(s, "\r")
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
+
+func looksLikeImportTarget(normTgt []string) bool {
+	for _, l := range normTgt {
+		if l == "" {
+			continue
+		}
+		for _, pfx := range []string{"import ", "from ", "package ", "#include", "use ", "require(", "using "} {
+			if strings.HasPrefix(l, pfx) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+var identTokenRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]{5,}`)
+
+func findDistinctiveLineMatches(flines []string, target string, maxHits int) []int {
+	tokens := identTokenRe.FindAllString(target, -1)
+	if len(tokens) == 0 {
+		return nil
+	}
+	// Pick up to 3 longest distinctive identifiers (ignoring common keywords).
+	skip := map[string]bool{
+		"import": true, "return": true, "string": true, "object": true,
+		"public": true, "private": true, "default": true, "function": true,
+	}
+	best := make([]string, 0, len(tokens))
+	seen := map[string]bool{}
+	for _, tok := range tokens {
+		low := strings.ToLower(tok)
+		if skip[low] || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		best = append(best, tok)
+	}
+	// Sort longest first (simple insertion sort — tiny slice).
+	for i := 1; i < len(best); i++ {
+		for j := i; j > 0 && len(best[j]) > len(best[j-1]); j-- {
+			best[j], best[j-1] = best[j-1], best[j]
+		}
+	}
+	if len(best) > 3 {
+		best = best[:3]
+	}
+	for _, tok := range best {
+		var hits []int
+		for i, l := range flines {
+			if strings.Contains(l, tok) {
+				hits = append(hits, i)
+				if len(hits) >= maxHits {
+					break
+				}
+			}
+		}
+		if len(hits) > 0 {
+			return hits
+		}
+	}
+	return nil
 }
 
 func windowSimilarity(a, b []string) float64 {

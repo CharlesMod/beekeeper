@@ -133,6 +133,14 @@ type HarnessConfig struct {
 	// before each step (e.g. when the user runs /effort mid-session). Takes
 	// precedence over ReasoningEffort when non-nil.
 	ReasoningEffortFunc func() string
+	// AdaptiveMinEffort sets the baseline reasoning effort for routine turns in
+	// "auto" mode (default "" -> "off"). Compact/fast models (e.g. 4B-9B) can
+	// set "low" so every turn gets a brief synthesis thought without preserving
+	// past thinking across turns, while still escalating to "medium" on failures.
+	AdaptiveMinEffort string
+	// AdaptiveMinEffortFunc optionally resolves AdaptiveMinEffort dynamically
+	// before each step (e.g. when switching models mid-session).
+	AdaptiveMinEffortFunc func() string
 	// PreserveThinking enables KV-cache-preserving multi-turn thinking retention
 	// (chat_template_kwargs.preserve_thinking=true + storing Reasoning on tool-call
 	// assistant nodes). Leave false when an outer engine wrapper manages thinking.
@@ -431,8 +439,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		}
 		return strings.TrimSpace(h.cfg.ReasoningEffort)
 	}
+	resolveAdaptiveMinEffort := func() string {
+		if h.cfg.AdaptiveMinEffortFunc != nil {
+			if e := strings.TrimSpace(h.cfg.AdaptiveMinEffortFunc()); e != "" {
+				return strings.ToLower(e)
+			}
+		}
+		return strings.ToLower(strings.TrimSpace(h.cfg.AdaptiveMinEffort))
+	}
 	consecutiveShellMisses := 0
 	webSearchNudged := false
+	editFileMisses := map[string]int{}    // path -> consecutive failed edit_file calls (survives interleaved greps)
+	failedEditTargets := map[string]int{} // path+"\x00"+hash(target) -> failed count (survives interleaved greps)
 	editsMade := 0
 	checksRun := 0
 	pureReadStreak := 0
@@ -523,14 +541,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		reqThink := ""
 		preserveThinking := h.cfg.PreserveThinking
 		if eff == "auto" {
-			// Adaptive thinking: routine turns run lean (thinking off, 0 think tok);
-			// difficult turns (failed check, repeated misses, loop guards) escalate
+			// Adaptive thinking: routine turns run at AdaptiveMinEffort ("off" by
+			// default, or "low" for compact/fast models); difficult turns (failed
+			// check, edit_file miss, repeated shell misses, loop guards) escalate
 			// to medium without preserving past thinking so Band 1/2 KV stays warm.
 			preserveThinking = false
 			if adaptiveThinkTurns > 0 {
 				reqEffort = "medium"
 				reqThink = "on"
 				adaptiveThinkTurns--
+			} else if minEff := resolveAdaptiveMinEffort(); minEff != "" && minEff != "off" && minEff != "none" {
+				reqEffort = minEff
+				reqThink = "on"
 			} else {
 				reqEffort = "off"
 				reqThink = "off"
@@ -858,9 +880,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 
 			var res ToolResult
 			var mutatingShell bool
+			var editMissThisCall bool
 			effName, effArgs := unwrapHarnessToolCall(tc.Function.Name, tc.Function.Arguments)
 			isScratchpad := effName == "run_shell" && looksLikePythonScratchpad(effArgs)
 			readPath, reqStart, reqEnd, hasReadRange := parseReadFileSpan(effName, effArgs)
+			editTargetKey := ""
+			editFilePath := ""
+			if effName == "edit_file" {
+				editFilePath = extractPathArg(effArgs)
+				if tgt := extractTargetArg(effArgs); editFilePath != "" && tgt != "" {
+					editTargetKey = editFilePath + "\x00" + shortHash(tgt)
+				}
+			}
 
 			if consecutiveSameCall >= 2 {
 				// Catch immediate verbatim repeats even for mutating shell commands
@@ -877,6 +908,17 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				seenIdentical[sig]++
 				res = ToolResult{
 					Output: fmt.Sprintf("loop guard: you JUST ran this exact %s call on the previous step — it already ran; do NOT repeat it. Move to a different step, change your command, or summarize your result now.", effName),
+					Denied: true,
+				}
+			} else if editTargetKey != "" && failedEditTargets[editTargetKey] >= 2 {
+				// Cross-turn edit_file loop guard: catch repeated retries of a
+				// nonexistent target even when grep/read_file/pytest ran in between.
+				consecutiveLoopDenials++
+				stallCount++
+				editMissThisCall = true
+				failedEditTargets[editTargetKey]++
+				res = ToolResult{
+					Output: fmt.Sprintf("loop guard: edit_file target in %s already failed %d times because that text does not exist in the file — stop retrying it and anchor your edit on an exact existing line from read_file or the excerpt shown earlier.", editFilePath, failedEditTargets[editTargetKey]-1),
 					Denied: true,
 				}
 			} else if seenIdentical[sig] >= 2 {
@@ -935,10 +977,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 						if ep := extractPathArg(effArgs); ep != "" {
 							editedFiles[ep] = true
 							delete(readSpans, ep)
+							delete(editFileMisses, ep)
+							for k := range failedEditTargets {
+								if strings.HasPrefix(k, ep+"\x00") {
+									delete(failedEditTargets, k)
+								}
+							}
 						}
 					} else {
 						if looksLikeSourceEditShell(effArgs) {
 							dirtySinceCheck = true
+							editFileMisses = map[string]int{}
+							failedEditTargets = map[string]int{}
 						}
 						readSpans = map[string][][2]int{}
 						checkedCmds = checkedCmds[:0]
@@ -950,6 +1000,18 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					consecutiveShellMisses = 0
 					webSearchNudged = false
 				} else {
+					if effName == "edit_file" && !res.Denied {
+						editMissThisCall = true
+						if editFilePath != "" {
+							editFileMisses[editFilePath]++
+							if editTargetKey != "" {
+								failedEditTargets[editTargetKey]++
+							}
+							if editFileMisses[editFilePath] >= 2 {
+								res.Output += fmt.Sprintf("\n[loop guard: %d consecutive failed edit_file attempts on %s — stop guessing target text; copy an exact existing line from the file excerpt above or call read_file before editing again]", editFileMisses[editFilePath], editFilePath)
+							}
+						}
+					}
 					if effName == "web_search" || effName == "web_fetch" {
 						consecutiveShellMisses = 0
 						webSearchNudged = false
@@ -1045,7 +1107,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					newReadsSinceFail = 0
 				}
 			}
-			if res.Diff != "" || mutatingShell {
+			if res.Diff != "" || (mutatingShell && looksLikeSourceEditShell(effArgs)) {
 				editsMade++
 				pureReadStreak = 0
 				failSpinCount = 0
@@ -1070,12 +1132,12 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				}
 			}
 			if strings.EqualFold(resolveEffort(), "auto") {
-				if (consecutiveLoopDenials > 0 || zeroProgStreak > 0 || failSpinCount >= 2) && adaptiveThinkTurns < 2 {
+				if (editMissThisCall || consecutiveLoopDenials > 0 || zeroProgStreak > 0 || failSpinCount >= 2) && adaptiveThinkTurns < 2 {
 					adaptiveThinkTurns = 2
-					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium on stall/loop signal"})
-				} else if consecutiveShellMisses >= 2 && adaptiveThinkTurns < 1 {
+					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium on edit miss/stall/loop signal"})
+				} else if (consecutiveShellMisses >= 2 || pureReadStreak >= 6) && adaptiveThinkTurns < 1 {
 					adaptiveThinkTurns = 1
-					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after repeated shell misses"})
+					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after repeated misses/reads"})
 				}
 			}
 
@@ -1712,7 +1774,18 @@ func shellOutputFailed(out string) bool {
 
 func shellOutputEmpty(out string) bool {
 	trimmed := strings.TrimSpace(out)
-	return trimmed == "" || trimmed == "exit 0"
+	return trimmed == "" || trimmed == "exit 0" || strings.HasPrefix(trimmed, "exit 0\n(empty output")
+}
+
+func extractTargetArg(rawArgs string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(rawArgs), &m) != nil {
+		return ""
+	}
+	if s, ok := m["target"].(string); ok {
+		return s
+	}
+	return ""
 }
 
 func isTruncatedToolCallErr(err error) bool {
