@@ -101,9 +101,6 @@ type Conversation struct {
 	PaceDeep func(words string) bool
 	// OnEscalate, if set, is notified after each System 2 deliberation call.
 	OnEscalate func(EscalationEvent)
-	// Seal, when set, encrypts the conversation's thread log line-by-line at
-	// rest (thread.lines.sealed) and migrates any legacy plaintext thread.jsonl.
-	Seal LineSeal
 
 	ahead    *ahead // the answer begun on the person's words so far, if any
 	th       *Thread
@@ -127,7 +124,7 @@ type Conversation struct {
 // Open opens the conversation's thread in dir, starting it or carrying it
 // on, and lays its window from the record.
 func (c *Conversation) Open(dir string) error {
-	th, err := OpenThreadWithSeal(dir, c.Seal)
+	th, err := OpenThread(dir)
 	if err != nil {
 		return err
 	}

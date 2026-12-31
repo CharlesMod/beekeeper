@@ -60,18 +60,12 @@ type SessionMeta struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
-const (
-	sessionTreePlainFile  = "tree.jsonl"
-	sessionTreeSealedFile = "tree.lines.sealed"
-)
-
-// SessionStore persists a branching conversation tree (tree.jsonl or
-// tree.lines.sealed when Seal is configured), resumable metadata (meta.json),
-// and reversible per-edit file checkpoints (checkpoints/*.json) on disk.
+// SessionStore persists a branching conversation tree (tree.jsonl),
+// resumable metadata (meta.json), and reversible per-edit file checkpoints
+// (checkpoints/*.json) on disk.
 type SessionStore struct {
 	mu      sync.Mutex
 	dir     string
-	seal    LineSeal
 	nodes   map[string]*TreeNode
 	order   []string
 	heads   map[string]string // branch -> head node ID
@@ -83,24 +77,11 @@ type SessionStore struct {
 
 // OpenSessionStore opens or creates a branching session store in dir.
 func OpenSessionStore(dir string) (*SessionStore, error) {
-	return OpenSessionStoreWithSeal(dir, nil)
-}
-
-// OpenSessionStoreWithSeal opens or creates a branching session store in dir.
-// When seal is non-nil, tree nodes are stored sealed in tree.lines.sealed and
-// any legacy plaintext tree.jsonl is migrated once and removed.
-func OpenSessionStoreWithSeal(dir string, seal LineSeal) (*SessionStore, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "checkpoints"), 0o700); err != nil {
 		return nil, err
 	}
-	if seal != nil {
-		if err := migratePlainLines(dir, sessionTreePlainFile, sessionTreeSealedFile, seal); err != nil {
-			return nil, err
-		}
-	}
 	s := &SessionStore{
 		dir:    dir,
-		seal:   seal,
 		nodes:  map[string]*TreeNode{},
 		heads:  map[string]string{"main": ""},
 		branch: "main",
@@ -119,12 +100,7 @@ func OpenSessionStoreWithSeal(dir string, seal LineSeal) (*SessionStore, error) 
 	return s, nil
 }
 
-func (s *SessionStore) treePath() string {
-	if s.seal != nil {
-		return filepath.Join(s.dir, sessionTreeSealedFile)
-	}
-	return filepath.Join(s.dir, sessionTreePlainFile)
-}
+func (s *SessionStore) treePath() string { return filepath.Join(s.dir, "tree.jsonl") }
 func (s *SessionStore) metaPath() string { return filepath.Join(s.dir, "meta.json") }
 
 func (s *SessionStore) loadMeta() {
@@ -207,10 +183,7 @@ func ListSessions(rootDir string) ([]SessionMeta, error) {
 			continue
 		}
 		dir := filepath.Join(rootDir, e.Name())
-		treeInfo, terr := os.Stat(filepath.Join(dir, sessionTreeSealedFile))
-		if terr != nil {
-			treeInfo, terr = os.Stat(filepath.Join(dir, sessionTreePlainFile))
-		}
+		treeInfo, terr := os.Stat(filepath.Join(dir, "tree.jsonl"))
 		metaRaw, merr := os.ReadFile(filepath.Join(dir, "meta.json"))
 		if terr != nil && merr != nil {
 			continue
@@ -267,19 +240,12 @@ func (s *SessionStore) loadTree() error {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	for sc.Scan() {
-		raw := []byte(strings.TrimSpace(sc.Text()))
-		if len(raw) == 0 {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
 			continue
 		}
-		if s.seal != nil {
-			var err error
-			raw, err = s.seal.Unseal(raw)
-			if err != nil {
-				continue
-			}
-		}
 		var n TreeNode
-		if json.Unmarshal(raw, &n) != nil || n.ID == "" {
+		if json.Unmarshal([]byte(line), &n) != nil || n.ID == "" {
 			continue
 		}
 		cp := n
@@ -339,12 +305,6 @@ func (s *SessionStore) Append(n TreeNode) (TreeNode, error) {
 	b, err := json.Marshal(n)
 	if err != nil {
 		return TreeNode{}, err
-	}
-	if s.seal != nil {
-		b, err = s.seal.Seal(b)
-		if err != nil {
-			return TreeNode{}, fmt.Errorf("seal session node: %w", err)
-		}
 	}
 	f, err := os.OpenFile(s.treePath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
