@@ -201,12 +201,14 @@ func TestHarnessAdaptiveThinkingAndCallToolUnwrap(t *testing.T) {
 	step := 0
 	var seenEffort []string
 	var seenThink []string
+	var seenBudget []int
 	var seenPreserve []bool
 	eng := &sotaTestEngine{
 		onChat: func(q engine.Request) engine.Reply {
 			step++
 			seenEffort = append(seenEffort, q.ReasoningEffort)
 			seenThink = append(seenThink, q.Think)
+			seenBudget = append(seenBudget, q.ThinkingBudget)
 			seenPreserve = append(seenPreserve, q.PreserveThinking != nil && *q.PreserveThinking)
 			switch step {
 			case 1:
@@ -269,21 +271,25 @@ func TestHarnessAdaptiveThinkingAndCallToolUnwrap(t *testing.T) {
 	if len(seenEffort) < 5 {
 		t.Fatalf("expected 5 steps, got %v", seenEffort)
 	}
-	if seenEffort[0] != "off" || seenThink[0] != "off" {
-		t.Fatalf("step 1 should be off, got effort=%q think=%q", seenEffort[0], seenThink[0])
+	// Constant reasoning_effort="low" across all steps (zero Token-6 KV busts),
+	// scaling ThinkingBudget (3072 routine -> 4096 escalated -> 3072 after green check).
+	for i := 0; i < 5; i++ {
+		if seenEffort[i] != "low" || seenThink[i] != "on" {
+			t.Fatalf("step %d should keep constant effort=low think=on (zero KV bust), got effort=%q think=%q", i+1, seenEffort[i], seenThink[i])
+		}
 	}
-	if seenEffort[1] != "off" || seenThink[1] != "off" {
-		t.Fatalf("step 2 should stay off, got effort=%q think=%q", seenEffort[1], seenThink[1])
+	if seenBudget[0] != 3072 || seenBudget[1] != 3072 {
+		t.Fatalf("steps 1-2 should use routine ThinkingBudget=3072, got %v", seenBudget)
 	}
-	if seenEffort[2] != "medium" || seenThink[2] != "on" {
-		t.Fatalf("step 3 should escalate to medium after failed check, got effort=%q think=%q", seenEffort[2], seenThink[2])
+	if seenBudget[2] != 4096 {
+		t.Fatalf("step 3 should escalate ThinkingBudget to 4096 after failed check, got %v", seenBudget)
 	}
-	if seenEffort[4] != "off" || seenThink[4] != "off" {
-		t.Fatalf("step 5 should drop back to off after green check, got effort=%q think=%q", seenEffort[4], seenThink[4])
+	if seenBudget[4] != 3072 {
+		t.Fatalf("step 5 should drop ThinkingBudget back to 3072 after green check, got %v", seenBudget)
 	}
 	for i, p := range seenPreserve {
-		if p {
-			t.Fatalf("step %d unexpectedly preserved thinking in auto mode", i+1)
+		if !p {
+			t.Fatalf("step %d should honor PreserveThinking=true in auto mode so reasoning is not wiped", i+1)
 		}
 	}
 	// Verify unwrapHarnessToolCall recorded a.py edit when invoked through call_tool.
@@ -291,6 +297,96 @@ func TestHarnessAdaptiveThinkingAndCallToolUnwrap(t *testing.T) {
 		t.Fatalf("unwrapHarnessToolCall failed: got %q", name)
 	}
 	_ = siblingQueried
+}
+
+func TestTmpProbeScratchpadNotMutatingAndAutoLatchesMedium(t *testing.T) {
+	// Top-level /tmp/probe*.py heredoc AND dedicated /tmp/dbg subdir probes (including
+	// `cd /tmp/dbg && sed -i ... dbg_async.py`) must NOT be treated as workspace mutations
+	// or source edits, and MUST count as python scratchpad probes.
+	tmpProbes := []string{
+		`{"command":"cd /tmp/sw2-work/work && cat > /tmp/probe28.py <<'EOF'\nif a > b:\n    print('hi')\nEOF\npython3 /tmp/probe28.py"}`,
+		`{"command":"mkdir -p /tmp/dbg && cd /tmp/dbg && cat > dbg_async.py <<'EOF'\nimport asyncio\nEOF"}`,
+		`{"command":"cd /tmp/dbg && sed -i 's/foo/bar/' dbg_async.py && python3 dbg_async.py"}`,
+	}
+	for _, tmpProbe := range tmpProbes {
+		if looksLikeMutatingShell(tmpProbe) {
+			t.Fatalf("tmp probe must NOT be classified as looksLikeMutatingShell: %s", tmpProbe)
+		}
+		if looksLikeSourceEditShell(tmpProbe) {
+			t.Fatalf("tmp probe must NOT be classified as looksLikeSourceEditShell: %s", tmpProbe)
+		}
+		if !looksLikePythonScratchpad(tmpProbe) {
+			t.Fatalf("tmp probe must be classified as looksLikePythonScratchpad: %s", tmpProbe)
+		}
+	}
+	// Workspace source file living under /tmp/<tmpdir>/work/... MUST still count as mutating.
+	wsWrite := `{"command":"cat > /tmp/sw2-work/work/pkg/mod.py <<'EOF'\nx = 1\nEOF"}`
+	if !looksLikeMutatingShell(wsWrite) || !looksLikeSourceEditShell(wsWrite) {
+		t.Fatalf("nested workspace write under /tmp/<tmpdir>/work/... must remain mutating/source edit")
+	}
+	if looksLikePythonScratchpad(wsWrite) {
+		t.Fatalf("nested workspace write must NOT be classified as scratchpad")
+	}
+
+	// Verify 2 failed checks latch elevated ThinkingBudget (4096) while keeping
+	// reasoning_effort="low" constant until a passing check clears the latch.
+	st, err := OpenSessionStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := 0
+	var seenEffort []string
+	var seenBudget []int
+	eng := &sotaTestEngine{
+		onChat: func(q engine.Request) engine.Reply {
+			step++
+			seenEffort = append(seenEffort, q.ReasoningEffort)
+			seenBudget = append(seenBudget, q.ThinkingBudget)
+			if step <= 7 {
+				return engine.Reply{ToolCalls: []engine.ToolCall{makeTestToolCall(fmt.Sprintf("c%d", step), "run_shell", fmt.Sprintf(`{"command":"pytest-verify tests/t%d.py"}`, step))}}
+			}
+			return engine.Reply{Content: "done"}
+		},
+	}
+	h := NewHarness(HarnessConfig{
+		Store:              st,
+		Band1:              "sys",
+		ReasoningEffort:    "auto",
+		DisableVerifyNudge: true,
+		Tools:              []engine.Tool{makeTestTool("run_shell")},
+		Engine:             func() (engine.Engine, string, int) { return eng, "bat", 131072 },
+		ExecTool: func(_ context.Context, _, rawArgs string, _ bool) ToolResult {
+			if strings.Contains(rawArgs, "t1.py") || strings.Contains(rawArgs, "t2.py") {
+				return ToolResult{Output: "FAILED", Check: &CheckReceipt{Command: "pytest-verify", Passed: false, ExitCode: 1, Output: rawArgs}}
+			}
+			if strings.Contains(rawArgs, "t7.py") {
+				return ToolResult{Output: "PASSED", Check: &CheckReceipt{Command: "pytest-verify", Passed: true, ExitCode: 0, Output: "1 passed"}}
+			}
+			return ToolResult{Output: "ok"}
+		},
+	})
+	if _, err := h.Turn(context.Background(), "fix tests"); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if len(seenEffort) != 8 {
+		t.Fatalf("expected 8 steps, got %v", seenEffort)
+	}
+	for i, e := range seenEffort {
+		if e != "low" {
+			t.Fatalf("step %d effort = %q, want constant low (all=%v)", i+1, e, seenEffort)
+		}
+	}
+	if seenBudget[0] != 3072 {
+		t.Fatalf("step 1 budget = %d, want 3072", seenBudget[0])
+	}
+	for i := 1; i <= 6; i++ {
+		if seenBudget[i] != 4096 {
+			t.Fatalf("step %d budget = %d, want latched 4096 (all=%v)", i+1, seenBudget[i], seenBudget)
+		}
+	}
+	if seenBudget[7] != 3072 {
+		t.Fatalf("step 8 budget after green check = %d, want 3072 (all=%v)", seenBudget[7], seenBudget)
+	}
 }
 
 func TestVerbatimAskSelectionAndSurvivesRepeatedCompaction(t *testing.T) {
@@ -458,8 +554,8 @@ func TestHarnessAdaptiveMinEffortAndCrossTurnEditMissLoopGuard(t *testing.T) {
 	if seenEffort[0] != "low" {
 		t.Fatalf("step 1 should use AdaptiveMinEffort=low, got %q", seenEffort[0])
 	}
-	if seenEffort[1] != "medium" {
-		t.Fatalf("step 2 should escalate to medium immediately after edit_file miss, got %q", seenEffort[1])
+	if seenEffort[1] != "low" {
+		t.Fatalf("step 2 should keep constant effort=low (scaling ThinkingBudget instead), got %q", seenEffort[1])
 	}
 	if editCalls != 2 {
 		t.Fatalf("expected 3rd interleaved retry of same failing edit target to be blocked before ExecTool (editCalls=%d, want 2)", editCalls)

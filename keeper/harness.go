@@ -431,6 +431,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 	hasShellTool := hasAnyTool(h.cfg.Tools, "run_shell", "run_check")
 	hasWebSearch := hasAnyTool(h.cfg.Tools, "web_search", "call_tool")
 	adaptiveThinkTurns := 0
+	adaptiveLatched := false
 	resolveEffort := func() string {
 		if h.cfg.ReasoningEffortFunc != nil {
 			if e := strings.TrimSpace(h.cfg.ReasoningEffortFunc()); e != "" {
@@ -539,23 +540,51 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 		eff := strings.ToLower(resolveEffort())
 		reqEffort := eff
 		reqThink := ""
+		reqThinkingBudget := 0
 		preserveThinking := h.cfg.PreserveThinking
 		if eff == "auto" {
-			// Adaptive thinking: routine turns run at AdaptiveMinEffort ("off" by
-			// default, or "low" for compact/fast models); difficult turns (failed
-			// check, edit_file miss, repeated shell misses, loop guards) escalate
-			// to medium without preserving past thinking so Band 1/2 KV stays warm.
-			preserveThinking = false
-			if adaptiveThinkTurns > 0 {
-				reqEffort = "medium"
-				reqThink = "on"
-				adaptiveThinkTurns--
-			} else if minEff := resolveAdaptiveMinEffort(); minEff != "" && minEff != "off" && minEff != "none" {
-				reqEffort = minEff
-				reqThink = "on"
+			// Adaptive thinking: keep reasoning_effort CONSTANT across turns
+			// (defaulting to "low" unless AdaptiveMinEffort explicitly sets
+			// "off"/"none" or a custom floor) so models whose chat template embeds
+			// "Reasoning effort is set to <effort>." at Token 6 (e.g. bat/Qwen)
+			// never suffer a 100% KV-cache bust on mid-session toggles. Instead,
+			// scale per-turn ThinkingBudget (3072 routine -> 4096 on hard/latched
+			// turns) to prevent 10-minute runaway thinking spirals while preserving
+			// full productive diagnosis (e.g. 2.7k-token analysis turns) and
+			// ThinkingStore satellite compaction.
+			const (
+				autoRoutineThinkingBudget   = 3072
+				autoEscalatedThinkingBudget = 4096
+			)
+			minEff := resolveAdaptiveMinEffort()
+			if minEff == "off" || minEff == "none" {
+				if adaptiveLatched || adaptiveThinkTurns > 0 {
+					reqEffort = "medium"
+					reqThink = "on"
+					reqThinkingBudget = autoEscalatedThinkingBudget
+					if adaptiveThinkTurns > 0 {
+						adaptiveThinkTurns--
+					}
+				} else {
+					reqEffort = "off"
+					reqThink = "off"
+					preserveThinking = false
+				}
 			} else {
-				reqEffort = "off"
-				reqThink = "off"
+				if minEff != "" {
+					reqEffort = minEff
+				} else {
+					reqEffort = "low"
+				}
+				reqThink = "on"
+				if adaptiveLatched || adaptiveThinkTurns > 0 {
+					reqThinkingBudget = autoEscalatedThinkingBudget
+					if adaptiveThinkTurns > 0 {
+						adaptiveThinkTurns--
+					}
+				} else {
+					reqThinkingBudget = autoRoutineThinkingBudget
+				}
 			}
 		} else if eff == "off" || eff == "none" {
 			reqEffort = "off"
@@ -569,6 +598,7 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 			ContextKey:      h.cfg.ContextKey,
 			ReasoningEffort: reqEffort,
 			Think:           reqThink,
+			ThinkingBudget:  reqThinkingBudget,
 			OnReasoning: func(delta string) {
 				h.Emit(Event{Kind: "reasoning", Text: delta})
 			},
@@ -1139,13 +1169,20 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 					verifyFailedCount = 0
 					stallCount = 0
 					adaptiveThinkTurns = 0
+					adaptiveLatched = false
 				} else {
 					lastCheckFailed = true
 					lastCheckSummary = fmt.Sprintf("cmd=%q exit=%d", res.Check.Command, res.Check.ExitCode)
 					verifyFailedCount++
-					if strings.EqualFold(resolveEffort(), "auto") && adaptiveThinkTurns < 2 {
-						adaptiveThinkTurns = 2
-						h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after failing check"})
+					if strings.EqualFold(resolveEffort(), "auto") {
+						if adaptiveThinkTurns < 4 {
+							adaptiveThinkTurns = 4
+							h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after failing check"})
+						}
+						if verifyFailedCount >= 2 && !adaptiveLatched {
+							adaptiveLatched = true
+							h.Emit(Event{Kind: "fact", Text: "adaptive thinking: latched medium after repeated failing checks"})
+						}
 					}
 					failedAttempts = append(failedAttempts, FailedAttempt{
 						Act:     effName,
@@ -1195,12 +1232,16 @@ func (h *Harness) Turn(ctx context.Context, userPrompt string) (string, error) {
 				}
 			}
 			if strings.EqualFold(resolveEffort(), "auto") {
-				if (editMissThisCall || consecutiveLoopDenials > 0 || zeroProgStreak > 0 || failSpinCount >= 2) && adaptiveThinkTurns < 2 {
-					adaptiveThinkTurns = 2
+				if (editMissThisCall || consecutiveLoopDenials > 0 || zeroProgStreak > 0 || failSpinCount >= 2 || scratchpadStreak >= 2) && adaptiveThinkTurns < 3 {
+					adaptiveThinkTurns = 3
 					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium on edit miss/stall/loop signal"})
-				} else if (consecutiveShellMisses >= 2 || pureReadStreak >= 6) && adaptiveThinkTurns < 1 {
-					adaptiveThinkTurns = 1
+				} else if (consecutiveShellMisses >= 2 || pureReadStreak >= 6) && adaptiveThinkTurns < 2 {
+					adaptiveThinkTurns = 2
 					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: escalated to medium after repeated misses/reads"})
+				}
+				if !adaptiveLatched && !hadGreenCheck && (step >= 11 || scratchpadStreak >= 3) {
+					adaptiveLatched = true
+					h.Emit(Event{Kind: "fact", Text: "adaptive thinking: latched medium for sustained debugging"})
 				}
 			}
 
@@ -1683,7 +1724,10 @@ func looksLikeSourceEditShell(rawArgs string) bool {
 	if cmd == "" {
 		cmd = rawArgs
 	}
-	s := strings.ToLower(cmd)
+	if isTmpScratchCommand(cmd) {
+		return false
+	}
+	s := strings.ToLower(stripHeredocBodies(cmd))
 	for _, phrase := range []string{"sed -i", "git apply"} {
 		if hasShellCommandPhrase(s, phrase) {
 			return true
@@ -1702,12 +1746,187 @@ func looksLikeSourceEditShell(rawArgs string) bool {
 	return false
 }
 
+// stripHeredocBodies removes lines inside shell heredoc bodies (e.g. <<'EOF'...EOF)
+// so Python comparison operators like `a > b` inside a probe script are never
+// mistaken for shell file-output redirections.
+func stripHeredocBodies(cmd string) string {
+	lines := strings.Split(cmd, "\n")
+	var out []string
+	var delim string
+	for _, line := range lines {
+		if delim != "" {
+			if strings.TrimSpace(line) == delim {
+				delim = ""
+			}
+			continue
+		}
+		out = append(out, line)
+		if idx := strings.Index(line, "<<"); idx >= 0 {
+			rest := line[idx+2:]
+			if strings.HasPrefix(rest, "<") {
+				continue // here-string <<<
+			}
+			rest = strings.TrimLeft(rest, "- \t")
+			if rest == "" {
+				continue
+			}
+			var tok string
+			if rest[0] == '\'' || rest[0] == '"' {
+				q := rest[0]
+				if end := strings.IndexByte(rest[1:], q); end > 0 {
+					tok = rest[1 : 1+end]
+				}
+			} else {
+				fields := strings.FieldsFunc(rest, func(r rune) bool {
+					return r == ' ' || r == '\t' || r == ';' || r == '&' || r == '|' || r == ')'
+				})
+				if len(fields) > 0 {
+					tok = strings.TrimPrefix(fields[0], `\`)
+				}
+			}
+			if tok != "" {
+				delim = tok
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// isTmpOnlyShellWrite reports whether a shell command's file redirects write
+// exclusively to top-level temporary probe files (/tmp/<file> or $TMPDIR/<file>)
+// and perform no in-place workspace edits. Writing /tmp/probe*.py scratch scripts
+// must not count as workspace source progress or reset loop/scratchpad guards,
+// while writes inside workspaces living under /tmp/<tmpdir>/work/... still count.
+func isTmpOnlyShellWrite(cmd string) bool {
+	shellLines := stripHeredocBodies(cmd)
+	s := strings.ToLower(shellLines)
+	for _, phrase := range []string{"sed -i", "git checkout", "git reset", "git apply"} {
+		if hasShellCommandPhrase(s, phrase) {
+			return false
+		}
+	}
+	for _, verb := range []string{"rm", "mv", "cp", "tee", "chmod", "mkdir", "touch"} {
+		if hasShellCommandWord(s, verb) {
+			return false
+		}
+	}
+	cleaned := s
+	for _, harmless := range []string{
+		"2>&1", "1>&2", ">&1", ">&2",
+		"&>/dev/null", "&> /dev/null",
+		"2>/dev/null", "2> /dev/null",
+		">/dev/null", "> /dev/null",
+	} {
+		cleaned = strings.ReplaceAll(cleaned, harmless, " ")
+	}
+	foundRedirect := false
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] != '>' {
+			continue
+		}
+		if i > 0 && cleaned[i-1] == '>' {
+			continue
+		}
+		if i > 0 {
+			prev := cleaned[i-1]
+			if prev == '-' || prev == '=' || prev == '<' {
+				continue
+			}
+		}
+		if i+1 < len(cleaned) {
+			next := cleaned[i+1]
+			if next == '=' || next == '&' {
+				continue
+			}
+		}
+		j := i + 1
+		if j < len(cleaned) && cleaned[j] == '>' {
+			j++
+		}
+		for j < len(cleaned) && (cleaned[j] == ' ' || cleaned[j] == '\t') {
+			j++
+		}
+		if j >= len(cleaned) {
+			continue
+		}
+		c := cleaned[j]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		foundRedirect = true
+		rest := strings.TrimLeft(cleaned[j:], `"'`)
+		end := strings.IndexAny(rest, " \t\n;&|)'\"")
+		target := rest
+		if end >= 0 {
+			target = rest[:end]
+		}
+		var rel string
+		switch {
+		case strings.HasPrefix(target, "/tmp/"):
+			rel = strings.TrimPrefix(target, "/tmp/")
+		case strings.HasPrefix(target, "$tmpdir/"):
+			rel = strings.TrimPrefix(target, "$tmpdir/")
+		case strings.HasPrefix(target, "${tmpdir}/"):
+			rel = strings.TrimPrefix(target, "${tmpdir}/")
+		default:
+			return false
+		}
+		// Reject nested workspace paths like /tmp/sw2-xxx/work/src/foo.py.
+		if rel == "" || strings.Contains(rel, "/") {
+			return false
+		}
+	}
+	return foundRedirect
+}
+
+// isTmpScratchCommand reports whether a shell command operates exclusively in
+// scratch temp paths (/tmp/<file>, $TMPDIR/<file>, or a dedicated temp scratch
+// subdir like `cd /tmp/dbg && cat > dbg2.py` or `cd /tmp/dbg && sed -i ...`),
+// while returning false for real workspaces that happen to live under
+// `/tmp/<tmpdir>/work/...`.
+func isTmpScratchCommand(cmd string) bool {
+	if isTmpOnlyShellWrite(cmd) {
+		return true
+	}
+	shellLines := strings.ToLower(stripHeredocBodies(cmd))
+	// Reject if any segment explicitly references a repo workspace path (/work).
+	if strings.Contains(shellLines, "/work") || strings.Contains(shellLines, "git apply") ||
+		strings.Contains(shellLines, "git checkout") || strings.Contains(shellLines, "git reset") {
+		return false
+	}
+	// Detect commands whose working directory is explicitly switched into /tmp
+	// or a dedicated scratch subdir under /tmp/ (e.g. `cd /tmp/dbg && ...`).
+	for _, seg := range strings.FieldsFunc(shellLines, func(r rune) bool {
+		return r == '\n' || r == ';' || r == '&' || r == '|'
+	}) {
+		fields := strings.Fields(seg)
+		if len(fields) >= 2 && fields[0] == "cd" {
+			dir := strings.Trim(fields[1], `"'`)
+			if dir == "/tmp" || dir == "$tmpdir" || dir == "${tmpdir}" {
+				return true
+			}
+			for _, pfx := range []string{"/tmp/", "$tmpdir/", "${tmpdir}/"} {
+				if strings.HasPrefix(dir, pfx) {
+					sub := strings.TrimSuffix(strings.TrimPrefix(dir, pfx), "/")
+					if sub != "" && !strings.Contains(sub, "/") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func looksLikeMutatingShell(rawArgs string) bool {
 	cmd := extractCommandArg(rawArgs)
 	if cmd == "" {
 		cmd = rawArgs
 	}
-	s := strings.ToLower(cmd)
+	if isTmpScratchCommand(cmd) {
+		return false
+	}
+	s := strings.ToLower(stripHeredocBodies(cmd))
 	if hasFileOutputRedirect(s) {
 		return true
 	}
@@ -1939,6 +2158,11 @@ func looksLikePythonScratchpad(rawArgs string) bool {
 	cmd := extractCommandArg(rawArgs)
 	if cmd == "" {
 		cmd = rawArgs
+	}
+	lowFull := strings.ToLower(cmd)
+	if isTmpScratchCommand(cmd) && !strings.Contains(lowFull, "pytest") && !strings.Contains(lowFull, "unittest") &&
+		(strings.Contains(lowFull, ".py") || strings.Contains(lowFull, "python")) {
+		return true
 	}
 	firstLine := cmd
 	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {

@@ -193,3 +193,91 @@ func TestEasyPerRequestModelAndPriorityOverride(t *testing.T) {
 			gotModel, gotPriority, gotCtxKey, gotCachePrompt)
 	}
 }
+
+func TestEasyThinkingBudgetHandoffPreservesSlotKVCacheAndHeadTail(t *testing.T) {
+	var callNum int
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callNum++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if callNum == 1 {
+			// Emit > ThinkingBudget (4) reasoning chunks with distinct head, middle, and tail.
+			head := "HEAD_MARKER_PLAN: inspect param/reactive.py carefully. "
+			mid := ""
+			for i := 0; i < 60; i++ {
+				mid += "intermediate analysis filler sentence number twenty. "
+			}
+			tail := "TAIL_MARKER_CONCLUSION: edit rx._resolve_async now!"
+			chunks := []string{head, mid[:len(mid)/2], mid[len(mid)/2:], tail, "extra1", "extra2"}
+			for _, ch := range chunks {
+				b, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{
+						"delta": map[string]any{"reasoning_content": ch},
+					}},
+				})
+				fmt.Fprintf(w, "data: %s\n\n", b)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	e := NewEasy(srv.URL, "")
+	rep, err := e.Chat(context.Background(), Request{
+		Messages:        []Message{{Role: "user", Content: "solve it"}},
+		Think:           "on",
+		ThinkingBudget:  815,
+		ReasoningEffort: "low",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if rep.Content != "done" {
+		t.Fatalf("rep.Content = %q, want done", rep.Content)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 requests (phase 1 + budget handoff), got %d", len(bodies))
+	}
+	if got := bodies[0]["cache_prompt"].(bool); !got {
+		t.Fatalf("phase 1 cache_prompt = %v, want true", got)
+	}
+	if got := bodies[1]["cache_prompt"].(bool); got {
+		t.Fatalf("phase 2 handoff cache_prompt = %v, want false (must not evict warm slot 0 KV)", got)
+	}
+	msgs, _ := bodies[1]["messages"].([]any)
+	if len(msgs) < 1 {
+		t.Fatalf("expected messages in phase 2, got %d", len(msgs))
+	}
+	lastMsg, _ := msgs[len(msgs)-1].(map[string]any)
+	content, _ := lastMsg["content"].(string)
+	if !containsAll(content, "HEAD_MARKER_PLAN", "TAIL_MARKER_CONCLUSION") {
+		t.Fatalf("phase 2 handoff must retain both head and tail of thinking, got:\n%s", content)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if len(sub) == 0 {
+			continue
+		}
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

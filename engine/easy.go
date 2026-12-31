@@ -612,12 +612,15 @@ func (e *Easy) Chat(ctx context.Context, q Request, onDelta func(string)) (Reply
 		return Reply{Finish: "stopped", Reasoning: rep1.Reasoning, Numbers: Numbers{Cached: rep1.Numbers.Cached, Took: time.Since(start)}}, nil
 	}
 	// Phase 2: thinking hit ThinkingBudget before emitting content or a tool call.
-	// Hand off with Think="off" and the clipped thought appended at the tail so the
-	// stable system+tools KV prefix stays warm while the model answers/acts directly.
+	// Hand off with Think="off" and NoCache=true (so Phase 2's temporary think=off
+	// system prompt does NOT evict Slot 0's warm thinking KV cache for the next turn)
+	// while appending the clipped head+tail of the reasoning trace so the model acts
+	// immediately on its latest conclusions.
 	q2 := q
 	q2.Think = "off"
 	q2.ReasoningEffort = "none"
 	q2.ThinkingBudget = 0
+	q2.NoCache = true
 	ptFalse := false
 	q2.PreserveThinking = &ptFalse
 	q2.Messages = appendThoughtBudgetHandoff(q.Messages, rep1.Reasoning)
@@ -690,8 +693,10 @@ func appendThoughtBudgetHandoff(msgs []Message, thought string) []Message {
 	out := make([]Message, len(msgs))
 	copy(out, msgs)
 	clipped := strings.TrimSpace(thought)
-	if runes := []rune(clipped); len(runes) > 520 {
-		clipped = string(runes[:520]) + "…"
+	if runes := []rune(clipped); len(runes) > 1600 {
+		// Keep both the initial framing and the latest conclusions at the tail
+		// (where multi-step debugging turns arrive at their chosen next action).
+		clipped = string(runes[:600]) + "\n…\n" + string(runes[len(runes)-950:])
 	}
 	note := "[Thinking budget reached — stop thinking and emit your tool call or concise final answer now.]"
 	if clipped != "" {
